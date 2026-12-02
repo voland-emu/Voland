@@ -81,6 +81,10 @@ target_include_directories(switch_core PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
 )
 
+# MSVC gates <stdatomic.h> (common/seqlock.h, §18) behind this flag; PUBLIC
+# so the tests that include the header compile the same way.
+target_compile_options(switch_core PUBLIC $<$<C_COMPILER_ID:MSVC>:/experimental:c11atomics>)
+
 #
 # Backend selection. Every backend obeys CPU_Backend; a single define wires
 # cpu_get_active_backend() to the compiled-in choice. Additional backends
