@@ -139,3 +139,37 @@
 .voland-log-scroll .log-error { color: #ff8b8b; }
 .voland-log-scroll .log-debug { color: #8d8d99; }
 .voland-log-scroll .log-trace { color: #5a5a66; }
+
+.voland-load {
+  display: block;
+  margin-top: 24px;
+  font-size: 13px;
+  color: #b8b8c4;
+}
+
+.voland-load input {
+  display: block;
+  margin-top: 8px;
+}
+
+.voland-loaded {
+  color: #8fd19e;
+}
+
+.voland-error {
+  margin-top: 16px;
+  max-width: 640px;
+  border: 1px solid #5a2a33;
+  border-radius: 10px;
+  padding: 14px 16px;
+  background: rgba(255, 90, 110, 0.06);
+  color: #f0c4cb;
+}
+
+.voland-error p {
+  margin: 6px 0 10px;
+}
+
+.voland-error a {
+  color: #ffb3bf;
+}

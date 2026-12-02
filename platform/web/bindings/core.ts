@@ -25,6 +25,32 @@ export interface SwitchCoreExports {
   readonly _cpu_get_reg_ffi: (index: number) => bigint;
   readonly _cpu_set_reg_ffi: (index: number, value: bigint) => void;
   readonly _cpu_get_pc_ffi:  () => bigint;
+
+  /* Loads the image served by `volandSource` (below); returns a ResultCode.
+   * `size` is the file size in bytes (a double: exact below 2^53). */
+  readonly _emulator_load_program_ffi: (size: number, aslrSeed: number) => number;
+  /* Pointer to the NUL-terminated message for the last failed load. */
+  readonly _emulator_last_error_ffi:   () => number;
+
+  /* Read by the core's EM_JS voland_source_read (core/stubs/wasm_entry.c):
+   * copy `size` bytes at `offset` of the selected file into linear memory
+   * at `outPtr` synchronously; return 0 on success, non-zero on failure. */
+  volandSource: { read: (offset: number, outPtr: number, size: number) => number } | null;
+}
+
+/* Result codes, mirrors core/common/result.h. */
+export const enum ResultCode {
+  Ok               = 0,
+  OutOfMemory      = 1,
+  InvalidArgument  = 2,
+  NotFound         = 3,
+  IoError          = 4,
+  NotImplemented   = 5,
+  MemoryFault      = 6,
+  NotContiguous    = 7,
+  EncryptedInput   = 8,
+  AlreadyExists    = 9,
+  Busy             = 10,
 }
 
 /* Mirrors the #if ladder in core/stubs/wasm_entry.c's cpu_backend_id_ffi -

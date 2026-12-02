@@ -2503,7 +2503,8 @@ if(EMSCRIPTEN)
     "-sEXPORTED_FUNCTIONS=['_emulator_create_ffi','_emulator_destroy_ffi',
                             '_emulator_run_ffi','_emulator_step_ffi',
                             '_layout_get_ffi','_cpu_backend_id_ffi',
-                            '_cpu_get_reg_ffi','_cpu_set_reg_ffi','_cpu_get_pc_ffi']"
+                            '_cpu_get_reg_ffi','_cpu_set_reg_ffi','_cpu_get_pc_ffi',
+                            '_emulator_load_program_ffi','_emulator_last_error_ffi']"
     "-sEXPORTED_RUNTIME_METHODS=['ccall','cwrap']"
   )
 endif()
@@ -2569,7 +2570,7 @@ Build-verified: both the `native-noop` and `web` presets configure, compile, and
 - [x] **Minimal IPC + sm: stub.** *v3.30: HIPC/CMIF framing, service-object dispatch and a Phase 1 session table in `hle/kernel/ipc.{h,c}`; ConnectToNamedPort (0x1F), SendSyncRequest (0x21) and CloseHandle (0x16) in `hle/kernel/svc_ipc.{h,c}` (split from `ipc` like `svc_memory` from `vmm`); `hle/services/sm/sm.{h,c}` answers RegisterClient (explicit stub) and GetServiceHandle against a host-side registry. Wire format verified against libnx's `sf/hipc.h`/`sf/cmif.h`, and tested with libnx's request bytes and libnx's response-reading logic. Close messages are accepted; TIPC is recognised and deferred (§12). Sessions are per-process: unload empties the table. Full account in the Changelog v3.29 → v3.30 entry.*
 - [x] **wasm32 memory model** (v3.29, §4): guest RAM sized to the application pool plus the HLE carve-out; `-m64` dropped and `INITIAL_MEMORY` set to 65535 pages (§24); `main.ts` and the bindings on Number pointers; native guest RAM reserved without committing; Firefox and WebKit Playwright projects, with e2e asserting the allocation per engine. *v3.31: `layout.h` gains the pool, carve-out and linear-memory constants and `layout_guest_ram_commit()`, which `page_allocator_allocate` calls; Windows reserves with `MEM_RESERVE` and commits per allocation, POSIX maps with `MAP_NORESERVE`; the §4 host budget is a static assert; svcSetHeapSize zeroes the pages it maps, since freed pages are not decommitted; `bindings/layout.ts` narrows each field to a Number below 2^32; `src/memory.ts` holds the descriptor shared by boot and the e2e. Full account in the Changelog v3.30 → v3.31 entry.*
 - [x] Input region + seqlock writer/reader (§18; v3.29 layout with motion and touch, output region reserved). *`common/seqlock.{h,c}` is the primitive; `hle/services/hid/input_region.{h,c}` reads and writes the 8 pad slots, the touch block and the output region over `layout_get()` bases; `bindings/input_region.ts` is the main-thread writer and output reader. `layout.h` moved the input region from the v3.0 32-byte slots to §18's 64-byte slots plus a 128-byte touch block (8 + 10 x 12), and gained `LAYOUT_OUTPUT_REGION_SIZE` and `output_region_base`, appended to `Memory_Layout` so existing field indices hold (11 fields now). The guest-visible `hid:` shared-memory writer stays Phase 4.*
-- [ ] User-facing error path for encrypted input → dumping guide
+- [x] User-facing error path for encrypted input → dumping guide. *The web shell gains a file picker; the CPU worker hands the `File` to the core as a `Byte_Source` (FileReaderSync over `File.slice()`, §15) through the new `emulator_load_program_ffi`, and `RESULT_ENCRYPTED_INPUT` renders as an explanation plus a link to `docs/DUMP.md` (`src/load-error.ts`). Not yet verified by CI on web: the `EM_JS` read path and the picker.*
 
 ### Phase 2 — First Instructions
 
