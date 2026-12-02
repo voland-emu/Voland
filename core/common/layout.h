@@ -91,12 +91,23 @@
 #define LAYOUT_GPU_RING_SIZE ((uint64_t)4 * 1024 * 1024)
 #define LAYOUT_GPU_COMPLETION_RING_SIZE ((uint64_t)64 * 1024)
 
-/* Input region: 8 controller slots, seqlock + buttons + axes + flags,
- * rounded up to 32 bytes/slot (§18). */
+/* Input region (§18, v3.29): 8 controller slots of 64 bytes (seqlock,
+ * buttons, axes, flags, motion), then one touch block (seqlock, count,
+ * 10 points x 12 bytes = 8 + 120 = 128 bytes). Main thread writes, CPU worker
+ * reads. Slot and touch field offsets live in hle/services/hid/input_region.h. */
 #define LAYOUT_INPUT_REGION_MAX_CONTROLLERS ((uint64_t)8)
-#define LAYOUT_INPUT_REGION_SLOT_BYTES ((uint64_t)32)
+#define LAYOUT_INPUT_REGION_SLOT_BYTES ((uint64_t)64)
+#define LAYOUT_INPUT_REGION_TOUCH_BYTES ((uint64_t)128)
 #define LAYOUT_INPUT_REGION_SIZE \
-  (LAYOUT_INPUT_REGION_MAX_CONTROLLERS * LAYOUT_INPUT_REGION_SLOT_BYTES)
+  (LAYOUT_INPUT_REGION_MAX_CONTROLLERS * LAYOUT_INPUT_REGION_SLOT_BYTES + \
+   LAYOUT_INPUT_REGION_TOUCH_BYTES)
+
+/* Output region (§18, v3.29): rumble and player LEDs, 8 slots x 32 bytes.
+ * CPU worker hid: writes, main thread reads - the reverse of the input
+ * region. */
+#define LAYOUT_OUTPUT_REGION_SLOT_BYTES ((uint64_t)32)
+#define LAYOUT_OUTPUT_REGION_SIZE \
+  (LAYOUT_INPUT_REGION_MAX_CONTROLLERS * LAYOUT_OUTPUT_REGION_SLOT_BYTES)
 
 /* Trace buffer: write index + pad + capacity x 24-byte Trace_Event (§23). */
 #define LAYOUT_TRACE_BUFFER_CAPACITY ((uint64_t)65536)
@@ -111,11 +122,11 @@
 
 /* Every region except guest RAM, summed for the one arena_create() call
  * that backs all of them (layout.c). +64 covers alignment padding across
- * the individual arena_allocate() calls (8 regions x <=7 bytes each). */
+ * the individual arena_allocate() calls (9 regions x <=7 bytes each). */
 #define LAYOUT_SMALL_REGIONS_SIZE \
   (LAYOUT_PAGE_TABLE_L1_SIZE + LAYOUT_FRAMEBUFFER_REGION_SIZE + LAYOUT_AUDIO_RING_SIZE + \
    LAYOUT_GPU_RING_SIZE + LAYOUT_GPU_COMPLETION_RING_SIZE + LAYOUT_INPUT_REGION_SIZE + \
-   LAYOUT_TRACE_BUFFER_SIZE + LAYOUT_BREAKPOINT_REGION_SIZE + (uint64_t)64)
+   LAYOUT_OUTPUT_REGION_SIZE + LAYOUT_TRACE_BUFFER_SIZE + LAYOUT_BREAKPOINT_REGION_SIZE + (uint64_t)64)
 
 typedef struct Memory_Layout {
   uint64_t guest_ram_base;         /* linear-memory offset of guest physical RAM */
@@ -128,6 +139,7 @@ typedef struct Memory_Layout {
   uint64_t input_region_base;      /* §18 */
   uint64_t trace_buffer_base;      /* §23 */
   uint64_t breakpoint_region_base; /* §23 */
+  uint64_t output_region_base;     /* §18: rumble + LEDs, CPU -> main (appended: v3.32) */
 } Memory_Layout;
 
 /* Reserves every region in one pass. Idempotent: calling this while a

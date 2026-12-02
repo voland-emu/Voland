@@ -4,6 +4,7 @@ set(SWITCH_CORE_SOURCES
   common/log.c
   common/arena.c
   common/layout.c
+  common/seqlock.c
   common/vmm.c
   cpu/cpu.c
   cpu/backends/noop/noop.c
@@ -17,6 +18,7 @@ set(SWITCH_CORE_SOURCES
   hle/kernel/tls.c
   hle/kernel/thread.c
   hle/services/sm/sm.c
+  hle/services/hid/input_region.c
   hle/loader/byte_source.c
   hle/loader/nca_parse.c
   hle/loader/exefs.c
@@ -50,6 +52,7 @@ set(SWITCH_CORE_PUBLIC_HEADERS
   common/assert.h
   common/result.h
   common/layout.h
+  common/seqlock.h
   common/vmm.h
   cpu/cpu.h
   cpu/backends/noop/noop.h
@@ -77,6 +80,10 @@ add_library(switch_core STATIC ${SWITCH_CORE_SOURCES} ${SWITCH_CORE_THIRD_PARTY_
 target_include_directories(switch_core PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
 )
+
+# MSVC gates <stdatomic.h> (common/seqlock.h, §18) behind this flag; PUBLIC
+# so the tests that include the header compile the same way.
+target_compile_options(switch_core PUBLIC $<$<C_COMPILER_ID:MSVC>:/experimental:c11atomics>)
 
 #
 # Backend selection. Every backend obeys CPU_Backend; a single define wires

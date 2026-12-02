@@ -12,6 +12,13 @@ add_executable(layout_test layout_test.c)
 target_link_libraries(layout_test PRIVATE switch_core)
 add_test(NAME layout_test COMMAND layout_test)
 
+# Seqlock + input/output regions (§18). The stress test spawns a writer
+# thread on pthreads platforms; the core itself stays thread-free (§7).
+find_package(Threads REQUIRED)
+add_executable(input_region_test input_region_test.c)
+target_link_libraries(input_region_test PRIVATE switch_core Threads::Threads)
+add_test(NAME input_region_test COMMAND input_region_test)
+
 add_executable(vmm_test vmm_test.c)
 target_link_libraries(vmm_test PRIVATE switch_core)
 add_test(NAME vmm_test COMMAND vmm_test)
