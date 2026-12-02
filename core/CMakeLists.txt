@@ -4,6 +4,7 @@ set(SWITCH_CORE_SOURCES
   common/log.c
   common/arena.c
   common/layout.c
+  common/seqlock.c
   common/vmm.c
   cpu/cpu.c
   cpu/backends/noop/noop.c
@@ -17,6 +18,7 @@ set(SWITCH_CORE_SOURCES
   hle/kernel/tls.c
   hle/kernel/thread.c
   hle/services/sm/sm.c
+  hle/services/hid/input_region.c
   hle/loader/byte_source.c
   hle/loader/nca_parse.c
   hle/loader/exefs.c
@@ -50,6 +52,7 @@ set(SWITCH_CORE_PUBLIC_HEADERS
   common/assert.h
   common/result.h
   common/layout.h
+  common/seqlock.h
   common/vmm.h
   cpu/cpu.h
   cpu/backends/noop/noop.h
