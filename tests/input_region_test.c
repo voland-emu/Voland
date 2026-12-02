@@ -56,6 +56,11 @@ static void test_pad_round_trip_every_slot(void) {
     Input_Pad got;
     bool ok = false;
     CHECK_OK(input_read_pad(slot, &got, &ok));
+    if (!ok) {
+      const Seqlock_Word* dseq = (const Seqlock_Word*)(uintptr_t)(layout_get()->input_region_base + slot * 64u);
+      fprintf(stderr, "DIAG slot=%u sizeof=%zu seq=%u base=%llx\n", slot, sizeof(Seqlock_Word),
+              (unsigned)atomic_load(dseq), (unsigned long long)layout_get()->input_region_base);
+    }
     CHECK(ok);
     CHECK(got.buttons == want.buttons && got.flags == want.flags);
     CHECK(got.motion_sample == want.motion_sample);
