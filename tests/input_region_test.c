@@ -19,6 +19,20 @@
 #include "common/seqlock.h"
 #include "hle/services/hid/input_region.h"
 
+static void test_regions_start_zeroed(void) {
+  /* Fresh layout: every sequence word even (zero), so the first read works. */
+  Input_Pad pad;
+  Input_Touch touch;
+  Output_Pad out;
+  bool ok = false;
+  CHECK_OK(input_read_pad(0, &pad, &ok));
+  CHECK(ok && pad.buttons == 0 && pad.flags == 0);
+  CHECK_OK(input_read_touch(&touch, &ok));
+  CHECK(ok && touch.count == 0);
+  CHECK_OK(output_read_pad(INPUT_SLOT_COUNT - 1, &out, &ok));
+  CHECK(ok && out.leds == 0);
+}
+
 static void test_wire_offsets(void) {
   CHECK(INPUT_SLOT_BYTES == 64u);
   CHECK(INPUT_PAD_BUTTONS_OFFSET == 4u && INPUT_PAD_AXES_OFFSET == 8u);
@@ -56,11 +70,6 @@ static void test_pad_round_trip_every_slot(void) {
     Input_Pad got;
     bool ok = false;
     CHECK_OK(input_read_pad(slot, &got, &ok));
-    if (!ok) {
-      const Seqlock_Word* dseq = (const Seqlock_Word*)(uintptr_t)(layout_get()->input_region_base + slot * 64u);
-      fprintf(stderr, "DIAG slot=%u sizeof=%zu seq=%u base=%llx\n", slot, sizeof(Seqlock_Word),
-              (unsigned)atomic_load(dseq), (unsigned long long)layout_get()->input_region_base);
-    }
     CHECK(ok);
     CHECK(got.buttons == want.buttons && got.flags == want.flags);
     CHECK(got.motion_sample == want.motion_sample);
@@ -234,6 +243,7 @@ static void test_concurrent_stress(void) {
 
 int main(void) {
   CHECK_OK(layout_create());
+  test_regions_start_zeroed();
   test_wire_offsets();
   test_pad_round_trip_every_slot();
   test_pad_bytes_on_the_wire();

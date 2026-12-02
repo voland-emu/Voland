@@ -139,6 +139,12 @@ Error layout_create(void) {
     return ERR(RESULT_OUT_OF_MEMORY, "layout_create: failed to reserve one or more regions");
   }
 
+  /* Seqlock regions (§18) must start with an even sequence word. The arena
+   * hands out whatever malloc gave it (MSVC's debug heap fills 0xCD, an odd
+   * word), so zero them here instead of relying on fresh pages being zero. */
+  memset(input_region, 0, LAYOUT_INPUT_REGION_SIZE);
+  memset(output_region, 0, LAYOUT_OUTPUT_REGION_SIZE);
+
   g_storage = storage;
 
   g_layout.guest_ram_base           = (uint64_t)(uintptr_t)g_storage.guest_ram;
