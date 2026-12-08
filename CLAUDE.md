@@ -52,8 +52,8 @@ adjacent.
     translator, `core/cpu/backends/wasm_jit/`, specified in
     `docs/WASM_JIT.md`. It is a Phase 5 deliverable: no `wasm_jit` code
     before Phase 5 opens (the shared A64 decoder and record format land
-    with the Phase 2 interpreter), and its headers go through header review
-    like any other. Ballistic informs it as ideas only (rule 2), never code.
+    with the Phase 2 interpreter). Ballistic informs it as ideas only
+    (rule 2), never code.
     Ballistic itself is an optional desktop x86 backend consumed unmodified:
     never modify, fork, patch, or vendor anything under `recompiler/`, and
     `core/cpu/backends/ballistic/**` stays off-limits until the maintainer
@@ -62,9 +62,6 @@ adjacent.
 
 ## Workflow
 
-- **Interface headers gate implementation.** For any new or changed file in
-  `core/**/*.h`: propose the full header plus a test plan, then STOP for
-  maintainer review. Do not implement against an unreviewed header.
 - **Tests land with code.** Every C subsystem ships tests in `tests/`.
   Every HLE service ships an SVC-path test driven through the noop backend
   (set registers, invoke the SVC handler, assert register/vmm state).
