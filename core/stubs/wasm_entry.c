@@ -143,10 +143,14 @@ EM_JS(int, voland_source_read, (double offset, void *out, double size), {
   } catch (e) {
     return 1;
   }
-});
+})
 #endif
 
-static char g_last_error[256];
+/* Room for the longest loader diagnostic (nca_parse.c's messages run to
+ * roughly 200 bytes); longer text is truncated, never overrun. */
+#define LOAD_ERROR_MESSAGE_BYTES 512u
+
+static char g_last_error[LOAD_ERROR_MESSAGE_BYTES];
 
 static Error web_source_read(void *user, uint64_t offset, void *out, uint64_t size)
 {

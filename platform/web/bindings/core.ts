@@ -50,7 +50,6 @@ export const enum ResultCode {
   NotContiguous    = 7,
   EncryptedInput   = 8,
   AlreadyExists    = 9,
-  Busy             = 10,
 }
 
 /* Mirrors the #if ladder in core/stubs/wasm_entry.c's cpu_backend_id_ffi -

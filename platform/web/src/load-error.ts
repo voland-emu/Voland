@@ -10,6 +10,9 @@
  * type-stripping test runner, which cannot run `const enum`). */
 const RESULT_ENCRYPTED_INPUT = 8;
 
+/* RESULT_OK, same file and same reason. */
+export const RESULT_OK = 0;
+
 export interface LoadResult {
   readonly code: number;
   readonly message: string;

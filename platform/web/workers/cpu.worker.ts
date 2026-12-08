@@ -84,9 +84,22 @@ async function init(memory: WebAssembly.Memory): Promise<void> {
   self.postMessage(ready);
 }
 
+/* core/stubs/wasm_entry.c LOAD_ERROR_MESSAGE_BYTES: the size of the buffer
+ * emulator_last_error_ffi() points into. */
+const LOAD_ERROR_MESSAGE_BYTES = 512;
+
+/* Return codes of Module.volandSource.read (0 = success, as the core's
+ * EM_JS voland_source_read expects). */
+const SOURCE_READ_OK = 0;
+const SOURCE_READ_FAILED = 1;
+
+/* emulator_load_program's `aslr_seed`: 0 disables ASLR (emulator.h). A real
+ * seed arrives with the settings UI. */
+const ASLR_DISABLED = 0;
+
 /** Reads a NUL-terminated C string out of linear memory. */
 function readCString(memory: WebAssembly.Memory, ptr: number): string {
-  const bytes = new Uint8Array(memory.buffer, ptr, 1024);
+  const bytes = new Uint8Array(memory.buffer, ptr, LOAD_ERROR_MESSAGE_BYTES);
   const end = bytes.indexOf(0);
   // Copy out of the shared buffer: TextDecoder rejects SharedArrayBuffer views.
   return new TextDecoder().decode(bytes.slice(0, end < 0 ? bytes.length : end));
@@ -110,13 +123,13 @@ function loadProgram(file: File): LoadOutcome {
   core.volandSource = {
     read: (offset, outPtr, size) => {
       const chunk = reader.readAsArrayBuffer(file.slice(offset, offset + size));
-      if (chunk.byteLength !== size) return 1;
+      if (chunk.byteLength !== size) return SOURCE_READ_FAILED;
       new Uint8Array(memory.buffer, outPtr, size).set(new Uint8Array(chunk));
-      return 0;
+      return SOURCE_READ_OK;
     },
   };
   try {
-    const code = core._emulator_load_program_ffi(file.size, 0);
+    const code = core._emulator_load_program_ffi(file.size, ASLR_DISABLED);
     const message = code === ResultCode.Ok ? "" : readCString(memory, core._emulator_last_error_ffi() >>> 0);
     return { code, message };
   } finally {

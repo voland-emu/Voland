@@ -8,7 +8,7 @@
  */
 import { For, Show, createSignal, onCleanup, onMount } from "solid-js";
 import type { LoadErrorView, LoadResult } from "../load-error";
-import { describeLoadError } from "../load-error";
+import { RESULT_OK, describeLoadError } from "../load-error";
 import type { LogEntry } from "../log";
 import { getLogHistory, getStatus, subscribeLogs, subscribeStatus } from "../log";
 
@@ -32,7 +32,7 @@ function App(props: AppProps) {
     setLoadError(null);
     setLoaded(null);
     const result = await props.loadProgram(file);
-    if (result.code === 0) setLoaded(file.name);
+    if (result.code === RESULT_OK) setLoaded(file.name);
     else setLoadError(describeLoadError(result.code, result.message));
     input.value = ""; // allow re-selecting the same file after fixing it
   }
