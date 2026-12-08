@@ -2503,7 +2503,8 @@ if(EMSCRIPTEN)
     "-sEXPORTED_FUNCTIONS=['_emulator_create_ffi','_emulator_destroy_ffi',
                             '_emulator_run_ffi','_emulator_step_ffi',
                             '_layout_get_ffi','_cpu_backend_id_ffi',
-                            '_cpu_get_reg_ffi','_cpu_set_reg_ffi','_cpu_get_pc_ffi']"
+                            '_cpu_get_reg_ffi','_cpu_set_reg_ffi','_cpu_get_pc_ffi',
+                            '_emulator_load_program_ffi','_emulator_last_error_ffi']"
     "-sEXPORTED_RUNTIME_METHODS=['ccall','cwrap']"
   )
 endif()
@@ -2569,7 +2570,7 @@ Build-verified: both the `native-noop` and `web` presets configure, compile, and
 - [x] **Minimal IPC + sm: stub.** *v3.30: HIPC/CMIF framing, service-object dispatch and a Phase 1 session table in `hle/kernel/ipc.{h,c}`; ConnectToNamedPort (0x1F), SendSyncRequest (0x21) and CloseHandle (0x16) in `hle/kernel/svc_ipc.{h,c}` (split from `ipc` like `svc_memory` from `vmm`); `hle/services/sm/sm.{h,c}` answers RegisterClient (explicit stub) and GetServiceHandle against a host-side registry. Wire format verified against libnx's `sf/hipc.h`/`sf/cmif.h`, and tested with libnx's request bytes and libnx's response-reading logic. Close messages are accepted; TIPC is recognised and deferred (§12). Sessions are per-process: unload empties the table. Full account in the Changelog v3.29 → v3.30 entry.*
 - [x] **wasm32 memory model** (v3.29, §4): guest RAM sized to the application pool plus the HLE carve-out; `-m64` dropped and `INITIAL_MEMORY` set to 65535 pages (§24); `main.ts` and the bindings on Number pointers; native guest RAM reserved without committing; Firefox and WebKit Playwright projects, with e2e asserting the allocation per engine. *v3.31: `layout.h` gains the pool, carve-out and linear-memory constants and `layout_guest_ram_commit()`, which `page_allocator_allocate` calls; Windows reserves with `MEM_RESERVE` and commits per allocation, POSIX maps with `MAP_NORESERVE`; the §4 host budget is a static assert; svcSetHeapSize zeroes the pages it maps, since freed pages are not decommitted; `bindings/layout.ts` narrows each field to a Number below 2^32; `src/memory.ts` holds the descriptor shared by boot and the e2e. Full account in the Changelog v3.30 → v3.31 entry.*
 - [x] Input region + seqlock writer/reader (§18; v3.29 layout with motion and touch, output region reserved). *`common/seqlock.{h,c}` is the primitive; `hle/services/hid/input_region.{h,c}` reads and writes the 8 pad slots, the touch block and the output region over `layout_get()` bases; `bindings/input_region.ts` is the main-thread writer and output reader. `layout.h` moved the input region from the v3.0 32-byte slots to §18's 64-byte slots plus a 128-byte touch block (8 + 10 x 12), and gained `LAYOUT_OUTPUT_REGION_SIZE` and `output_region_base`, appended to `Memory_Layout` so existing field indices hold (11 fields now). The guest-visible `hid:` shared-memory writer stays Phase 4.*
-- [ ] User-facing error path for encrypted input → dumping guide
+- [x] User-facing error path for encrypted input → dumping guide. *The web shell gains a file picker; the CPU worker hands the `File` to the core as a `Byte_Source` (FileReaderSync over `File.slice()`, §15) through the new `emulator_load_program_ffi`, and `RESULT_ENCRYPTED_INPUT` renders as an explanation plus a link to `docs/DUMP.md` (`src/load-error.ts`). v3.33: covered end to end by `e2e/load-error.spec.ts` (run locally on Chromium; CI runs all three engines), which feeds a noise file through the real path and asserts the explanation and the guide link. Full account in the Changelog v3.32 → v3.33 entry.*
 
 ### Phase 2 — First Instructions
 
@@ -2720,9 +2721,18 @@ The format of this register is "what could go wrong," not "what will go wrong." 
 
 ---
 
-*Document version: 3.32.0*
-*Last updated: October 2026*
+*Document version: 3.33.0*
+*Last updated: December 2026*
 *Maintained by: proxy-alt and Null6598*
+
+### Changelog v3.32 → v3.33 (summary)
+
+- **§25 Phase 1 "User-facing error path for encrypted input → dumping guide" closed; Phase 1's task list is complete.** The web shell has a file picker (`App.tsx`). The CPU worker receives the `File` over `postMessage` as a lifecycle handle (§6: no file bytes cross it), exposes it to the core as `Module.volandSource`, and calls the new `emulator_load_program_ffi`. The core reads through a `Byte_Source` whose callback is an `EM_JS` shim doing a synchronous `FileReaderSync` read of `File.slice()` straight into linear memory (§15). A failed load returns its `Result` code, and `emulator_last_error_ffi` gives the core's message.
+  - `RESULT_ENCRYPTED_INPUT` renders as a dedicated explanation (Voland loads decrypted NCA only, has no decryption code, never reads NSP/XCI) and a link to `docs/DUMP.md` (`src/load-error.ts`, pure and unit-tested). Every other failure shows the core's own message.
+  - §24: `_emulator_load_program_ffi` and `_emulator_last_error_ffi` join `EXPORTED_FUNCTIONS`.
+  - Tests: `e2e/load-error.spec.ts` drives a 16 KiB noise file through the whole path and asserts the panel and link; `tests/unit/load-error.test.ts` covers the view model; the core's own refusal is already covered by `loader_smoke` and `nca_parse_test`.
+  - Fixed on the way: `bindings/core.ts` declared `ResultCode.Busy = 10`, which `result.h` does not define.
+  - Known limits: the picker accepts any file and the core decides; the ASLR seed is fixed at 0 until the settings UI exists; a load that never reaches the core (worker crash) leaves the promise pending.
 
 ### Changelog v3.31 → v3.32 (summary)
 

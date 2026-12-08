@@ -6,7 +6,9 @@
  * is alive and that the log/status streams keep flowing into the UI.
  * Phase 1+ will flesh this out into the game library + settings screens.
  */
-import { For, createSignal, onCleanup, onMount } from "solid-js";
+import { For, Show, createSignal, onCleanup, onMount } from "solid-js";
+import type { LoadErrorView, LoadResult } from "../load-error";
+import { RESULT_OK, describeLoadError } from "../load-error";
 import type { LogEntry } from "../log";
 import { getLogHistory, getStatus, subscribeLogs, subscribeStatus } from "../log";
 
@@ -14,11 +16,26 @@ interface AppProps {
   readonly adapterLabel: string;
   readonly cpuBackend:   string;
   readonly guestRamMiB:  number;
+  readonly loadProgram:  (file: File) => Promise<LoadResult>;
 }
 
 function App(props: AppProps) {
   const [logs, setLogs] = createSignal<readonly LogEntry[]>(getLogHistory().slice());
   const [status, setStatusSig] = createSignal(getStatus());
+  const [loadError, setLoadError] = createSignal<LoadErrorView | null>(null);
+  const [loaded, setLoaded] = createSignal<string | null>(null);
+
+  async function onFile(event: Event): Promise<void> {
+    const input = event.currentTarget as HTMLInputElement;
+    const file = input.files?.[0];
+    if (!file) return;
+    setLoadError(null);
+    setLoaded(null);
+    const result = await props.loadProgram(file);
+    if (result.code === RESULT_OK) setLoaded(file.name);
+    else setLoadError(describeLoadError(result.code, result.message));
+    input.value = ""; // allow re-selecting the same file after fixing it
+  }
 
   onMount(() => {
     const offLogs = subscribeLogs((entry) => {
@@ -51,6 +68,22 @@ function App(props: AppProps) {
             <div><dt>GPU adapter</dt><dd>{props.adapterLabel}</dd></div>
             <div><dt>Guest RAM</dt><dd>{props.guestRamMiB} MiB</dd></div>
           </dl>
+          <label class="voland-load">
+            Select a decrypted NCA
+            <input type="file" data-testid="load-input" onChange={(e) => void onFile(e)} />
+          </label>
+          <Show when={loaded()}>{(name) => <p class="voland-loaded">Loaded {name()}.</p>}</Show>
+          <Show when={loadError()}>
+            {(err) => (
+              <div class="voland-error" role="alert" data-testid="load-error">
+                <strong>{err().title}</strong>
+                <p>{err().body}</p>
+                <Show when={err().guideUrl}>
+                  {(url) => <a href={url()} target="_blank" rel="noopener noreferrer">Read the dumping guide</a>}
+                </Show>
+              </div>
+            )}
+          </Show>
         </div>
 
         <aside class="voland-log">

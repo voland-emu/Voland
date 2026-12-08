@@ -15,6 +15,7 @@
  */
 
 import type { CpuBackendId, SwitchCoreExports } from "@bindings/core";
+import { ResultCode } from "@bindings/core";
 import { CPU_BACKEND_DISPLAY_NAMES } from "@bindings/core";
 import { readMemoryLayout } from "@bindings/layout";
 import type { CPUToMainMessage, MainToCPUMessage } from "@bindings/protocol";
@@ -40,12 +41,14 @@ async function loadCoreModule(memory: WebAssembly.Memory): Promise<SwitchCoreExp
 }
 
 let core: SwitchCoreExports | null = null;
+let coreMemory: WebAssembly.Memory | null = null;
 
 async function init(memory: WebAssembly.Memory): Promise<void> {
   log("info", "cpu.worker initialising");
 
   try {
     core = await loadCoreModule(memory);
+    coreMemory = memory;
   } catch (e) {
     const err: CPUToMainMessage = {
       type: "error",
@@ -81,6 +84,59 @@ async function init(memory: WebAssembly.Memory): Promise<void> {
   self.postMessage(ready);
 }
 
+/* core/stubs/wasm_entry.c LOAD_ERROR_MESSAGE_BYTES: the size of the buffer
+ * emulator_last_error_ffi() points into. */
+const LOAD_ERROR_MESSAGE_BYTES = 512;
+
+/* Return codes of Module.volandSource.read (0 = success, as the core's
+ * EM_JS voland_source_read expects). */
+const SOURCE_READ_OK = 0;
+const SOURCE_READ_FAILED = 1;
+
+/* emulator_load_program's `aslr_seed`: 0 disables ASLR (emulator.h). A real
+ * seed arrives with the settings UI. */
+const ASLR_DISABLED = 0;
+
+/** Reads a NUL-terminated C string out of linear memory. */
+function readCString(memory: WebAssembly.Memory, ptr: number): string {
+  const bytes = new Uint8Array(memory.buffer, ptr, LOAD_ERROR_MESSAGE_BYTES);
+  const end = bytes.indexOf(0);
+  // Copy out of the shared buffer: TextDecoder rejects SharedArrayBuffer views.
+  return new TextDecoder().decode(bytes.slice(0, end < 0 ? bytes.length : end));
+}
+
+interface LoadOutcome { readonly code: number; readonly message: string }
+
+function postLoadResult(outcome: LoadOutcome): void {
+  const msg: CPUToMainMessage = { type: "load-result", code: outcome.code, message: outcome.message };
+  self.postMessage(msg);
+}
+
+/** Hands the selected File to the core as a Byte_Source (§15): synchronous
+ * FileReaderSync reads of File.slice() copied straight into linear memory. */
+function loadProgram(file: File): LoadOutcome {
+  if (core === null || coreMemory === null) {
+    return { code: ResultCode.InvalidArgument, message: "the core is not running yet" };
+  }
+  const memory = coreMemory;
+  const reader = new FileReaderSync();
+  core.volandSource = {
+    read: (offset, outPtr, size) => {
+      const chunk = reader.readAsArrayBuffer(file.slice(offset, offset + size));
+      if (chunk.byteLength !== size) return SOURCE_READ_FAILED;
+      new Uint8Array(memory.buffer, outPtr, size).set(new Uint8Array(chunk));
+      return SOURCE_READ_OK;
+    },
+  };
+  try {
+    const code = core._emulator_load_program_ffi(file.size, ASLR_DISABLED);
+    const message = code === ResultCode.Ok ? "" : readCString(memory, core._emulator_last_error_ffi() >>> 0);
+    return { code, message };
+  } finally {
+    core.volandSource = null;
+  }
+}
+
 self.addEventListener("message", (event: MessageEvent<MainToCPUMessage>) => {
   const msg = event.data;
 
@@ -92,6 +148,11 @@ self.addEventListener("message", (event: MessageEvent<MainToCPUMessage>) => {
       };
       self.postMessage(err);
     });
+    return;
+  }
+
+  if (msg.type === "load") {
+    postLoadResult(loadProgram(msg.file));
     return;
   }
 

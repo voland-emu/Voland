@@ -12,10 +12,12 @@
 #include "common/layout.h"
 #include "common/log.h"
 #include "emulator.h"
+#include "hle/loader/byte_source.h"
 
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 
 #ifdef __EMSCRIPTEN__
 #include <emscripten.h>
@@ -37,6 +39,8 @@ EXPORT void cpu_set_reg_ffi(uint32_t index, uint64_t value);
 EXPORT uint64_t cpu_get_pc_ffi(void);
 EXPORT int cpu_backend_id_ffi(void);
 EXPORT uintptr_t layout_get_ffi(void);
+EXPORT int emulator_load_program_ffi(double size, uint32_t aslr_seed);
+EXPORT const char *emulator_last_error_ffi(void);
 
 static Emulator g_emulator;
 static int g_initialised = 0;
@@ -123,6 +127,72 @@ EXPORT uintptr_t layout_get_ffi(void)
 {
   const Memory_Layout *layout = layout_get();
   return (uintptr_t)layout;
+}
+
+/* Loading (§12, §15). The image is a `File` the CPU worker holds; the core
+ * reads it through a Byte_Source whose callback calls back into JS, which
+ * does a synchronous FileReaderSync read of File.slice() straight into
+ * linear memory. Offsets and sizes cross as doubles (exact below 2^53, far
+ * beyond any title) so the call needs no BigInt. The JS side sets
+ * Module.volandSource = { read(offset, outPtr, size) -> 0 on success }
+ * before calling emulator_load_program_ffi. */
+#ifdef __EMSCRIPTEN__
+EM_JS(int, voland_source_read, (double offset, void *out, double size), {
+  try {
+    return Module.volandSource.read(offset, out, size);
+  } catch (e) {
+    return 1;
+  }
+})
+#endif
+
+/* Room for the longest loader diagnostic (nca_parse.c's messages run to
+ * roughly 200 bytes); longer text is truncated, never overrun. */
+#define LOAD_ERROR_MESSAGE_BYTES 512u
+
+static char g_last_error[LOAD_ERROR_MESSAGE_BYTES];
+
+static Error web_source_read(void *user, uint64_t offset, void *out, uint64_t size)
+{
+  (void)user;
+#ifdef __EMSCRIPTEN__
+  if (voland_source_read((double)offset, out, (double)size) == 0)
+    return OK;
+  return ERR(RESULT_IO_ERROR, "reading the selected file failed");
+#else
+  (void)offset;
+  (void)out;
+  (void)size;
+  return ERR(RESULT_NOT_IMPLEMENTED, "file reads are provided by the web platform");
+#endif
+}
+
+/* Returns the Result code (0 = OK); the message is then available from
+ * emulator_last_error_ffi(). Replaces any previously loaded program. */
+EXPORT int emulator_load_program_ffi(double size, uint32_t aslr_seed)
+{
+  g_last_error[0] = '\0';
+  if (!g_initialised)
+    return (int)RESULT_INVALID_ARGUMENT;
+  if (!(size > 0))
+    return (int)RESULT_INVALID_ARGUMENT;
+  if (g_emulator.program_loaded)
+    emulator_unload_program(&g_emulator);
+  const Byte_Source source = {.user = NULL, .size = (uint64_t)size, .read = web_source_read};
+  const Error err = emulator_load_program(&g_emulator, &source, aslr_seed);
+  if (err.code != RESULT_OK && err.message)
+  {
+    strncpy(g_last_error, err.message, sizeof g_last_error - 1);
+    g_last_error[sizeof g_last_error - 1] = '\0';
+  }
+  return (int)err.code;
+}
+
+/* NUL-terminated message for the last failed load (empty on success). The
+ * pointer is stable until the next load. */
+EXPORT const char *emulator_last_error_ffi(void)
+{
+  return g_last_error;
 }
 
 #ifndef __EMSCRIPTEN__

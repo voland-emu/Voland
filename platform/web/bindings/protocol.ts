@@ -13,6 +13,7 @@ export type LogLevel = "trace" | "debug" | "info" | "warn" | "error";
 
 export type MainToCPUMessage =
   | { readonly type: "init"; readonly memory: WebAssembly.Memory }
+  | { readonly type: "load"; readonly file: File } // lifecycle: a File handle, never file bytes
   | { readonly type: "pause" }
   | { readonly type: "resume" }
   | { readonly type: "halt" };
@@ -22,6 +23,7 @@ export type CPUToMainMessage =
   | { readonly type: "ready"; readonly backendName: string; readonly backendVersion: string }
   | { readonly type: "log"; readonly level: LogLevel; readonly message: string }
   | { readonly type: "halted" }
+  | { readonly type: "load-result"; readonly code: number; readonly message: string }
   | { readonly type: "error"; readonly message: string };
 
 export type MainToGPUMessage =

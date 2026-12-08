@@ -15,6 +15,7 @@ import type { CPUToMainMessage, GPUToMainMessage, MainToCPUMessage, MainToGPUMes
 import type { MemoryLayout } from "@bindings/layout";
 import { detectCapabilities, type PlatformCapabilities } from "./capabilities";
 import { publishBootMilestone, publishLayoutMilestone } from "./e2e-hooks";
+import type { LoadResult } from "./load-error";
 import { appendLogLine, setStatus } from "./log";
 import { createSharedMemory, TOTAL_MEMORY_PAGES } from "./memory";
 
@@ -86,6 +87,7 @@ interface BootResult {
   readonly adapterLabel: string;
   readonly cpuBackend:   string;
   readonly guestRamMiB:  number;
+  readonly loadProgram:  (file: File) => Promise<LoadResult>;
 }
 
 async function boot(): Promise<BootResult | null> {
@@ -151,6 +153,7 @@ async function boot(): Promise<BootResult | null> {
   let cpuBackend:   string | null = null;
   let adapterLabel: string | null = null;
   let layout:       MemoryLayout | null = null;
+  const pendingLoads: Array<(result: LoadResult) => void> = [];
 
   function slotGlyph(slot: Slot): string {
     return slot === "ready" ? "ok" : slot === "failed" ? "fail" : "…";
@@ -178,6 +181,8 @@ async function boot(): Promise<BootResult | null> {
         cpuSlot = "ready";
         updateStatus();
         resolve();
+      } else if (msg.type === "load-result") {
+        pendingLoads.shift()?.({ code: msg.code, message: msg.message });
       } else if (msg.type === "halted") {
         appendLogLine("warn", "cpu halted");
       }
@@ -210,6 +215,12 @@ async function boot(): Promise<BootResult | null> {
 
   await Promise.race([Promise.all([cpuReady, gpuReady]), timeout]);
 
+  const loadProgram = (file: File): Promise<LoadResult> =>
+    new Promise((resolve) => {
+      pendingLoads.push(resolve);
+      cpuWorker.postMessage({ type: "load", file } satisfies MainToCPUMessage);
+    });
+
   /* rAF stops in hidden tabs, freezing input writes (§18); auto-pause
    * keeps the policy explicit instead of leaving it as a silent symptom. */
   document.addEventListener("visibilitychange", () => {
@@ -225,6 +236,7 @@ async function boot(): Promise<BootResult | null> {
     adapterLabel: adapterLabel ?? "unavailable",
     cpuBackend:   cpuBackend   ?? "unavailable",
     guestRamMiB:  finalLayout ? finalLayout.guestRamSize / (1024 * 1024) : 0,
+    loadProgram,
   };
 }
 
