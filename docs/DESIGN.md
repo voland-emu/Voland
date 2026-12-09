@@ -1147,7 +1147,7 @@ Summary; details and status are in WASM_JIT.md J11. The baseline is wasm32 with 
 Ideas only. Hard rule 2 applies to Ballistic exactly as to any emulator: read for behavior, reimplement, never copy. Inherited:
 
 - **Differential fuzzing against Unicorn.** Random ARM64 instructions run through Voland's interpreter and through Unicorn from the same pre-state, and the post-states are compared. This is a native-only test harness that is never shipped (Unicorn is GPLv2). It checks the Phase 2 interpreter, and through it the decoder that `wasm_jit` shares. It generates vectors in the same encoding / pre-state / post-state form as the hand-written instruction tests.
-- **A decoder generated from ARM's machine-readable A64 specification.** Voland writes its own generator over ARM's data, not over Ballistic's tables. It lands with the Phase 2 interpreter and emits the record format `wasm_jit` consumes (WASM_JIT.md J3).
+- **A generated A64 decoder.** Voland writes its own generator, not Ballistic's tables. It lands with the Phase 2 interpreter and emits the record format `wasm_jit` consumes (WASM_JIT.md J3). *Deviation, v3.34:* the generator reads a Voland-authored encoding table (`core/cpu/a64/forms/*.forms`, one form per line in the style of ARM's encoding diagrams), not ARM's machine-readable XML. The table is the project's own text, so no ARM data and no license question enters the tree (WASM_JIT.md J17 question 2). Its correctness is not taken on trust: the decoder is checked against LLVM's assembler and disassembler as an independent oracle, and the Unicorn differential fuzzer above remains the follow-up that closes the question.
 - **A cheap tier 1 with peephole rewrites during emission.** A Voland tier 2 is gated on profiling, since the browser already tiers compiled WASM.
 - **Structured SSA, if a compiler IR is ever needed beyond the predecoded records.** Ballistic's IR design uses structured control flow (if/loop scopes, symmetric yields). WASM's control flow is also structured (`block`/`loop`/`if`), which fits far better than a flat basic-block IR. It stays in reserve and is not built speculatively.
 - **Cache-footprint discipline for C hot paths:** hoist loads past aliasing hazards in loops, 64-byte-align shared singletons, order struct fields largest-first, and pad explicitly. This applies to the vmm walk, the scheduler, the dispatcher and the register file; `A64_State`'s control block is one cache line for this reason.
@@ -2574,7 +2574,7 @@ Build-verified: both the `native-noop` and `web` presets configure, compile, and
 
 ### Phase 2 — First Instructions
 
-- [ ] Interpreter backend (partial ARM64), all memory access via vmm. Its decoder is generated from ARM's machine-readable A64 spec and emits the record format `wasm_jit` shares (WASM_JIT.md J3), checked by Unicorn differential fuzzing (§10)
+- [ ] Interpreter backend (partial ARM64), all memory access via vmm. Its decoder is generated from an A64 encoding table and emits the record format `wasm_jit` shares (WASM_JIT.md J3), checked by Unicorn differential fuzzing (§10). *Partly landed (v3.34), so the box stays open: `core/cpu/a64/` holds the generator's output (235 forms, with the per-form metadata table of WASM_JIT.md J3), and `core/cpu/backends/interpreter/` executes the integer set: arithmetic, logic, bitfield, multiply and divide, conditional select and compare, branches, single and pair loads and stores in every addressing mode, literal loads, hints and barriers, SVC and BRK, and the system registers a Horizon title touches. Every guest access goes through `vmm`. Tested by 252 instruction vectors and decoder, bounded-execution and fault-precision suites, and run in CI under `native-interpreter` beside `native-noop`. Not yet: FP and Advanced SIMD, exclusives and atomics, the Crypto Extension (J17 question 1), and the Unicorn differential fuzzer (a separate PR).*
 - [ ] NRO loader — homebrew is this phase's proof of life
 - [ ] **Guest thread scheduler** (§7): virtual cores, bounded run, exit reasons, wait objects, virtual time and pacing; the CPU worker driver (§6)
 - [ ] Threading + sync HLE (CreateThread, StartThread, SleepThread, WaitSynchronization) on the scheduler
@@ -2721,9 +2721,18 @@ The format of this register is "what could go wrong," not "what will go wrong." 
 
 ---
 
-*Document version: 3.33.0*
+*Document version: 3.34.0*
 *Last updated: December 2026*
 *Maintained by: proxy-alt and Null6598*
+
+### Changelog v3.33 → v3.34 (summary)
+
+- **§25 Phase 2 opens; the interpreter backend lands in part.** `core/cpu/a64/` is the shared decoder (§10, WASM_JIT.md J3): `tools/a64gen/a64gen.py` turns `forms/*.forms` into `gen/a64_op.h` and `gen/a64_decode.c`, which are committed, and the `a64gen_check` test fails if they drift. `core/cpu/backends/interpreter/` is the backend, selected with `-DCPU_BACKEND=interpreter` (new `native-interpreter` preset and CI job). The Phase 2 checkbox stays open for FP/SIMD, exclusives, the Crypto Extension and the Unicorn fuzzer.
+  - **Deviation: the generator reads a Voland-authored encoding table, not ARM's machine-readable XML** (§10 inherited ideas, §25). Decided with the maintainer. It removes the license question (WASM_JIT.md J17 question 2) and keeps ARM's data out of the tree. In exchange the decoder is validated externally: 413,000 words compared with LLVM's disassembler gave no false accepts and no missed encodings in the covered groups. WASM_JIT.md J3, J17 and J18 are updated.
+  - **§7 as implemented:** one retired instruction is one cycle. The budget is tested only at check events (a taken backward direct branch, including a branch to itself, or any indirect branch), so a run can overrun it by up to one loop body. SVC retires, leaves PC past the instruction and exits `CPU_EXIT_SVC`. BRK and undefined encodings leave PC on the instruction, do not retire, and exit with `fault_address` set. YIELD, WFE and WFI retire and end the quantum. Faults are precise: a faulting load, store or pair leaves registers and writeback bases untouched.
+  - **§8:** `CPU_Register_File.pstate` holds NZCV in bits 31:28 (`CPU_PSTATE_NZCV_SHIFT`, `_MASK`). `cpu.h` names the system registers the interpreter implements (TPIDR_EL0, TPIDRRO_EL0, NZCV, FPCR, FPSR, CTR_EL0, DCZID_EL0, CNTFRQ_EL0, CNTPCT_EL0, CNTVCT_EL0); any other MRS or MSR is an undefined exit, as is a write to a read-only one. DC ZVA clears a 64-byte block. The counter registers read `core/common/virtual_time.h`, the §7 formulas (`cycles × 8 / 425`, `cycles × 50 / 51`).
+  - **Tests:** `a64_decode_test`, `a64_vector_test` (data-driven, encodings assembled by LLVM, expectations written by hand), `interpreter_test`, `a64gen_check`. `smoke_phase0`, `loader_smoke` and `thread_test` asserted the noop backend's "always burns the budget" contract; they now assert the interpreter's precise fetch fault when the backend is not noop.
+  - Standing review note: `interpreter.c` allocates its state with `calloc` in `create()`, as `noop.c` does. It is not a hot path.
 
 ### Changelog v3.32 → v3.33 (summary)
 

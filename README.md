@@ -4,7 +4,7 @@ A Nintendo Switch emulator targeting the web as a primary platform, with native 
 
 Play Switch games in your browser. No installation. No setup beyond providing your own keys and games.
 
-> **Status:** Early development: **Phase 1 (Load & Memory)** of [DESIGN.md §25](docs/DESIGN.md#25-development-phases). Phase 0 and most of Phase 1 have landed and pass CI natively and under Emscripten: the softmmu, decrypted-NCA and NSO loading with process bootstrap, TLS, the memory SVCs, minimal IPC with an `sm:` stub, and the wasm32 memory model (a ~4 GiB shared memory that the e2e allocates in Chromium, Firefox and WebKit). The input region (seqlock-shared controller, motion, touch and rumble state) and a file picker that explains encrypted input and links the dumping guide have landed (covered by an e2e test), which completes Phase 1's task list. Next is Phase 2, the interpreter and the first guest instructions. Nothing executes guest code yet: the interpreter arrives in Phase 2, and the web JIT (Voland's own ARM64→WASM translator, `wasm_jit`, designed in [WASM_JIT.md](docs/WASM_JIT.md)) lands in Phase 5.
+> **Status:** Early development: **Phase 2 (First Instructions)** of [DESIGN.md §25](docs/DESIGN.md#25-development-phases). Phases 0 and 1 are complete: the softmmu, decrypted-NCA and NSO loading with process bootstrap, the memory SVCs, minimal IPC and the input region all pass CI natively and under Emscripten. Phase 2 has begun with the interpreter backend: a generated A64 decoder and an interpreter for the integer instruction set, branches, loads and stores and the system instructions a Horizon title uses, tested by data-driven instruction vectors. Next in Phase 2 are the NRO loader and the guest scheduler, so no real program runs yet; FP/SIMD, exclusives and the Unicorn differential fuzzer are still to come, and the web JIT (`wasm_jit`, [WASM_JIT.md](docs/WASM_JIT.md)) lands in Phase 5.
 
 ---
 
@@ -67,7 +67,7 @@ The CPU backend vtable means Voland is not blocked on any recompiler. Current ba
 | Backend | Status | Notes |
 |---|---|---|
 | noop | Complete | Default - everything except game execution is testable |
-| interpreter | Planned (Phase 2; predecoded form in Phase 5) | Slow but correct, unblocks homebrew; the execution path on every platform until a JIT lands |
+| interpreter | Partial (Phase 2: integer A64, no FP/SIMD yet; predecoded form in Phase 5) | Slow but correct, unblocks homebrew; the execution path on every platform until a JIT lands |
 | wasm_jit | Designed, Phase 5 | Primary target on web - ARM64 → WASM translation of hot code regions |
 | ballistic | Optional | Desktop x86 only, wired in when upstream instruction coverage is sufficient |
 
