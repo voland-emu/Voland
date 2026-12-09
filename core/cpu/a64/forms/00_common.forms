@@ -1,0 +1,23 @@
+# Shared variant dimensions. See tools/a64gen/a64gen.py for the file syntax.
+#
+# The tables are Voland's own: encodings written from the instruction-class
+# diagrams in the Arm Architecture Reference Manual's A64 encoding chapters,
+# covering the subset the Phase 2 interpreter executes. They are not ARM's
+# machine-readable specification (DESIGN.md section 25, Phase 2 deviation;
+# WASM_JIT.md J17 question 2).
+
+# Operand width: W is the 32-bit form (sf=0), X the 64-bit form (sf=1).
+group SZ: W(sf=0,dsz=32) X(sf=1,dsz=64)
+
+# Single-register load/store access types, shared by every addressing mode.
+#   size  log2 of the access size (the size field)
+#   opc   the opc field: 0 store, 1 zero-extending load, 2/3 sign-extending loads
+#   bytes access size; dsz width of the transfer register
+#   sx    sign-extend the loaded value
+#   tr/tw registers the access reads/writes through Rt
+group ACC: STRB(size=0,opc=0,bytes=1,dsz=32,sx=0,mem=store,tr=rd:zr,tw=-) STRH(size=1,opc=0,bytes=2,dsz=32,sx=0,mem=store,tr=rd:zr,tw=-) STRW(size=2,opc=0,bytes=4,dsz=32,sx=0,mem=store,tr=rd:zr,tw=-) STRX(size=3,opc=0,bytes=8,dsz=64,sx=0,mem=store,tr=rd:zr,tw=-) LDRB(size=0,opc=1,bytes=1,dsz=32,sx=0,mem=load,tr=-,tw=rd:zr) LDRH(size=1,opc=1,bytes=2,dsz=32,sx=0,mem=load,tr=-,tw=rd:zr) LDRW(size=2,opc=1,bytes=4,dsz=32,sx=0,mem=load,tr=-,tw=rd:zr) LDRX(size=3,opc=1,bytes=8,dsz=64,sx=0,mem=load,tr=-,tw=rd:zr) LDRSBX(size=0,opc=2,bytes=1,dsz=64,sx=1,mem=load,tr=-,tw=rd:zr) LDRSBW(size=0,opc=3,bytes=1,dsz=32,sx=1,mem=load,tr=-,tw=rd:zr) LDRSHX(size=1,opc=2,bytes=2,dsz=64,sx=1,mem=load,tr=-,tw=rd:zr) LDRSHW(size=1,opc=3,bytes=2,dsz=32,sx=1,mem=load,tr=-,tw=rd:zr) LDRSW(size=2,opc=2,bytes=4,dsz=64,sx=1,mem=load,tr=-,tw=rd:zr)
+
+# Pair load/store access types.
+#   opc   the opc field: 0 32-bit, 1 LDPSW, 2 64-bit
+#   scale log2 of the element size (the imm7 scale)
+group PAIR: STPW(opc=0,l=0,bytes=4,dsz=32,scale=2,sx=0,mem=store,tr=rd:zr ra:zr,tw=-) STPX(opc=2,l=0,bytes=8,dsz=64,scale=3,sx=0,mem=store,tr=rd:zr ra:zr,tw=-) LDPW(opc=0,l=1,bytes=4,dsz=32,scale=2,sx=0,mem=load,tr=-,tw=rd:zr ra:zr) LDPX(opc=2,l=1,bytes=8,dsz=64,scale=3,sx=0,mem=load,tr=-,tw=rd:zr ra:zr) LDPSW(opc=1,l=1,bytes=4,dsz=64,scale=2,sx=1,mem=load,tr=-,tw=rd:zr ra:zr)

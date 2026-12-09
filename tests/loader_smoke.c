@@ -188,8 +188,15 @@ int main(void) {
   CHECK(regs->sp == emu.process.main_thread_stack.base + npdm.main_thread_stack_size);
   CHECK(emu.cpu_backend->get_sys_reg(emu.cpu_state, CPU_SYSREG_TPIDRRO_EL0) ==
         emu.process.main_thread_tls_gva);
-  /* The noop backend still honors the bounded-run contract on it. */
-  CHECK(emulator_run(&emu, 100) == CPU_EXIT_CYCLES_ELAPSED);
+  /* The noop backend still honors the bounded-run contract on it. A real
+   * backend executes the fixture's placeholder bytes instead, which are not
+   * valid A64, so it faults on the first instruction, at the entry point. */
+  if (strcmp(emu.cpu_backend->name, "noop") == 0) {
+    CHECK(emulator_run(&emu, 100) == CPU_EXIT_CYCLES_ELAPSED);
+  } else {
+    CHECK(emulator_run(&emu, 100) == CPU_EXIT_FAULT);
+    CHECK(emu.cpu_backend->get_fault_address(emu.cpu_state) == emu.process.entry_point);
+  }
   /* One program at a time; unload then reload works. */
   CHECK_CODE(emulator_load_program(&emu, &file, 0), RESULT_INVALID_ARGUMENT);
   emulator_unload_program(&emu);

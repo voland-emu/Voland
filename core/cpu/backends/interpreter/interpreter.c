@@ -1,0 +1,961 @@
+/**
+ * The A64 interpreter backend. See interpreter.h and docs/DESIGN.md
+ * sections 7 (bounded execution), 8 (the backend interface) and 10.
+ *
+ * Execution contract (section 7):
+ *   - A cycle is one retired instruction. run() stops only at a check
+ *     event with the budget exhausted: a taken direct branch whose target is
+ *     at or below its own address, or any indirect branch (BR, BLR, RET).
+ *     PC is then at the branch target.
+ *   - Faults are precise: PC and every register are as they were before the
+ *     faulting instruction, and a faulting instruction is not retired.
+ *   - SVC retires, advances PC past itself (the preferred return address),
+ *     calls the SVC handler, and exits with CPU_EXIT_SVC. The handler may
+ *     leave the thread waiting; the scheduler decides what runs next.
+ *   - BRK, an undefined encoding and a memory fault leave PC at the
+ *     instruction. YIELD, WFE and WFI retire and end the quantum early.
+ *
+ * Not implemented yet, so they exit through the undefined-instruction path:
+ * FP/SIMD, exclusives and atomics, the crypto extensions. Each is a
+ * follow-up on the Phase 2 list (docs/DESIGN.md section 25).
+ */
+#include "cpu/backends/interpreter/interpreter.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+#include "common/assert.h"
+#include "common/virtual_time.h"
+#include "cpu/a64/decode_support.h"
+#include "cpu/a64/decoder.h"
+
+#define BITS_32 32u
+#define BITS_64 64u
+#define MASK_32 0xFFFFFFFFull
+#define BYTES_IN_PAIR_MAX 16u
+#define INSTRUCTION_BYTES 4u
+#define INSTRUCTION_ALIGN_MASK (INSTRUCTION_BYTES - 1u)
+#define CONDITION_NEVER_ALIAS 15u
+#define CTR_EL0_VALUE 0x8444C004ull /* Cortex-A57: 64-byte lines, PIPT instruction cache */
+#define BITS_PER_BYTE 8u
+
+/* SYS operand (A64_SYS_OPERAND_PACK) of the cache maintenance the interpreter acts on. */
+#define SYS_OPERAND_DC_ZVA A64_SYS_OPERAND_PACK(3u, 7u, 4u, 1u)
+
+typedef struct InterpreterState {
+  CPU_Register_File regs;
+
+  uint64_t fault_address;
+  uint64_t cycles_consumed; /* retired during the latest run() or step() */
+  uint64_t cycles_total;    /* retired since create: backs the system counter */
+
+  /* System registers HLE and guest code touch (see CPU_SYSREG_*). */
+  uint64_t tpidrro_el0;
+  uint64_t tpidr_el0;
+  uint64_t fpcr;
+  uint64_t fpsr;
+
+  VMM_Context *vmm;
+  const uint64_t *l1; /* the vmm's L1 table, fetched once at create */
+  void *userdata;
+  CPU_SVC_Handler svc_handler;
+  CPU_Undefined_Handler undefined_handler;
+  CPU_Breakpoint_Handler breakpoint_handler;
+} InterpreterState;
+
+/* What one executed instruction means for the run loop. */
+typedef enum Outcome {
+  OUTCOME_CONTINUE,    /* retired; keep going */
+  OUTCOME_CHECK_EVENT, /* retired a taken backward or indirect branch (section 7) */
+  OUTCOME_SVC,
+  OUTCOME_YIELD,       /* YIELD, WFE, WFI: quantum ends early */
+  OUTCOME_BREAKPOINT,
+  OUTCOME_FAULT,       /* memory fault or undefined instruction; PC unchanged */
+} Outcome;
+
+/* ------------------------------------------------------------------ */
+/* Register, flag and width helpers.                                   */
+/* ------------------------------------------------------------------ */
+
+static inline uint64_t width_mask(uint32_t bits) {
+  return bits == BITS_64 ? ~(uint64_t)0 : MASK_32;
+}
+
+static inline uint64_t read_gpr(const InterpreterState *s, uint8_t field, bool field_is_sp) {
+  if (field == A64_REGISTER_FIELD_31) return field_is_sp ? s->regs.sp : 0;
+  SWITCH_ASSERT(field <= 30, "read_gpr: register field out of range");
+  return s->regs.x[field];
+}
+
+static inline void write_gpr(InterpreterState *s, uint8_t field, bool field_is_sp, uint64_t value) {
+  if (field == A64_REGISTER_FIELD_31) {
+    if (field_is_sp) s->regs.sp = value;
+    return;
+  }
+  SWITCH_ASSERT(field <= 30, "write_gpr: register field out of range");
+  s->regs.x[field] = value;
+}
+
+static inline bool field_is_sp(const A64_Op_Info *info, uint8_t which) {
+  return (info->sp_operands & which) != 0;
+}
+
+static inline uint32_t get_nzcv(const InterpreterState *s) {
+  return (s->regs.pstate & CPU_PSTATE_NZCV_MASK) >> CPU_PSTATE_NZCV_SHIFT;
+}
+
+static inline void set_nzcv(InterpreterState *s, uint32_t nzcv) {
+  s->regs.pstate = (s->regs.pstate & ~CPU_PSTATE_NZCV_MASK) |
+                   ((nzcv << CPU_PSTATE_NZCV_SHIFT) & CPU_PSTATE_NZCV_MASK);
+}
+
+static inline uint64_t sign_extend(uint64_t value, uint32_t bits) {
+  return bits >= BITS_64 ? value : A64_SEXT(value & a64_ones(bits), bits);
+}
+
+static bool condition_holds(uint32_t cond, uint32_t nzcv) {
+  const bool n = (nzcv & A64_FLAG_N) != 0;
+  const bool z = (nzcv & A64_FLAG_Z) != 0;
+  const bool c = (nzcv & A64_FLAG_C) != 0;
+  const bool v = (nzcv & A64_FLAG_V) != 0;
+  bool result = false;
+  switch (cond >> 1) {
+    case 0: result = z; break;                 /* EQ, NE */
+    case 1: result = c; break;                 /* CS, CC */
+    case 2: result = n; break;                 /* MI, PL */
+    case 3: result = v; break;                 /* VS, VC */
+    case 4: result = c && !z; break;           /* HI, LS */
+    case 5: result = n == v; break;            /* GE, LT */
+    case 6: result = (n == v) && !z; break;    /* GT, LE */
+    default: result = true; break;             /* AL, NV */
+  }
+  /* The low bit inverts every condition except AL (14) and NV (15), which are both "always". */
+  if ((cond & 1u) && cond != CONDITION_NEVER_ALIAS) result = !result;
+  return result;
+}
+
+/* ------------------------------------------------------------------ */
+/* Arithmetic and logic.                                               */
+/* ------------------------------------------------------------------ */
+
+/* The architecture's AddWithCarry, with NZCV as the A64_FLAG_* nibble. */
+static uint64_t add_with_carry(uint64_t x, uint64_t y, uint32_t carry_in, uint32_t bits,
+                               uint32_t *nzcv) {
+  const uint64_t mask = width_mask(bits);
+  x &= mask;
+  y &= mask;
+  const uint64_t partial = (x + y) & mask;
+  const uint64_t result = (partial + carry_in) & mask;
+  const bool carry_partial = partial < x;
+  const bool carry_final = result < partial;
+  const uint32_t sign_shift = bits - 1u;
+  const bool overflow = ((((x ^ result) & (y ^ result)) >> sign_shift) & 1u) != 0;
+  *nzcv = (((result >> sign_shift) & 1u) ? A64_FLAG_N : 0u) | (result == 0 ? A64_FLAG_Z : 0u) |
+          ((carry_partial || carry_final) ? A64_FLAG_C : 0u) | (overflow ? A64_FLAG_V : 0u);
+  return result;
+}
+
+/* a + b, or a - b (as a + ~b + 1, carry_in = 1) with an optional carry. */
+static uint64_t add_sub(InterpreterState *s, uint64_t a, uint64_t b, bool subtract,
+                        uint32_t carry_in, uint32_t bits, bool set_flags) {
+  const uint64_t mask = width_mask(bits);
+  uint32_t nzcv = 0;
+  const uint64_t result = add_with_carry(a, subtract ? ~b & mask : b, carry_in, bits, &nzcv);
+  if (set_flags) set_nzcv(s, nzcv);
+  return result;
+}
+
+static uint64_t shift_value(uint64_t value, uint32_t type, uint32_t amount, uint32_t bits) {
+  const uint64_t mask = width_mask(bits);
+  value &= mask;
+  if (amount == 0) return value;
+  switch (type) {
+    case A64_SHIFT_LSL: return (value << amount) & mask;
+    case A64_SHIFT_LSR: return value >> amount;
+    case A64_SHIFT_ASR: {
+      const bool negative = ((value >> (bits - 1u)) & 1u) != 0;
+      const uint64_t shifted = value >> amount;
+      return (negative ? shifted | (~(uint64_t)0 << (bits - amount)) : shifted) & mask;
+    }
+    default: return a64_ror(value, amount, bits);
+  }
+}
+
+static uint64_t extend_value(uint64_t value, uint32_t option, uint32_t left_shift) {
+  switch (option) {
+    case A64_EXTEND_UXTB: value &= 0xFFu; break;
+    case A64_EXTEND_UXTH: value &= 0xFFFFu; break;
+    case A64_EXTEND_UXTW: value &= MASK_32; break;
+    case A64_EXTEND_UXTX: break;
+    case A64_EXTEND_SXTB: value = sign_extend(value, 8u); break;
+    case A64_EXTEND_SXTH: value = sign_extend(value, 16u); break;
+    case A64_EXTEND_SXTW: value = sign_extend(value, 32u); break;
+    default: break; /* SXTX */
+  }
+  return value << left_shift;
+}
+
+static void set_logic_flags(InterpreterState *s, uint64_t result, uint32_t bits) {
+  set_nzcv(s, ((result >> (bits - 1u)) & 1u ? A64_FLAG_N : 0u) | (result == 0 ? A64_FLAG_Z : 0u));
+}
+
+static uint64_t logic_op(uint32_t opc, uint64_t a, uint64_t b) {
+  switch (opc) {
+    case A64_LOGIC_ORR: return a | b;
+    case A64_LOGIC_EOR: return a ^ b;
+    default: return a & b; /* AND, ANDS */
+  }
+}
+
+static uint32_t count_leading_zeros(uint64_t value, uint32_t bits) {
+  uint32_t count = 0;
+  for (uint32_t bit = bits; bit > 0; bit--) {
+    if ((value >> (bit - 1u)) & 1u) break;
+    count++;
+  }
+  return count;
+}
+
+static uint64_t reverse_bits(uint64_t value, uint32_t bits) {
+  uint64_t result = 0;
+  for (uint32_t bit = 0; bit < bits; bit++) result |= ((value >> bit) & 1u) << (bits - 1u - bit);
+  return result;
+}
+
+/* Reverses the order of the bytes inside each `chunk_bytes` group. */
+static uint64_t reverse_bytes(uint64_t value, uint32_t bits, uint32_t chunk_bytes) {
+  uint64_t result = 0;
+  const uint32_t bytes = bits / BITS_PER_BYTE;
+  for (uint32_t index = 0; index < bytes; index++) {
+    const uint32_t chunk_base = index - (index % chunk_bytes);
+    const uint32_t mirrored = chunk_base + (chunk_bytes - 1u - (index % chunk_bytes));
+    result |= ((value >> (index * BITS_PER_BYTE)) & 0xFFu) << (mirrored * BITS_PER_BYTE);
+  }
+  return result;
+}
+
+static uint64_t unsigned_multiply_high(uint64_t a, uint64_t b) {
+  const uint64_t a_low = a & MASK_32, a_high = a >> 32;
+  const uint64_t b_low = b & MASK_32, b_high = b >> 32;
+  const uint64_t low_low = a_low * b_low;
+  const uint64_t high_low = a_high * b_low + (low_low >> 32);
+  const uint64_t low_high = a_low * b_high + (high_low & MASK_32);
+  return a_high * b_high + (high_low >> 32) + (low_high >> 32);
+}
+
+static uint64_t signed_multiply_high(uint64_t a, uint64_t b) {
+  uint64_t high = unsigned_multiply_high(a, b);
+  if ((int64_t)a < 0) high -= b;
+  if ((int64_t)b < 0) high -= a;
+  return high;
+}
+
+/* ------------------------------------------------------------------ */
+/* Guest memory (section 5): every access walks the vmm tables.         */
+/* ------------------------------------------------------------------ */
+
+static bool fetch_instruction(InterpreterState *s, uint64_t pc, uint32_t *word) {
+  if (!s->l1 || (pc & INSTRUCTION_ALIGN_MASK) != 0) {
+    s->fault_address = pc;
+    return false;
+  }
+  VMM_Fault fault;
+  const uint8_t *host = vmm_translate_inline(s->l1, pc, VMM_PERM_X, &fault);
+  if (!host) {
+    s->fault_address = fault.gva;
+    return false;
+  }
+  memcpy(word, host, sizeof(*word));
+  return true;
+}
+
+static bool guest_read(InterpreterState *s, uint64_t address, void *out, uint32_t size) {
+  VMM_Fault fault;
+  if (!s->l1) {
+    s->fault_address = address;
+    return false;
+  }
+  if (vmm_access_crosses_page(address, size)) {
+    if (vmm_read_cross_page(s->l1, address, out, size, &fault)) return true;
+  } else {
+    const uint8_t *host = vmm_translate_inline(s->l1, address, VMM_PERM_R, &fault);
+    if (host) {
+      memcpy(out, host, size);
+      return true;
+    }
+  }
+  s->fault_address = fault.gva;
+  return false;
+}
+
+static bool guest_write(InterpreterState *s, uint64_t address, const void *src, uint32_t size) {
+  VMM_Fault fault;
+  if (!s->l1) {
+    s->fault_address = address;
+    return false;
+  }
+  if (vmm_access_crosses_page(address, size)) {
+    if (vmm_write_cross_page(s->l1, address, src, size, &fault)) return true;
+  } else {
+    uint8_t *host = vmm_translate_inline(s->l1, address, VMM_PERM_W, &fault);
+    if (host) {
+      memcpy(host, src, size);
+      return true;
+    }
+  }
+  s->fault_address = fault.gva;
+  return false;
+}
+
+/* ------------------------------------------------------------------ */
+/* Retirement and control flow.                                         */
+/* ------------------------------------------------------------------ */
+
+static void retire(InterpreterState *s) {
+  s->cycles_consumed++;
+  s->cycles_total++;
+}
+
+static Outcome retire_sequential(InterpreterState *s) {
+  s->regs.pc += INSTRUCTION_BYTES;
+  retire(s);
+  return OUTCOME_CONTINUE;
+}
+
+/* A taken direct branch is a check event only when it goes backward (section 7). */
+static Outcome retire_direct_branch(InterpreterState *s, uint64_t target) {
+  const uint64_t from = s->regs.pc;
+  s->regs.pc = target;
+  retire(s);
+  return target <= from ? OUTCOME_CHECK_EVENT : OUTCOME_CONTINUE;
+}
+
+static Outcome retire_indirect_branch(InterpreterState *s, uint64_t target) {
+  s->regs.pc = target;
+  retire(s);
+  return OUTCOME_CHECK_EVENT;
+}
+
+static Outcome raise_undefined(InterpreterState *s, uint32_t word) {
+  s->fault_address = s->regs.pc;
+  if (s->undefined_handler) s->undefined_handler((CPU_State *)s, word, s->userdata);
+  return OUTCOME_FAULT;
+}
+
+/* ------------------------------------------------------------------ */
+/* Instruction families.                                                */
+/* ------------------------------------------------------------------ */
+
+static Outcome exec_addsub_imm(InterpreterState *s, const A64_Insn *insn, const A64_Op_Info *info) {
+  const uint32_t bits = info->datasize;
+  const uint64_t a = read_gpr(s, insn->rn, field_is_sp(info, A64_GPR_RN));
+  const bool subtract = (insn->aux & A64_AUX_BIT0) != 0;
+  const uint64_t result =
+      add_sub(s, a, insn->imm, subtract, subtract ? 1u : 0u, bits, info->flags_written != 0);
+  write_gpr(s, insn->rd, field_is_sp(info, A64_GPR_RD), result);
+  return retire_sequential(s);
+}
+
+static Outcome exec_logic_imm(InterpreterState *s, const A64_Insn *insn, const A64_Op_Info *info) {
+  const uint32_t bits = info->datasize;
+  const uint32_t opc = insn->aux & A64_AUX_LOGIC_OPC_MASK;
+  const uint64_t result = logic_op(opc, read_gpr(s, insn->rn, false), insn->imm) & width_mask(bits);
+  if (opc == A64_LOGIC_ANDS) set_logic_flags(s, result, bits);
+  write_gpr(s, insn->rd, field_is_sp(info, A64_GPR_RD), result);
+  return retire_sequential(s);
+}
+
+static Outcome exec_move_wide(InterpreterState *s, const A64_Insn *insn, const A64_Op_Info *info) {
+  const uint64_t mask = width_mask(info->datasize);
+  const uint32_t opc = insn->aux & A64_AUX_MOVW_OPC_MASK;
+  const uint32_t shift = A64_AUX_FIELD(insn->aux, A64_AUX_MOVW_SHIFT_POS, A64_AUX_MOVW_SHIFT_MASK);
+  uint64_t result;
+  if (opc == A64_MOVW_MOVN) {
+    result = ~insn->imm & mask;
+  } else if (opc == A64_MOVW_MOVK) {
+    result = (read_gpr(s, insn->rd, false) & ~((uint64_t)0xFFFFu << shift)) | insn->imm;
+  } else {
+    result = insn->imm;
+  }
+  write_gpr(s, insn->rd, false, result & mask);
+  return retire_sequential(s);
+}
+
+static Outcome exec_pcrel(InterpreterState *s, const A64_Insn *insn) {
+  const uint64_t base = (insn->aux & A64_AUX_BIT0) ? (s->regs.pc & ~VMM_PAGE_OFFSET_MASK) : s->regs.pc;
+  write_gpr(s, insn->rd, false, base + insn->imm);
+  return retire_sequential(s);
+}
+
+static Outcome exec_bitfield(InterpreterState *s, const A64_Insn *insn, const A64_Op_Info *info) {
+  const uint32_t bits = info->datasize;
+  const uint32_t imms = A64_AUX_FIELD(insn->aux, 0, A64_AUX_BF_FIELD_MASK);
+  const uint32_t immr = A64_AUX_FIELD(insn->aux, A64_AUX_BF_IMMR_POS, A64_AUX_BF_FIELD_MASK);
+  const uint32_t opc = A64_AUX_FIELD(insn->aux, A64_AUX_BF_OPC_POS, A64_AUX_BF_OPC_MASK);
+  uint64_t wmask, tmask;
+  a64_decode_bitfield_masks(bits == BITS_64 ? 1u : 0u, imms, immr, bits, &wmask, &tmask);
+
+  const uint64_t destination = (opc == A64_BF_BFM) ? read_gpr(s, insn->rd, false) : 0;
+  const uint64_t source = read_gpr(s, insn->rn, false) & width_mask(bits);
+  const uint64_t bottom = (destination & ~wmask) | (a64_ror(source, immr, bits) & wmask);
+  uint64_t top = destination;
+  if (opc == A64_BF_SBFM) top = ((source >> imms) & 1u) ? width_mask(bits) : 0;
+  write_gpr(s, insn->rd, false, ((top & ~tmask) | (bottom & tmask)) & width_mask(bits));
+  return retire_sequential(s);
+}
+
+static Outcome exec_extract(InterpreterState *s, const A64_Insn *insn, const A64_Op_Info *info) {
+  const uint32_t bits = info->datasize;
+  const uint32_t lsb = insn->aux;
+  const uint64_t high = read_gpr(s, insn->rn, false) & width_mask(bits);
+  const uint64_t low = read_gpr(s, insn->rm, false) & width_mask(bits);
+  const uint64_t result = lsb == 0 ? low : ((low >> lsb) | (high << (bits - lsb))) & width_mask(bits);
+  write_gpr(s, insn->rd, false, result);
+  return retire_sequential(s);
+}
+
+static Outcome exec_addsub_shift(InterpreterState *s, const A64_Insn *insn, const A64_Op_Info *info) {
+  const uint32_t bits = info->datasize;
+  const uint32_t amount = insn->aux & A64_AUX_SHIFT_AMOUNT_MASK;
+  const uint32_t type = A64_AUX_FIELD(insn->aux, A64_AUX_SHIFT_TYPE_POS, A64_AUX_SHIFT_TYPE_MASK);
+  const bool subtract = A64_AUX_FIELD(insn->aux, A64_AUX_ADDSUB_SUBTRACT_POS, 1u) != 0;
+  const uint64_t operand = shift_value(read_gpr(s, insn->rm, false), type, amount, bits);
+  const uint64_t result = add_sub(s, read_gpr(s, insn->rn, false), operand, subtract,
+                                  subtract ? 1u : 0u, bits, info->flags_written != 0);
+  write_gpr(s, insn->rd, false, result);
+  return retire_sequential(s);
+}
+
+static Outcome exec_addsub_ext(InterpreterState *s, const A64_Insn *insn, const A64_Op_Info *info) {
+  const uint32_t bits = info->datasize;
+  const uint32_t amount = insn->aux & A64_AUX_EXT_AMOUNT_MASK;
+  const uint32_t option = A64_AUX_FIELD(insn->aux, A64_AUX_EXT_OPTION_POS, A64_AUX_EXT_OPTION_MASK);
+  const bool subtract = A64_AUX_FIELD(insn->aux, A64_AUX_EXT_SUBTRACT_POS, 1u) != 0;
+  const uint64_t operand = extend_value(read_gpr(s, insn->rm, false), option, amount);
+  const uint64_t result =
+      add_sub(s, read_gpr(s, insn->rn, true), operand, subtract, subtract ? 1u : 0u, bits,
+              info->flags_written != 0);
+  write_gpr(s, insn->rd, field_is_sp(info, A64_GPR_RD), result);
+  return retire_sequential(s);
+}
+
+static Outcome exec_addsub_carry(InterpreterState *s, const A64_Insn *insn, const A64_Op_Info *info) {
+  const bool subtract = (insn->aux & A64_AUX_BIT0) != 0;
+  const uint32_t carry = (get_nzcv(s) & A64_FLAG_C) ? 1u : 0u;
+  const uint64_t result =
+      add_sub(s, read_gpr(s, insn->rn, false), read_gpr(s, insn->rm, false), subtract, carry,
+              info->datasize, info->flags_written != 0);
+  write_gpr(s, insn->rd, false, result);
+  return retire_sequential(s);
+}
+
+static Outcome exec_logic_shift(InterpreterState *s, const A64_Insn *insn, const A64_Op_Info *info) {
+  const uint32_t bits = info->datasize;
+  const uint64_t mask = width_mask(bits);
+  const uint32_t amount = insn->aux & A64_AUX_SHIFT_AMOUNT_MASK;
+  const uint32_t type = A64_AUX_FIELD(insn->aux, A64_AUX_SHIFT_TYPE_POS, A64_AUX_SHIFT_TYPE_MASK);
+  const uint32_t opc = A64_AUX_FIELD(insn->aux, A64_AUX_LOGIC_OPC_POS, A64_AUX_LOGIC_OPC_MASK);
+  const bool invert = A64_AUX_FIELD(insn->aux, A64_AUX_LOGIC_INVERT_POS, 1u) != 0;
+  uint64_t operand = shift_value(read_gpr(s, insn->rm, false), type, amount, bits);
+  if (invert) operand = ~operand & mask;
+  const uint64_t result = logic_op(opc, read_gpr(s, insn->rn, false) & mask, operand) & mask;
+  if (opc == A64_LOGIC_ANDS) set_logic_flags(s, result, bits);
+  write_gpr(s, insn->rd, false, result);
+  return retire_sequential(s);
+}
+
+static Outcome exec_shift_var(InterpreterState *s, const A64_Insn *insn, const A64_Op_Info *info) {
+  const uint32_t bits = info->datasize;
+  const uint32_t amount = (uint32_t)(read_gpr(s, insn->rm, false) % bits);
+  const uint32_t type = insn->aux & A64_AUX_SHIFT_VAR_TYPE_MASK;
+  write_gpr(s, insn->rd, false, shift_value(read_gpr(s, insn->rn, false), type, amount, bits));
+  return retire_sequential(s);
+}
+
+static Outcome exec_mul_add(InterpreterState *s, const A64_Insn *insn, const A64_Op_Info *info) {
+  const uint64_t mask = width_mask(info->datasize);
+  const uint64_t product = (read_gpr(s, insn->rn, false) & mask) * (read_gpr(s, insn->rm, false) & mask);
+  const uint64_t addend = read_gpr(s, insn->ra, false);
+  const bool subtract = (insn->aux & A64_AUX_BIT0) != 0;
+  write_gpr(s, insn->rd, false, (subtract ? addend - product : addend + product) & mask);
+  return retire_sequential(s);
+}
+
+static Outcome exec_mul_long(InterpreterState *s, const A64_Insn *insn) {
+  const bool subtract = (insn->aux & A64_AUX_BIT0) != 0;
+  const bool is_unsigned = A64_AUX_FIELD(insn->aux, A64_AUX_MUL_LONG_UNSIGNED_POS, 1u) != 0;
+  uint64_t a = read_gpr(s, insn->rn, false) & MASK_32;
+  uint64_t b = read_gpr(s, insn->rm, false) & MASK_32;
+  if (!is_unsigned) {
+    a = sign_extend(a, BITS_32);
+    b = sign_extend(b, BITS_32);
+  }
+  const uint64_t product = a * b; /* modulo 2^64 is the correct low half either way */
+  const uint64_t addend = read_gpr(s, insn->ra, false);
+  write_gpr(s, insn->rd, false, subtract ? addend - product : addend + product);
+  return retire_sequential(s);
+}
+
+static Outcome exec_mul_high(InterpreterState *s, const A64_Insn *insn) {
+  const uint64_t a = read_gpr(s, insn->rn, false);
+  const uint64_t b = read_gpr(s, insn->rm, false);
+  const bool is_unsigned = (insn->aux & A64_AUX_BIT0) != 0;
+  write_gpr(s, insn->rd, false, is_unsigned ? unsigned_multiply_high(a, b) : signed_multiply_high(a, b));
+  return retire_sequential(s);
+}
+
+static Outcome exec_div(InterpreterState *s, const A64_Insn *insn, const A64_Op_Info *info) {
+  const uint32_t bits = info->datasize;
+  const uint64_t mask = width_mask(bits);
+  const uint64_t dividend = read_gpr(s, insn->rn, false) & mask;
+  const uint64_t divisor = read_gpr(s, insn->rm, false) & mask;
+  uint64_t result = 0; /* division by zero yields zero on A64 */
+  if (divisor != 0) {
+    if ((insn->aux & A64_AUX_BIT0) != 0) {
+      const int64_t signed_dividend = (int64_t)sign_extend(dividend, bits);
+      const int64_t signed_divisor = (int64_t)sign_extend(divisor, bits);
+      if (signed_divisor == -1) {
+        result = (uint64_t)0 - (uint64_t)signed_dividend; /* INT_MIN / -1 wraps to INT_MIN */
+      } else {
+        result = (uint64_t)(signed_dividend / signed_divisor);
+      }
+    } else {
+      result = dividend / divisor;
+    }
+  }
+  write_gpr(s, insn->rd, false, result & mask);
+  return retire_sequential(s);
+}
+
+static Outcome exec_cond_select(InterpreterState *s, const A64_Insn *insn, const A64_Op_Info *info) {
+  const uint64_t mask = width_mask(info->datasize);
+  const uint32_t cond = insn->aux & A64_AUX_COND_MASK;
+  const bool invert = A64_AUX_FIELD(insn->aux, A64_AUX_SELECT_INVERT_POS, 1u) != 0;
+  const bool increment = A64_AUX_FIELD(insn->aux, A64_AUX_SELECT_INCREMENT_POS, 1u) != 0;
+  uint64_t result;
+  if (condition_holds(cond, get_nzcv(s))) {
+    result = read_gpr(s, insn->rn, false);
+  } else {
+    result = read_gpr(s, insn->rm, false);
+    if (invert) result = ~result;
+    if (increment) result += 1u;
+  }
+  write_gpr(s, insn->rd, false, result & mask);
+  return retire_sequential(s);
+}
+
+static Outcome exec_cond_compare(InterpreterState *s, const A64_Insn *insn, const A64_Op_Info *info) {
+  const uint32_t bits = info->datasize;
+  const uint32_t cond = A64_AUX_FIELD(insn->aux, A64_AUX_CMP_COND_POS, A64_AUX_COND_MASK);
+  const bool subtract = A64_AUX_FIELD(insn->aux, A64_AUX_CMP_SUBTRACT_POS, 1u) != 0;
+  const bool immediate = A64_AUX_FIELD(insn->aux, A64_AUX_CMP_IMMEDIATE_POS, 1u) != 0;
+  if (condition_holds(cond, get_nzcv(s))) {
+    const uint64_t operand = immediate ? insn->imm : read_gpr(s, insn->rm, false);
+    (void)add_sub(s, read_gpr(s, insn->rn, false), operand, subtract, subtract ? 1u : 0u, bits, true);
+  } else {
+    set_nzcv(s, insn->aux & A64_AUX_CMP_NZCV_MASK);
+  }
+  return retire_sequential(s);
+}
+
+static Outcome exec_bits_1src(InterpreterState *s, const A64_Insn *insn, const A64_Op_Info *info) {
+  const uint32_t bits = info->datasize;
+  const uint64_t mask = width_mask(bits);
+  const uint64_t value = read_gpr(s, insn->rn, false) & mask;
+  uint64_t result = 0;
+  switch (insn->aux & A64_AUX_BITS_OP_MASK) {
+    case A64_BITS_RBIT: result = reverse_bits(value, bits); break;
+    case A64_BITS_REV16: result = reverse_bytes(value, bits, 2u); break;
+    case A64_BITS_REV32: result = reverse_bytes(value, bits, 4u); break;
+    case A64_BITS_REV64: result = reverse_bytes(value, bits, bits / BITS_PER_BYTE); break;
+    case A64_BITS_CLZ: result = count_leading_zeros(value, bits); break;
+    default: { /* CLS: leading bits equal to the sign bit, excluding the sign bit itself */
+      const bool negative = ((value >> (bits - 1u)) & 1u) != 0;
+      result = count_leading_zeros(negative ? ~value & mask : value, bits) - 1u;
+      break;
+    }
+  }
+  write_gpr(s, insn->rd, false, result);
+  return retire_sequential(s);
+}
+
+/* ---- Branches ---- */
+
+static Outcome exec_branch(InterpreterState *s, const A64_Insn *insn) {
+  if (insn->aux & A64_AUX_BIT0) s->regs.x[CPU_REG_X30] = s->regs.pc + INSTRUCTION_BYTES;
+  return retire_direct_branch(s, s->regs.pc + insn->imm);
+}
+
+static Outcome exec_branch_cond(InterpreterState *s, const A64_Insn *insn) {
+  if (condition_holds(insn->aux & A64_AUX_COND_MASK, get_nzcv(s))) {
+    return retire_direct_branch(s, s->regs.pc + insn->imm);
+  }
+  return retire_sequential(s);
+}
+
+static Outcome exec_compare_branch(InterpreterState *s, const A64_Insn *insn, const A64_Op_Info *info) {
+  const bool branch_when_nonzero = (insn->aux & A64_AUX_BIT0) != 0;
+  const bool is_zero = (read_gpr(s, insn->rd, false) & width_mask(info->datasize)) == 0;
+  if (is_zero != branch_when_nonzero) return retire_direct_branch(s, s->regs.pc + insn->imm);
+  return retire_sequential(s);
+}
+
+static Outcome exec_test_branch(InterpreterState *s, const A64_Insn *insn) {
+  const uint32_t bit = insn->aux & A64_AUX_TB_BIT_MASK;
+  const bool branch_when_set = A64_AUX_FIELD(insn->aux, A64_AUX_TB_NONZERO_POS, 1u) != 0;
+  const bool is_set = ((read_gpr(s, insn->rd, false) >> bit) & 1u) != 0;
+  if (is_set == branch_when_set) return retire_direct_branch(s, s->regs.pc + insn->imm);
+  return retire_sequential(s);
+}
+
+static Outcome exec_branch_reg(InterpreterState *s, const A64_Insn *insn) {
+  const uint64_t target = read_gpr(s, insn->rn, false); /* read before the link write: BLR X30 */
+  if (insn->aux & A64_AUX_BIT0) s->regs.x[CPU_REG_X30] = s->regs.pc + INSTRUCTION_BYTES;
+  return retire_indirect_branch(s, target);
+}
+
+/* ---- Loads and stores ---- */
+
+/* The effective address of a single-register access, and the base value to
+ * write back (pre/post-index) if the access succeeds. */
+static uint64_t ldst_address(const InterpreterState *s, const A64_Insn *insn, const A64_Op_Info *info,
+                             uint32_t mode, uint64_t *writeback_value) {
+  const uint64_t base = read_gpr(s, insn->rn, true);
+  *writeback_value = base + insn->imm;
+  switch (mode) {
+    case A64_LS_MODE_POST: return base;
+    case A64_LS_MODE_REGISTER: {
+      const uint32_t option = A64_AUX_FIELD(insn->aux, A64_AUX_LS_OPTION_POS, A64_AUX_LS_OPTION_MASK);
+      const bool scaled = A64_AUX_FIELD(insn->aux, A64_AUX_LS_SCALED_POS, 1u) != 0;
+      uint32_t scale = 0;
+      while (scaled && ((1u << scale) < info->mem_bytes)) scale++;
+      return base + extend_value(read_gpr(s, insn->rm, false), option, scale);
+    }
+    default: return base + insn->imm; /* offset and pre-index */
+  }
+}
+
+static Outcome exec_ldst_single(InterpreterState *s, const A64_Insn *insn, const A64_Op_Info *info) {
+  const uint32_t mode = A64_AUX_FIELD(insn->aux, A64_AUX_LS_MODE_POS, A64_AUX_LS_MODE_MASK);
+  uint64_t writeback_value;
+  const uint64_t address = ldst_address(s, insn, info, mode, &writeback_value);
+  const uint32_t size = info->mem_bytes;
+  uint64_t value = 0;
+
+  if (info->mem_kind == A64_MEM_STORE) {
+    value = read_gpr(s, insn->rd, false);
+    if (!guest_write(s, address, &value, size)) return OUTCOME_FAULT;
+  } else {
+    if (!guest_read(s, address, &value, size)) return OUTCOME_FAULT;
+    if (insn->aux & A64_AUX_LS_SIGNEXT_MASK) value = sign_extend(value, size * BITS_PER_BYTE);
+    write_gpr(s, insn->rd, false, value & width_mask(info->datasize));
+  }
+  if (mode == A64_LS_MODE_PRE || mode == A64_LS_MODE_POST) {
+    write_gpr(s, insn->rn, true, writeback_value);
+  }
+  return retire_sequential(s);
+}
+
+static Outcome exec_ldst_pair(InterpreterState *s, const A64_Insn *insn, const A64_Op_Info *info) {
+  const uint32_t mode = A64_AUX_FIELD(insn->aux, A64_AUX_LS_MODE_POS, A64_AUX_LS_MODE_MASK);
+  const uint64_t base = read_gpr(s, insn->rn, true);
+  const uint64_t address = (mode == A64_LS_MODE_POST) ? base : base + insn->imm;
+  const uint32_t size = info->mem_bytes;
+  uint8_t buffer[BYTES_IN_PAIR_MAX];
+  SWITCH_ASSERT(2u * size <= sizeof(buffer), "ldst_pair: element size");
+
+  /* Both elements move as one access, so a fault on either leaves everything untouched. */
+  if (info->mem_kind == A64_MEM_STORE) {
+    const uint64_t first = read_gpr(s, insn->rd, false);
+    const uint64_t second = read_gpr(s, insn->ra, false);
+    memcpy(buffer, &first, size);
+    memcpy(buffer + size, &second, size);
+    if (!guest_write(s, address, buffer, 2u * size)) return OUTCOME_FAULT;
+  } else {
+    if (!guest_read(s, address, buffer, 2u * size)) return OUTCOME_FAULT;
+    uint64_t first = 0, second = 0;
+    memcpy(&first, buffer, size);
+    memcpy(&second, buffer + size, size);
+    if (insn->aux & A64_AUX_LS_SIGNEXT_MASK) {
+      first = sign_extend(first, size * BITS_PER_BYTE);
+      second = sign_extend(second, size * BITS_PER_BYTE);
+    }
+    write_gpr(s, insn->rd, false, first & width_mask(info->datasize));
+    write_gpr(s, insn->ra, false, second & width_mask(info->datasize));
+  }
+  if (mode == A64_LS_MODE_PRE || mode == A64_LS_MODE_POST) {
+    write_gpr(s, insn->rn, true, base + insn->imm);
+  }
+  return retire_sequential(s);
+}
+
+static Outcome exec_ldst_literal(InterpreterState *s, const A64_Insn *insn, const A64_Op_Info *info) {
+  uint64_t value = 0;
+  if (!guest_read(s, s->regs.pc + insn->imm, &value, info->mem_bytes)) return OUTCOME_FAULT;
+  if (insn->aux & A64_AUX_LS_SIGNEXT_MASK) value = sign_extend(value, info->mem_bytes * BITS_PER_BYTE);
+  write_gpr(s, insn->rd, false, value & width_mask(info->datasize));
+  return retire_sequential(s);
+}
+
+/* ---- System ---- */
+
+static bool sysreg_read(const InterpreterState *s, uint32_t encoding, uint64_t *value) {
+  switch (encoding) {
+    case CPU_SYSREG_TPIDRRO_EL0: *value = s->tpidrro_el0; return true;
+    case CPU_SYSREG_TPIDR_EL0: *value = s->tpidr_el0; return true;
+    case CPU_SYSREG_NZCV: *value = s->regs.pstate & CPU_PSTATE_NZCV_MASK; return true;
+    case CPU_SYSREG_FPCR: *value = s->fpcr; return true;
+    case CPU_SYSREG_FPSR: *value = s->fpsr; return true;
+    case CPU_SYSREG_CTR_EL0: *value = CTR_EL0_VALUE; return true;
+    case CPU_SYSREG_DCZID_EL0: *value = INTERPRETER_DCZID_EL0_VALUE; return true;
+    case CPU_SYSREG_CNTFRQ_EL0: *value = VT_COUNTER_HZ; return true;
+    case CPU_SYSREG_CNTPCT_EL0:
+    case CPU_SYSREG_CNTVCT_EL0: *value = vt_cycles_to_counter(s->cycles_total); return true;
+    default: return false;
+  }
+}
+
+static bool sysreg_write(InterpreterState *s, uint32_t encoding, uint64_t value) {
+  switch (encoding) {
+    case CPU_SYSREG_TPIDR_EL0: s->tpidr_el0 = value; return true;
+    case CPU_SYSREG_NZCV: set_nzcv(s, (uint32_t)(value >> CPU_PSTATE_NZCV_SHIFT) & 0xFu); return true;
+    case CPU_SYSREG_FPCR: s->fpcr = value; return true;
+    case CPU_SYSREG_FPSR: s->fpsr = value; return true;
+    default: return false; /* read-only at EL0, or not implemented */
+  }
+}
+
+static Outcome exec_sysreg_read(InterpreterState *s, const A64_Insn *insn, uint32_t word) {
+  uint64_t value;
+  if (!sysreg_read(s, (uint32_t)insn->imm, &value)) return raise_undefined(s, word);
+  write_gpr(s, insn->rd, false, value);
+  return retire_sequential(s);
+}
+
+static Outcome exec_sysreg_write(InterpreterState *s, const A64_Insn *insn, uint32_t word) {
+  if (!sysreg_write(s, (uint32_t)insn->imm, read_gpr(s, insn->rd, false))) {
+    return raise_undefined(s, word);
+  }
+  return retire_sequential(s);
+}
+
+/* SYS: DC ZVA clears a block; every other cache-maintenance operation is a
+ * no-op here, because the interpreter keeps no instruction or data cache. */
+static Outcome exec_system_op(InterpreterState *s, const A64_Insn *insn) {
+  if (insn->imm == SYS_OPERAND_DC_ZVA) {
+    static const uint8_t zeros[INTERPRETER_DC_ZVA_BLOCK_BYTES] = {0};
+    const uint64_t block = read_gpr(s, insn->rd, false) & ~(uint64_t)(INTERPRETER_DC_ZVA_BLOCK_BYTES - 1u);
+    if (!guest_write(s, block, zeros, INTERPRETER_DC_ZVA_BLOCK_BYTES)) return OUTCOME_FAULT;
+  }
+  return retire_sequential(s);
+}
+
+static Outcome exec_svc(InterpreterState *s, const A64_Insn *insn) {
+  (void)retire_sequential(s); /* PC is past the SVC before the handler runs */
+  if (s->svc_handler) s->svc_handler((CPU_State *)s, insn->aux, s->userdata);
+  return OUTCOME_SVC;
+}
+
+static Outcome exec_brk(InterpreterState *s) {
+  s->fault_address = s->regs.pc;
+  if (s->breakpoint_handler) s->breakpoint_handler((CPU_State *)s, s->regs.pc, s->userdata);
+  return OUTCOME_BREAKPOINT;
+}
+
+/* ------------------------------------------------------------------ */
+/* One instruction.                                                     */
+/* ------------------------------------------------------------------ */
+
+static Outcome execute_one(InterpreterState *s) {
+  uint32_t word;
+  if (!fetch_instruction(s, s->regs.pc, &word)) return OUTCOME_FAULT;
+  A64_Insn insn;
+  if (!a64_decode(word, &insn)) return raise_undefined(s, word);
+  const A64_Op_Info *info = a64_op_info(insn.op);
+
+  switch ((A64_Family)info->family) {
+    case A64_FAMILY_ADDSUB_IMM: return exec_addsub_imm(s, &insn, info);
+    case A64_FAMILY_LOGIC_IMM: return exec_logic_imm(s, &insn, info);
+    case A64_FAMILY_MOVE_WIDE: return exec_move_wide(s, &insn, info);
+    case A64_FAMILY_PCREL: return exec_pcrel(s, &insn);
+    case A64_FAMILY_BITFIELD: return exec_bitfield(s, &insn, info);
+    case A64_FAMILY_EXTRACT: return exec_extract(s, &insn, info);
+    case A64_FAMILY_ADDSUB_SHIFT: return exec_addsub_shift(s, &insn, info);
+    case A64_FAMILY_ADDSUB_EXT: return exec_addsub_ext(s, &insn, info);
+    case A64_FAMILY_ADDSUB_CARRY: return exec_addsub_carry(s, &insn, info);
+    case A64_FAMILY_LOGIC_SHIFT: return exec_logic_shift(s, &insn, info);
+    case A64_FAMILY_SHIFT_VAR: return exec_shift_var(s, &insn, info);
+    case A64_FAMILY_MUL_ADD: return exec_mul_add(s, &insn, info);
+    case A64_FAMILY_MUL_LONG: return exec_mul_long(s, &insn);
+    case A64_FAMILY_MUL_HIGH: return exec_mul_high(s, &insn);
+    case A64_FAMILY_DIV: return exec_div(s, &insn, info);
+    case A64_FAMILY_COND_SELECT: return exec_cond_select(s, &insn, info);
+    case A64_FAMILY_COND_COMPARE: return exec_cond_compare(s, &insn, info);
+    case A64_FAMILY_BIT_1SRC: return exec_bits_1src(s, &insn, info);
+
+    case A64_FAMILY_BRANCH: return exec_branch(s, &insn);
+    case A64_FAMILY_BRANCH_COND: return exec_branch_cond(s, &insn);
+    case A64_FAMILY_COMPARE_BRANCH: return exec_compare_branch(s, &insn, info);
+    case A64_FAMILY_TEST_BRANCH: return exec_test_branch(s, &insn);
+    case A64_FAMILY_BRANCH_REG: return exec_branch_reg(s, &insn);
+
+    case A64_FAMILY_LDST_SINGLE: return exec_ldst_single(s, &insn, info);
+    case A64_FAMILY_LDST_PAIR: return exec_ldst_pair(s, &insn, info);
+    case A64_FAMILY_LDST_LITERAL: return exec_ldst_literal(s, &insn, info);
+
+    case A64_FAMILY_SYSREG_READ: return exec_sysreg_read(s, &insn, word);
+    case A64_FAMILY_SYSREG_WRITE: return exec_sysreg_write(s, &insn, word);
+    case A64_FAMILY_SYSTEM_OP: return exec_system_op(s, &insn);
+    case A64_FAMILY_EXCEPTION_SVC: return exec_svc(s, &insn);
+    case A64_FAMILY_EXCEPTION_BRK: return exec_brk(s);
+
+    /* Hints, prefetches and barriers do nothing observable under green
+     * threading: there is one host thread, so memory is already ordered. */
+    case A64_FAMILY_HINT:
+    case A64_FAMILY_PREFETCH:
+    case A64_FAMILY_BARRIER: return retire_sequential(s);
+    case A64_FAMILY_WAIT:
+      (void)retire_sequential(s);
+      return OUTCOME_YIELD;
+
+    case A64_FAMILY_NONE:
+    case A64_FAMILY_COUNT:
+    default: return raise_undefined(s, word);
+  }
+}
+
+static CPU_ExitReason outcome_exit_reason(Outcome outcome) {
+  switch (outcome) {
+    case OUTCOME_SVC: return CPU_EXIT_SVC;
+    case OUTCOME_BREAKPOINT: return CPU_EXIT_BREAKPOINT;
+    case OUTCOME_FAULT: return CPU_EXIT_FAULT;
+    default: return CPU_EXIT_CYCLES_ELAPSED;
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* CPU_Backend implementation.                                          */
+/* ------------------------------------------------------------------ */
+
+static CPU_State *interpreter_create(VMM_Context *vmm, void *userdata) {
+  InterpreterState *state = (InterpreterState *)calloc(1, sizeof(InterpreterState));
+  if (!state) return NULL;
+  state->vmm = vmm;
+  state->l1 = vmm ? vmm_page_table_l1(vmm) : NULL;
+  state->userdata = userdata;
+  return (CPU_State *)state;
+}
+
+static void interpreter_destroy(CPU_State *state) { free(state); }
+
+static CPU_ExitReason interpreter_run(CPU_State *state, uint64_t cycle_budget) {
+  InterpreterState *s = (InterpreterState *)state;
+  s->cycles_consumed = 0;
+  for (;;) {
+    const Outcome outcome = execute_one(s);
+    if (outcome == OUTCOME_CONTINUE) continue;
+    if (outcome == OUTCOME_CHECK_EVENT) {
+      if (s->cycles_consumed >= cycle_budget) return CPU_EXIT_CYCLES_ELAPSED;
+      continue;
+    }
+    return outcome_exit_reason(outcome);
+  }
+}
+
+static CPU_ExitReason interpreter_step(CPU_State *state) {
+  InterpreterState *s = (InterpreterState *)state;
+  s->cycles_consumed = 0;
+  return outcome_exit_reason(execute_one(s));
+}
+
+static uint64_t interpreter_get_fault_address(CPU_State *state) {
+  return ((InterpreterState *)state)->fault_address;
+}
+static uint64_t interpreter_get_cycles_consumed(CPU_State *state) {
+  return ((InterpreterState *)state)->cycles_consumed;
+}
+
+static uint64_t interpreter_get_reg(CPU_State *state, uint8_t index) {
+  SWITCH_ASSERT(index <= 30, "interpreter_get_reg: index out of range");
+  return ((InterpreterState *)state)->regs.x[index];
+}
+static void interpreter_set_reg(CPU_State *state, uint8_t index, uint64_t value) {
+  SWITCH_ASSERT(index <= 30, "interpreter_set_reg: index out of range");
+  ((InterpreterState *)state)->regs.x[index] = value;
+}
+
+static uint64_t interpreter_get_pc(CPU_State *state) { return ((InterpreterState *)state)->regs.pc; }
+static void interpreter_set_pc(CPU_State *state, uint64_t value) { ((InterpreterState *)state)->regs.pc = value; }
+static uint64_t interpreter_get_sp(CPU_State *state) { return ((InterpreterState *)state)->regs.sp; }
+static void interpreter_set_sp(CPU_State *state, uint64_t value) { ((InterpreterState *)state)->regs.sp = value; }
+static uint32_t interpreter_get_pstate(CPU_State *state) { return ((InterpreterState *)state)->regs.pstate; }
+static void interpreter_set_pstate(CPU_State *state, uint32_t value) {
+  ((InterpreterState *)state)->regs.pstate = value & CPU_PSTATE_NZCV_MASK;
+}
+
+static CPU_Register_File *interpreter_get_register_file(CPU_State *state) {
+  return &((InterpreterState *)state)->regs;
+}
+
+static uint64_t interpreter_get_sys_reg(CPU_State *state, uint32_t encoding) {
+  uint64_t value = 0;
+  (void)sysreg_read((InterpreterState *)state, encoding, &value);
+  return value;
+}
+
+static void interpreter_set_sys_reg(CPU_State *state, uint32_t encoding, uint64_t value) {
+  InterpreterState *s = (InterpreterState *)state;
+  if (encoding == CPU_SYSREG_TPIDRRO_EL0) {
+    s->tpidrro_el0 = value; /* the kernel's register: EL0 code may only read it */
+    return;
+  }
+  (void)sysreg_write(s, encoding, value);
+}
+
+/* No translation cache exists yet: every instruction is fetched and decoded
+ * through the vmm each time, so there is nothing to invalidate. The
+ * predecoded interpreter (Phase 5) gives these a body. */
+static void interpreter_invalidate_cache(CPU_State *state, uint64_t guest_va, uint64_t size_bytes) {
+  (void)state;
+  (void)guest_va;
+  (void)size_bytes;
+}
+static void interpreter_clear_cache(CPU_State *state) { (void)state; }
+
+static void interpreter_set_svc_handler(CPU_State *state, CPU_SVC_Handler handler) {
+  ((InterpreterState *)state)->svc_handler = handler;
+}
+static void interpreter_set_undefined_handler(CPU_State *state, CPU_Undefined_Handler handler) {
+  ((InterpreterState *)state)->undefined_handler = handler;
+}
+static void interpreter_set_breakpoint_handler(CPU_State *state, CPU_Breakpoint_Handler handler) {
+  ((InterpreterState *)state)->breakpoint_handler = handler;
+}
+
+const CPU_Backend CPU_BACKEND_INTERPRETER = {
+    .create = interpreter_create,
+    .destroy = interpreter_destroy,
+    .run = interpreter_run,
+    .step = interpreter_step,
+    .get_fault_address = interpreter_get_fault_address,
+    .get_cycles_consumed = interpreter_get_cycles_consumed,
+    .get_reg = interpreter_get_reg,
+    .set_reg = interpreter_set_reg,
+    .get_pc = interpreter_get_pc,
+    .set_pc = interpreter_set_pc,
+    .get_sp = interpreter_get_sp,
+    .set_sp = interpreter_set_sp,
+    .get_pstate = interpreter_get_pstate,
+    .set_pstate = interpreter_set_pstate,
+    .get_register_file = interpreter_get_register_file,
+    .get_sys_reg = interpreter_get_sys_reg,
+    .set_sys_reg = interpreter_set_sys_reg,
+    .invalidate_cache = interpreter_invalidate_cache,
+    .clear_cache = interpreter_clear_cache,
+    .set_svc_handler = interpreter_set_svc_handler,
+    .set_undefined_handler = interpreter_set_undefined_handler,
+    .set_breakpoint_handler = interpreter_set_breakpoint_handler,
+    .name = "interpreter",
+    .version = "0.1.0",
+    .supports_jit = false,
+};

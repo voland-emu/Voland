@@ -8,6 +8,8 @@ set(SWITCH_CORE_SOURCES
   common/vmm.c
   cpu/cpu.c
   cpu/backends/noop/noop.c
+  cpu/backends/interpreter/interpreter.c
+  cpu/a64/gen/a64_decode.c
   hle/hle.c
   hle/kernel/page_allocator.c
   hle/kernel/address_space.c
@@ -56,6 +58,12 @@ set(SWITCH_CORE_PUBLIC_HEADERS
   common/vmm.h
   cpu/cpu.h
   cpu/backends/noop/noop.h
+  cpu/backends/interpreter/interpreter.h
+  cpu/a64/insn.h
+  cpu/a64/decoder.h
+  cpu/a64/decode_support.h
+  cpu/a64/gen/a64_op.h
+  common/virtual_time.h
   hle/hle.h
   hle/kernel/page_allocator.h
   hle/kernel/address_space.h
@@ -87,13 +95,14 @@ target_compile_options(switch_core PUBLIC $<$<C_COMPILER_ID:MSVC>:/experimental:
 
 #
 # Backend selection. Every backend obeys CPU_Backend; a single define wires
-# cpu_get_active_backend() to the compiled-in choice. Additional backends
-# (interpreter, ballistic) will add their own subdirectory and define.
+# cpu_get_active_backend() to the compiled-in choice. The noop and interpreter
+# backends are always compiled in (tests link CPU_BACKEND_INTERPRETER directly
+# whatever the active backend is); ballistic will add its own subdirectory.
 #
 if(CPU_BACKEND STREQUAL "noop")
   target_compile_definitions(switch_core PUBLIC SWITCH_CPU_BACKEND_NOOP=1)
 elseif(CPU_BACKEND STREQUAL "interpreter")
-  message(FATAL_ERROR "interpreter backend is a Phase 2 deliverable, not yet built")
+  target_compile_definitions(switch_core PUBLIC SWITCH_CPU_BACKEND_INTERPRETER=1)
 elseif(CPU_BACKEND STREQUAL "ballistic")
   message(FATAL_ERROR "ballistic backend is a Phase 5 deliverable, not yet built (§10)")
 else()

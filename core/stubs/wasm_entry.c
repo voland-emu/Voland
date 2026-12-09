@@ -113,6 +113,8 @@ EXPORT int cpu_backend_id_ffi(void)
 {
 #if defined(SWITCH_CPU_BACKEND_NOOP)
   return 0; /* CpuBackendId.Noop, bindings/core.ts */
+#elif defined(SWITCH_CPU_BACKEND_INTERPRETER)
+  return 1; /* CpuBackendId.Interpreter, bindings/core.ts */
 #else
   return -1;
 #endif

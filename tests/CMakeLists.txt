@@ -97,3 +97,25 @@ add_test(NAME sm_test COMMAND sm_test)
 add_executable(svc_ipc_test svc_ipc_test.c)
 target_link_libraries(svc_ipc_test PRIVATE switch_core loader_fixtures)
 add_test(NAME svc_ipc_test COMMAND svc_ipc_test)
+
+#
+# core/cpu/a64 + core/cpu/backends/interpreter (§25 Phase 2, §10): the
+# generated decoder (a64_decode_test), data-driven instruction vectors
+# (a64_vector_test) and backend behaviour that vectors cannot express -
+# bounded execution, exits, precise faults, virtual time (interpreter_test).
+# Encodings in the .inc tables are LLVM's assembly of the quoted text.
+#
+foreach(a64_test a64_decode_test a64_vector_test interpreter_test)
+  add_executable(${a64_test} ${a64_test}.c)
+  target_link_libraries(${a64_test} PRIVATE switch_core)
+  add_test(NAME ${a64_test} COMMAND ${a64_test})
+endforeach()
+
+# The decoder is generated from core/cpu/a64/forms/*.forms and the output is
+# committed; this fails when the two disagree.
+find_package(Python3 COMPONENTS Interpreter)
+if(Python3_Interpreter_FOUND)
+  add_test(NAME a64gen_check
+           COMMAND ${Python3_EXECUTABLE} -I ${PROJECT_SOURCE_DIR}/tools/a64gen/a64gen.py --check
+           WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+endif()

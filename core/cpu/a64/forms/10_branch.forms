@@ -1,0 +1,54 @@
+# Branches (Arm ARM: "Branches, exception generating and system instructions").
+# PC-relative targets stay offsets from the instruction (position-independent
+# records, J3).
+
+form {OP}
+  vary OP: B(bl=0,kind=b,wr=-) BL(bl=1,kind=call,wr=x30)
+  family BRANCH
+  enc $bl 00101 imm26:26
+  imm A64_SEXT(imm26, 26) << 2
+  aux $bl
+  kind $kind
+  writes $wr
+
+form B_COND
+  family BRANCH_COND
+  enc 0101010 0 imm19:19 0 cond:4
+  imm A64_SEXT(imm19, 19) << 2
+  aux cond
+  kind bcond
+  flags_r NZCV
+
+form {OP}_{SZ}
+  vary OP: CBZ(nz=0) CBNZ(nz=1)
+  vary SZ @SZ
+  family COMPARE_BRANCH
+  enc $sf 011010 $nz imm19:19 Rt:5
+  rd Rt
+  imm A64_SEXT(imm19, 19) << 2
+  aux $nz
+  kind bcond
+  datasize $dsz
+  reads rd:zr
+
+# TBZ/TBNZ test one bit of the 64-bit register; b5:b40 is the bit number.
+form {OP}
+  vary OP: TBZ(nz=0) TBNZ(nz=1)
+  family TEST_BRANCH
+  enc b5:1 011011 $nz b40:5 imm14:14 Rt:5
+  rd Rt
+  imm A64_SEXT(imm14, 14) << 2
+  aux A64_AUX_TEST_BRANCH($nz, (b5 << 5) | b40)
+  kind bcond
+  datasize 64
+  reads rd:zr
+
+form {OP}
+  vary OP: BR(opc=0,kind=indirect,link=0,wr=-) BLR(opc=1,kind=call_indirect,link=1,wr=x30) RET(opc=2,kind=indirect,link=0,wr=-)
+  family BRANCH_REG
+  enc 1101011 $opc:4 11111 000000 Rn:5 00000
+  rn Rn
+  aux $link
+  kind $kind
+  reads rn:zr
+  writes $wr
