@@ -76,6 +76,24 @@ without executing any ARM instructions, which is why the entire frontend,
 HLE scaffolding, and worker architecture can be built and tested well
 before a real CPU backend exists.
 
+### Differential fuzzing against Unicorn (optional)
+
+Changes to the A64 decoder, its `.forms` tables or the interpreter should
+also be run through the Unicorn differential fuzzer (DESIGN.md §10). It is
+opt-in: Unicorn is GPLv2, so it links into one test executable only, is
+never shipped, and CI's default jobs do not build it. It needs libunicorn
+2.0.1 or newer (`pacman -S unicorn`, `apt install libunicorn-dev`) and Python 3.
+
+```bash
+cmake -S . -B build/fuzz -G Ninja -DCPU_BACKEND=interpreter -DVOLAND_UNICORN_FUZZ=ON
+cmake --build build/fuzz --target a64_unicorn_fuzz
+build/fuzz/tests/a64_unicorn_fuzz --seed 1 --iterations 2000000   # ctest runs 200000
+```
+
+A divergence is printed as an entry for `tests/a64_vectors.inc`; add it as
+a regression vector alongside the fix. The target is Unix-hosted (Linux, macOS,
+WSL); it has not been built on Windows natively.
+
 ```bash
 cd platform/web
 npm install

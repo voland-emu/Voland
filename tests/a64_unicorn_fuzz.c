@@ -1,0 +1,1003 @@
+/**
+ * Differential fuzzer: Voland's A64 interpreter against Unicorn (DESIGN.md
+ * section 10, "Differential fuzzing against Unicorn").
+ *
+ * Each iteration builds one instruction word from the encoding pattern of a
+ * decoded form (the fixed bits of the core/cpu/a64/forms tables, every named
+ * field randomised; the patterns come from tools/a64gen/fuzz_patterns.py),
+ * builds one randomised pre-state (X0-X30, SP, NZCV, the thread pointers,
+ * and the code and data windows), executes the instruction once through
+ * CPU_BACKEND_INTERPRETER and once through Unicorn, and compares everything
+ * the instruction could have changed. A divergence is shrunk to the few
+ * registers and memory words that matter and printed as an entry in the
+ * format of a64_vectors.inc, ready to be pasted into the regression table.
+ *
+ * Unicorn is GPLv2. This file is a developer-run test tool built only under
+ * -DVOLAND_UNICORN_FUZZ=ON; it is linked into its own executable and into
+ * nothing that ships (DESIGN.md section 10).
+ *
+ * Scope. The generator derives words from whatever forms exist, then keeps
+ * only the families this file models (form_is_modelled). FP/SIMD, the
+ * exclusives and the Crypto Extension are not decoded yet, so they cannot
+ * be generated; when their families land they stay skipped, and are listed
+ * in the summary, until the state and comparison below learn about them.
+ *
+ * Where the two sides legitimately differ, the fuzzer constrains the input
+ * instead of ignoring the output:
+ *   - Voland models EL0 (a Horizon title); Unicorn starts at EL1. MRS and
+ *     MSR are therefore limited to the registers both treat identically
+ *     (NZCV, TPIDR_EL0, and TPIDRRO_EL0 for reads), and SYS to the cache
+ *     maintenance an EL0 program may issue.
+ *   - WFE and WFI stop a Unicorn CPU until an event that never arrives.
+ *   - A faulting access leaves memory architecturally unknown when it is a
+ *     multi-part store, so memory is not compared after a fault; registers,
+ *     SP, NZCV and PC are.
+ *   - Encodings the Arm ARM calls CONSTRAINED UNPREDICTABLE (a load pair
+ *     with Rt == Rt2, writeback with the base equal to a transfer register)
+ *     are not generated; see insn_is_predictable.
+ *   - One Unicorn defect is tolerated, in results_match: a faulting DC ZVA
+ *     leaves Unicorn's PC on the next instruction. Voland's PC is checked
+ *     against the architecture (the DC ZVA itself).
+ *
+ * Findings from the first campaigns (seeds 1-7, about 18 million
+ * instructions over the 233 modelled forms) are in docs/DESIGN.md section 10.
+ */
+#define CHECK_NAME "a64_unicorn_fuzz"
+#include "check.h"
+
+#include <inttypes.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+
+#include <unicorn/unicorn.h>
+
+#include "a64_harness.h"
+#include "cpu/a64/decode_support.h"
+#include "cpu/a64/decoder.h"
+
+/* ------------------------------------------------------------------ */
+/* Constants.                                                          */
+/* ------------------------------------------------------------------ */
+
+/* Same instruction address as a64_vector_test.c, so emitted vectors replay. */
+#define FUZZ_PC (HARNESS_CODE_BASE + 0x100)
+#define CODE_BYTES (HARNESS_CODE_PAGES * HARNESS_PAGE)
+#define RODATA_BYTES (HARNESS_RODATA_PAGES * HARNESS_PAGE)
+#define GPR_COUNT 31u
+#define INSTRUCTION_BYTES 4u
+
+#define DEFAULT_SEED 1u
+#define DEFAULT_ITERATIONS 200000u
+#define DEFAULT_MAX_FAILURES 5u
+#define WORD_ATTEMPTS 256u              /* tries to land a word the decoder maps to the form */
+#define COVERAGE_CHECK_FACTOR 20u       /* a run this many iterations per form must hit every form */
+
+#define FUZZ_MAX_FIELDS 16
+#define NZCV_BITS 0xFu
+#define REGISTER_WIDTH 5u
+#define SHRINK_CHUNKS_COUNT 4u
+
+/* Bounded buffers for failure reports. */
+#define DETAIL_BYTES 160u
+#define VECTOR_MAX_REGS 6u              /* a64_vector_test.c limits */
+#define VECTOR_MAX_MEM 4u
+#define VECTOR_CHUNK_BYTES 8u
+
+/* ------------------------------------------------------------------ */
+/* Deterministic random numbers (xoshiro256**, SplitMix64 seeding).     */
+/* ------------------------------------------------------------------ */
+
+typedef struct Rng {
+  uint64_t s[4];
+} Rng;
+
+static uint64_t splitmix64(uint64_t *x) {
+  uint64_t z = (*x += 0x9E3779B97F4A7C15ull);
+  z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+  z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+  return z ^ (z >> 31);
+}
+
+static void rng_seed(Rng *r, uint64_t seed) {
+  for (int i = 0; i < 4; i++) r->s[i] = splitmix64(&seed);
+}
+
+static uint64_t rotl64(uint64_t x, int k) { return (x << k) | (x >> (64 - k)); }
+
+static uint64_t rng_next(Rng *r) {
+  const uint64_t result = rotl64(r->s[1] * 5, 7) * 9;
+  const uint64_t t = r->s[1] << 17;
+  r->s[2] ^= r->s[0];
+  r->s[3] ^= r->s[1];
+  r->s[1] ^= r->s[2];
+  r->s[0] ^= r->s[3];
+  r->s[2] ^= t;
+  r->s[3] = rotl64(r->s[3], 45);
+  return result;
+}
+
+/* Uniform enough for test generation: the modulo bias is irrelevant here. */
+static uint32_t rng_below(Rng *r, uint32_t bound) { return (uint32_t)(rng_next(r) % bound); }
+
+/* ------------------------------------------------------------------ */
+/* Instruction patterns (generated into the build tree).                */
+/* ------------------------------------------------------------------ */
+
+typedef struct Fuzz_Field {
+  uint8_t lsb;
+  uint8_t width;
+  uint8_t is_register;
+} Fuzz_Field;
+
+typedef struct Fuzz_Form {
+  uint16_t op;
+  uint32_t mask;
+  uint32_t value;
+  uint8_t field_count;
+  Fuzz_Field fields[FUZZ_MAX_FIELDS];
+} Fuzz_Form;
+
+static const Fuzz_Form FUZZ_FORMS[] = {
+#include "a64_fuzz_forms.inc"
+};
+#define FORM_COUNT (sizeof(FUZZ_FORMS) / sizeof(FUZZ_FORMS[0]))
+
+/* The families this file knows how to run and compare. Anything else the
+ * decoder learns later is skipped and reported, never silently compared on
+ * incomplete state. */
+static bool form_is_modelled(uint16_t op) {
+  switch ((A64_Family)a64_op_info(op)->family) {
+    case A64_FAMILY_BRANCH:
+    case A64_FAMILY_BRANCH_COND:
+    case A64_FAMILY_COMPARE_BRANCH:
+    case A64_FAMILY_TEST_BRANCH:
+    case A64_FAMILY_BRANCH_REG:
+    case A64_FAMILY_ADDSUB_IMM:
+    case A64_FAMILY_LOGIC_IMM:
+    case A64_FAMILY_MOVE_WIDE:
+    case A64_FAMILY_PCREL:
+    case A64_FAMILY_BITFIELD:
+    case A64_FAMILY_EXTRACT:
+    case A64_FAMILY_ADDSUB_SHIFT:
+    case A64_FAMILY_ADDSUB_EXT:
+    case A64_FAMILY_ADDSUB_CARRY:
+    case A64_FAMILY_LOGIC_SHIFT:
+    case A64_FAMILY_SHIFT_VAR:
+    case A64_FAMILY_MUL_ADD:
+    case A64_FAMILY_MUL_LONG:
+    case A64_FAMILY_MUL_HIGH:
+    case A64_FAMILY_DIV:
+    case A64_FAMILY_COND_SELECT:
+    case A64_FAMILY_COND_COMPARE:
+    case A64_FAMILY_BIT_1SRC:
+    case A64_FAMILY_LDST_SINGLE:
+    case A64_FAMILY_LDST_PAIR:
+    case A64_FAMILY_LDST_LITERAL:
+    case A64_FAMILY_PREFETCH:
+    case A64_FAMILY_EXCEPTION_SVC:
+    case A64_FAMILY_EXCEPTION_BRK:
+    case A64_FAMILY_HINT:
+    case A64_FAMILY_BARRIER:
+    case A64_FAMILY_SYSREG_READ:
+    case A64_FAMILY_SYSREG_WRITE:
+    case A64_FAMILY_SYSTEM_OP:
+      return true;
+    case A64_FAMILY_WAIT:
+      /* YIELD is a hint; WFE and WFI halt a Unicorn CPU with no wake-up. */
+      return op == A64_OP_YIELD;
+    case A64_FAMILY_NONE:
+    case A64_FAMILY_COUNT:
+    default:
+      return false;
+  }
+}
+
+/* The system registers and cache operations both sides treat the same way. */
+static const uint32_t MRS_REGISTERS[] = {CPU_SYSREG_NZCV, CPU_SYSREG_TPIDR_EL0,
+                                         CPU_SYSREG_TPIDRRO_EL0};
+static const uint32_t MSR_REGISTERS[] = {CPU_SYSREG_NZCV, CPU_SYSREG_TPIDR_EL0};
+static const uint32_t SYS_OPERANDS[] = {
+    A64_SYS_OPERAND_PACK(3u, 7u, 4u, 1u),   /* DC ZVA   */
+    A64_SYS_OPERAND_PACK(3u, 7u, 10u, 1u),  /* DC CVAC  */
+    A64_SYS_OPERAND_PACK(3u, 7u, 11u, 1u),  /* DC CVAU  */
+    A64_SYS_OPERAND_PACK(3u, 7u, 14u, 1u),  /* DC CIVAC */
+    A64_SYS_OPERAND_PACK(3u, 7u, 5u, 1u),   /* IC IVAU  */
+};
+
+#define ARRAY_COUNT(a) (sizeof(a) / sizeof((a)[0]))
+
+/* ------------------------------------------------------------------ */
+/* State.                                                              */
+/* ------------------------------------------------------------------ */
+
+/* Everything an instruction can observe or change. */
+typedef struct Fuzz_State {
+  uint64_t x[GPR_COUNT];
+  uint64_t sp;
+  uint32_t nzcv;  /* the four flags, unshifted */
+  uint64_t tpidr_el0;
+  uint64_t tpidrro_el0;
+  uint8_t code[CODE_BYTES];
+  uint8_t data[HARNESS_DATA_BYTES];
+} Fuzz_State;
+
+typedef enum Exit_Class {
+  EXIT_NORMAL,  /* one instruction retired */
+  EXIT_SVC,
+  EXIT_BRK,
+  EXIT_FAULT,   /* memory fault or undefined instruction */
+  EXIT_OTHER    /* something neither side should produce here */
+} Exit_Class;
+
+typedef struct Fuzz_Result {
+  Exit_Class exit;
+  uint64_t pc;
+  Fuzz_State state;
+} Fuzz_Result;
+
+static const char *exit_name(Exit_Class exit) {
+  static const char *const names[] = {"normal", "svc", "brk", "fault", "other"};
+  return names[exit];
+}
+
+static uint8_t rodata_image[RODATA_BYTES];
+
+/* The state a64_vector_test.c starts every vector from. Shrinking resets
+ * toward it, so what survives is what the divergence needs. */
+static void baseline_state(Fuzz_State *s, uint32_t word) {
+  memset(s, 0, sizeof(*s));
+  for (uint32_t i = 0; i < GPR_COUNT; i++) s->x[i] = HARNESS_BACKGROUND_SEED | i;
+  s->sp = HARNESS_INITIAL_SP;
+  memcpy(s->code + (FUZZ_PC - HARNESS_CODE_BASE), &word, sizeof(word));
+}
+
+/* ------------------------------------------------------------------ */
+/* Generation.                                                         */
+/* ------------------------------------------------------------------ */
+
+static uint64_t data_pointer(Rng *r) {
+  return HARNESS_DATA_BASE + 16u + rng_below(r, HARNESS_DATA_BYTES - 32u);
+}
+
+/* Values that make loads, stores and address arithmetic interesting: mostly
+ * pointers into the mapped windows (so accesses succeed), their edges (so
+ * they fault or straddle), small numbers, and the usual integer boundaries. */
+static uint64_t gen_register_value(Rng *r) {
+  static const uint64_t special[] = {0ull,
+                                     1ull,
+                                     0xFFFFFFFFFFFFFFFFull,
+                                     0x7FFFFFFFFFFFFFFFull,
+                                     0x8000000000000000ull,
+                                     0x00000000FFFFFFFFull,
+                                     0x0000000080000000ull,
+                                     0x000000007FFFFFFFull,
+                                     0xFFFFFFFF80000000ull,
+                                     0x00000000FFFF0000ull};
+  switch (rng_below(r, 24)) {
+    case 0: case 1: case 2: case 3: case 4: case 5: case 6: case 7:
+      return data_pointer(r);
+    case 8:
+      return data_pointer(r) & ~(uint64_t)0xF;
+    case 9: {  /* around either end of the data window */
+      const uint64_t edge = rng_below(r, 2) ? HARNESS_DATA_BASE + HARNESS_DATA_BYTES : HARNESS_DATA_BASE;
+      return edge + (uint64_t)(int64_t)((int32_t)rng_below(r, 64) - 32);
+    }
+    case 10:
+      return HARNESS_RODATA_BASE + rng_below(r, RODATA_BYTES);
+    case 11:
+      return HARNESS_CODE_BASE + rng_below(r, CODE_BYTES);
+    case 12: case 13: case 14:
+      return rng_next(r) & 0xFF;
+    case 15:
+      return (uint64_t)0 - (rng_next(r) & 0xFF);
+    case 16: case 17:
+      return special[rng_below(r, ARRAY_COUNT(special))];
+    case 18: case 19:
+      return rng_next(r) & 0xFFFFFFFFull;
+    default:
+      return rng_next(r);
+  }
+}
+
+static void gen_state(Rng *r, Fuzz_State *s, uint32_t word) {
+  for (uint32_t i = 0; i < GPR_COUNT; i++) s->x[i] = gen_register_value(r);
+  s->sp = rng_below(r, 10) ? (data_pointer(r) & ~(uint64_t)0xF) : gen_register_value(r);
+  s->nzcv = rng_below(r, 16);
+  s->tpidr_el0 = rng_next(r);
+  s->tpidrro_el0 = rng_next(r);
+  /* The windows hold random bytes, or mostly zeros with random words, so
+   * both dense and sparse memory contents get loaded. */
+  const bool sparse = rng_below(r, 4) == 0;
+  for (uint32_t i = 0; i < CODE_BYTES; i += 8) {
+    const uint64_t v = sparse && rng_below(r, 8) ? 0 : rng_next(r);
+    memcpy(s->code + i, &v, 8);
+  }
+  for (uint32_t i = 0; i < HARNESS_DATA_BYTES; i += 8) {
+    const uint64_t v = sparse && rng_below(r, 8) ? 0 : rng_next(r);
+    memcpy(s->data + i, &v, 8);
+  }
+  memcpy(s->code + (FUZZ_PC - HARNESS_CODE_BASE), &word, sizeof(word));
+}
+
+static uint32_t gen_field_value(Rng *r, const Fuzz_Field *field, bool *have_prev, uint32_t *prev) {
+  const uint32_t mask = field->width >= 32 ? 0xFFFFFFFFu : ((1u << field->width) - 1u);
+  uint32_t value;
+  if (field->is_register) {
+    if (*have_prev && rng_below(r, 100) < 15) {
+      value = *prev;  /* alias an earlier register field: Rd == Rn and the like */
+    } else {
+      switch (rng_below(r, 10)) {
+        case 0: value = 31; break;  /* XZR or SP, as the form says */
+        case 1: value = 30; break;
+        case 2: value = 0; break;
+        default: value = rng_below(r, 32); break;
+      }
+    }
+    *prev = value;
+    *have_prev = true;
+    return value & mask;
+  }
+  switch (rng_below(r, 9)) {
+    case 0: value = 0; break;
+    case 1: value = mask; break;
+    case 2: value = (uint32_t)rng_next(r) & 0xF; break;
+    case 3: case 4: value = (uint32_t)(0u - ((uint32_t)rng_next(r) & 0xF)); break;
+    default: value = (uint32_t)rng_next(r); break;
+  }
+  return value & mask;
+}
+
+/* MRS, MSR and SYS take their operand from the allow-lists above: random
+ * system-register and cache-op fields are almost never ones both sides
+ * agree on, and an EL0-versus-EL1 UNDEF is not what is under test. */
+static uint32_t constrain_word(Rng *r, uint32_t word, uint16_t op) {
+  switch ((A64_Family)a64_op_info(op)->family) {
+    case A64_FAMILY_SYSREG_READ: {
+      const uint32_t enc = MRS_REGISTERS[rng_below(r, ARRAY_COUNT(MRS_REGISTERS))];
+      return (word & ~(uint32_t)A64_SYSREG_FIELD_MASK) | enc;
+    }
+    case A64_FAMILY_SYSREG_WRITE: {
+      const uint32_t enc = MSR_REGISTERS[rng_below(r, ARRAY_COUNT(MSR_REGISTERS))];
+      return (word & ~(uint32_t)A64_SYSREG_FIELD_MASK) | enc;
+    }
+    case A64_FAMILY_SYSTEM_OP: {
+      const uint32_t operand = SYS_OPERANDS[rng_below(r, ARRAY_COUNT(SYS_OPERANDS))];
+      return (word & ~((uint32_t)A64_SYS_OPERAND_MASK << A64_SYS_OPERAND_SHIFT)) |
+             (operand << A64_SYS_OPERAND_SHIFT);
+    }
+    default:
+      return word;
+  }
+}
+
+/* Encodings the Arm ARM marks CONSTRAINED UNPREDICTABLE: hardware, Unicorn
+ * and a faithful interpreter may each legitimately do something different,
+ * so comparing them proves nothing. They are not generated.
+ *   - a load pair whose two destinations are the same register;
+ *   - a load or store with writeback whose base register is also a transfer
+ *     register (register 31 is SP for the base and XZR for the data, so two
+ *     31s never alias). */
+static bool insn_is_predictable(const A64_Insn *insn) {
+  const A64_Op_Info *info = a64_op_info(insn->op);
+  const bool pair = info->family == A64_FAMILY_LDST_PAIR;
+  if (!pair && info->family != A64_FAMILY_LDST_SINGLE) return true;
+  if (pair && info->mem_kind == A64_MEM_LOAD && insn->rd == insn->ra) return false;
+  const uint32_t mode = A64_AUX_FIELD(insn->aux, A64_AUX_LS_MODE_POS, A64_AUX_LS_MODE_MASK);
+  if (mode != A64_LS_MODE_PRE && mode != A64_LS_MODE_POST) return true;
+  if (insn->rn == A64_REGISTER_FIELD_31) return true;
+  return insn->rn != insn->rd && !(pair && insn->rn == insn->ra);
+}
+
+/* One word of `form`, or false if the decoder maps every attempt to a
+ * different form (a shadowed pattern) or rejects it (reserved field values). */
+static bool gen_word(Rng *r, const Fuzz_Form *form, uint32_t *out) {
+  for (uint32_t attempt = 0; attempt < WORD_ATTEMPTS; attempt++) {
+    uint32_t word = form->value;
+    bool have_prev = false;
+    uint32_t prev = 0;
+    for (uint8_t i = 0; i < form->field_count; i++) {
+      const Fuzz_Field *field = &form->fields[i];
+      word |= gen_field_value(r, field, &have_prev, &prev) << field->lsb;
+    }
+    word = constrain_word(r, word, form->op);
+    A64_Insn insn;
+    if (a64_decode(word, &insn) && insn.op == form->op && insn_is_predictable(&insn)) {
+      *out = word;
+      return true;
+    }
+  }
+  return false;
+}
+
+/* ------------------------------------------------------------------ */
+/* Voland side.                                                         */
+/* ------------------------------------------------------------------ */
+
+typedef struct Voland_Side {
+  Harness h;
+  bool saw_undefined;
+  bool saw_svc;
+  uint32_t svc_immediate;
+} Voland_Side;
+
+static void on_svc(CPU_State *state, uint32_t swi, void *userdata) {
+  (void)state;
+  Voland_Side *side = (Voland_Side *)userdata;
+  side->saw_svc = true;
+  side->svc_immediate = swi;
+}
+
+static void on_undefined(CPU_State *state, uint32_t word, void *userdata) {
+  (void)state;
+  (void)word;
+  ((Voland_Side *)userdata)->saw_undefined = true;
+}
+
+static void voland_init(Voland_Side *side) {
+  harness_init(&side->h);
+  /* harness_init created the state without userdata; recreate it with ours. */
+  side->h.cpu->destroy(side->h.state);
+  side->h.state = side->h.cpu->create(side->h.vmm, side);
+  CHECK(side->h.state != NULL);
+  side->h.regs = side->h.cpu->get_register_file(side->h.state);
+  side->h.cpu->set_svc_handler(side->h.state, on_svc);
+  side->h.cpu->set_undefined_handler(side->h.state, on_undefined);
+
+  CHECK_OK(vmm_reprotect(side->h.vmm, HARNESS_RODATA_BASE, RODATA_BYTES, VMM_PERM_RW));
+  CHECK_OK(vmm_write_block(side->h.vmm, HARNESS_RODATA_BASE, rodata_image, RODATA_BYTES));
+  CHECK_OK(vmm_reprotect(side->h.vmm, HARNESS_RODATA_BASE, RODATA_BYTES, VMM_PERM_R));
+}
+
+static void voland_run(Voland_Side *side, const Fuzz_State *pre, Fuzz_Result *out) {
+  Harness *h = &side->h;
+  for (uint32_t i = 0; i < GPR_COUNT; i++) h->regs->x[i] = pre->x[i];
+  h->regs->sp = pre->sp;
+  h->regs->pc = FUZZ_PC;
+  h->regs->pstate = pre->nzcv << CPU_PSTATE_NZCV_SHIFT;
+  h->cpu->set_sys_reg(h->state, CPU_SYSREG_TPIDR_EL0, pre->tpidr_el0);
+  h->cpu->set_sys_reg(h->state, CPU_SYSREG_TPIDRRO_EL0, pre->tpidrro_el0);
+  CHECK_OK(vmm_write_block(h->vmm, HARNESS_CODE_BASE, pre->code, CODE_BYTES));
+  CHECK_OK(vmm_write_block(h->vmm, HARNESS_DATA_BASE, pre->data, HARNESS_DATA_BYTES));
+  side->saw_undefined = false;
+  side->saw_svc = false;
+
+  const CPU_ExitReason reason = h->cpu->step(h->state);
+  switch (reason) {
+    case CPU_EXIT_CYCLES_ELAPSED: out->exit = EXIT_NORMAL; break;
+    case CPU_EXIT_SVC: out->exit = EXIT_SVC; break;
+    case CPU_EXIT_BREAKPOINT: out->exit = EXIT_BRK; break;
+    case CPU_EXIT_FAULT: out->exit = EXIT_FAULT; break;
+    default: out->exit = EXIT_OTHER; break;
+  }
+
+  Fuzz_State *post = &out->state;
+  for (uint32_t i = 0; i < GPR_COUNT; i++) post->x[i] = h->regs->x[i];
+  post->sp = h->regs->sp;
+  out->pc = h->regs->pc;
+  post->nzcv = h->regs->pstate >> CPU_PSTATE_NZCV_SHIFT;
+  post->tpidr_el0 = h->cpu->get_sys_reg(h->state, CPU_SYSREG_TPIDR_EL0);
+  post->tpidrro_el0 = h->cpu->get_sys_reg(h->state, CPU_SYSREG_TPIDRRO_EL0);
+  CHECK_OK(vmm_read_block(h->vmm, HARNESS_CODE_BASE, post->code, CODE_BYTES));
+  CHECK_OK(vmm_read_block(h->vmm, HARNESS_DATA_BASE, post->data, HARNESS_DATA_BYTES));
+}
+
+/* ------------------------------------------------------------------ */
+/* Unicorn side.                                                        */
+/* ------------------------------------------------------------------ */
+
+#define UC_REGISTER_COUNT (GPR_COUNT + 5u) /* X0-X30, SP, PC, NZCV, TPIDR_EL0, TPIDRRO_EL0 */
+#define UC_REG_SP_SLOT GPR_COUNT
+#define UC_REG_PC_SLOT (GPR_COUNT + 1u)
+#define UC_REG_NZCV_SLOT (GPR_COUNT + 2u)
+#define UC_REG_TPIDR_SLOT (GPR_COUNT + 3u)
+#define UC_REG_TPIDRRO_SLOT (GPR_COUNT + 4u)
+#define UC_EXCP_SWI 2u  /* QEMU's exception numbering, as Unicorn reports it */
+#define UC_EXCP_BKPT 7u
+
+typedef struct Unicorn_Side {
+  uc_engine *uc;
+  int reg_ids[UC_REGISTER_COUNT];
+  bool intr_seen;
+  uint32_t intr_number;
+} Unicorn_Side;
+
+static void uc_check(uc_err err, const char *what) {
+  if (err != UC_ERR_OK) {
+    fprintf(stderr, "[" CHECK_NAME "] unicorn: %s failed: %s\n", what, uc_strerror(err));
+    exit(2);
+  }
+}
+
+static void on_interrupt(uc_engine *uc, uint32_t intno, void *userdata) {
+  Unicorn_Side *side = (Unicorn_Side *)userdata;
+  side->intr_seen = true;
+  side->intr_number = intno;
+  uc_emu_stop(uc);
+}
+
+static void unicorn_init(Unicorn_Side *side) {
+  uc_check(uc_open(UC_ARCH_ARM64, UC_MODE_ARM, &side->uc), "uc_open");
+  uc_check(uc_ctl_set_cpu_model(side->uc, UC_CPU_ARM64_A57), "set cpu model"); /* the Switch's core */
+  uc_check(uc_mem_map(side->uc, HARNESS_CODE_BASE, CODE_BYTES, UC_PROT_ALL), "map code");
+  uc_check(uc_mem_map(side->uc, HARNESS_DATA_BASE, HARNESS_DATA_BYTES, UC_PROT_READ | UC_PROT_WRITE),
+           "map data");
+  uc_check(uc_mem_map(side->uc, HARNESS_RODATA_BASE, RODATA_BYTES, UC_PROT_READ), "map rodata");
+  uc_check(uc_mem_write(side->uc, HARNESS_RODATA_BASE, rodata_image, RODATA_BYTES), "write rodata");
+  /* uc_hook_add takes the callback as void *; memcpy keeps that conversion legal C. */
+  void (*callback)(uc_engine *, uint32_t, void *) = on_interrupt;
+  void *callback_object;
+  memcpy(&callback_object, &callback, sizeof(callback_object));
+  uc_hook hook;
+  uc_check(uc_hook_add(side->uc, &hook, UC_HOOK_INTR, callback_object, side, 1, 0), "hook");
+
+  for (uint32_t i = 0; i <= 28; i++) side->reg_ids[i] = UC_ARM64_REG_X0 + (int)i;
+  side->reg_ids[29] = UC_ARM64_REG_X29;
+  side->reg_ids[30] = UC_ARM64_REG_X30;
+  side->reg_ids[UC_REG_SP_SLOT] = UC_ARM64_REG_SP;
+  side->reg_ids[UC_REG_PC_SLOT] = UC_ARM64_REG_PC;
+  side->reg_ids[UC_REG_NZCV_SLOT] = UC_ARM64_REG_NZCV;
+  side->reg_ids[UC_REG_TPIDR_SLOT] = UC_ARM64_REG_TPIDR_EL0;
+  side->reg_ids[UC_REG_TPIDRRO_SLOT] = UC_ARM64_REG_TPIDRRO_EL0;
+}
+
+static void unicorn_run(Unicorn_Side *side, const Fuzz_State *pre, Fuzz_Result *out) {
+  uc_engine *uc = side->uc;
+  uint64_t values[UC_REGISTER_COUNT];
+  void *pointers[UC_REGISTER_COUNT];
+  for (uint32_t i = 0; i < GPR_COUNT; i++) values[i] = pre->x[i];
+  values[UC_REG_SP_SLOT] = pre->sp;
+  values[UC_REG_PC_SLOT] = FUZZ_PC;
+  values[UC_REG_NZCV_SLOT] = (uint64_t)pre->nzcv << CPU_PSTATE_NZCV_SHIFT;
+  values[UC_REG_TPIDR_SLOT] = pre->tpidr_el0;
+  values[UC_REG_TPIDRRO_SLOT] = pre->tpidrro_el0;
+  for (uint32_t i = 0; i < UC_REGISTER_COUNT; i++) pointers[i] = &values[i];
+
+  uc_check(uc_mem_write(uc, HARNESS_CODE_BASE, pre->code, CODE_BYTES), "write code");
+  uc_check(uc_mem_write(uc, HARNESS_DATA_BASE, pre->data, HARNESS_DATA_BYTES), "write data");
+  /* The instruction at FUZZ_PC changes every iteration; drop any translation of the old one. */
+  uc_check(uc_ctl_remove_cache(uc, FUZZ_PC, FUZZ_PC + INSTRUCTION_BYTES), "remove cache");
+  uc_check(uc_reg_write_batch(uc, side->reg_ids, pointers, (int)UC_REGISTER_COUNT), "write regs");
+  side->intr_seen = false;
+
+  /* count = 1 retires exactly one instruction. Unicorn counts by stopping
+   * when it reaches the *next* one, so a branch to an unmapped address
+   * reports a fetch error for an instruction that was never going to run:
+   * that is a normal exit with the PC at the target. */
+  const uc_err err = uc_emu_start(uc, FUZZ_PC, FUZZ_PC + INSTRUCTION_BYTES, 0, 1);
+  switch (err) {
+    case UC_ERR_OK:
+    case UC_ERR_FETCH_UNMAPPED:
+    case UC_ERR_FETCH_PROT:
+    case UC_ERR_FETCH_UNALIGNED:
+      out->exit = EXIT_NORMAL;
+      if (side->intr_seen) {
+        out->exit = side->intr_number == UC_EXCP_SWI ? EXIT_SVC
+                    : side->intr_number == UC_EXCP_BKPT ? EXIT_BRK : EXIT_OTHER;
+      }
+      break;
+    case UC_ERR_READ_UNMAPPED:
+    case UC_ERR_WRITE_UNMAPPED:
+    case UC_ERR_READ_PROT:
+    case UC_ERR_WRITE_PROT:
+      out->exit = EXIT_FAULT;
+      break;
+    default:
+      fprintf(stderr, "[" CHECK_NAME "] unicorn returned unexpected error: %s\n", uc_strerror(err));
+      out->exit = EXIT_OTHER;
+      break;
+  }
+
+  uc_check(uc_reg_read_batch(uc, side->reg_ids, pointers, (int)UC_REGISTER_COUNT), "read regs");
+  Fuzz_State *post = &out->state;
+  for (uint32_t i = 0; i < GPR_COUNT; i++) post->x[i] = values[i];
+  post->sp = values[UC_REG_SP_SLOT];
+  out->pc = values[UC_REG_PC_SLOT];
+  post->nzcv = (uint32_t)(values[UC_REG_NZCV_SLOT] >> CPU_PSTATE_NZCV_SHIFT) & NZCV_BITS;
+  post->tpidr_el0 = values[UC_REG_TPIDR_SLOT];
+  post->tpidrro_el0 = values[UC_REG_TPIDRRO_SLOT];
+  uc_check(uc_mem_read(uc, HARNESS_CODE_BASE, post->code, CODE_BYTES), "read code");
+  uc_check(uc_mem_read(uc, HARNESS_DATA_BASE, post->data, HARNESS_DATA_BYTES), "read data");
+}
+
+/* ------------------------------------------------------------------ */
+/* Comparison.                                                          */
+/* ------------------------------------------------------------------ */
+
+static void detail_printf(char *buffer, const char *format, ...) {
+  va_list args;
+  va_start(args, format);
+  vsnprintf(buffer, DETAIL_BYTES, format, args);
+  va_end(args);
+}
+
+/* Returns true when the two results agree; otherwise describes the first
+ * difference in `detail`. Unicorn's result is the reference ("want"). */
+static bool is_dc_zva(uint32_t word) {
+  A64_Insn insn;
+  return a64_decode(word, &insn) && a64_op_info(insn.op)->family == A64_FAMILY_SYSTEM_OP &&
+         insn.imm == A64_SYS_OPERAND_PACK(3u, 7u, 4u, 1u);
+}
+
+static bool results_match(uint32_t word, const Fuzz_Result *voland, const Fuzz_Result *unicorn,
+                          char *detail) {
+  if (voland->exit != unicorn->exit) {
+    detail_printf(detail, "exit: voland %s, unicorn %s", exit_name(voland->exit),
+                  exit_name(unicorn->exit));
+    return false;
+  }
+  if (voland->exit == EXIT_OTHER) {
+    detail_printf(detail, "both sides reported an unexpected exit");
+    return false;
+  }
+  /* Known Unicorn artifact: when DC ZVA faults, Unicorn reports the abort but
+   * leaves the PC on the next instruction (QEMU's helper raises it without
+   * restoring the PC). The architecture, and Voland, report the DC ZVA itself,
+   * so Voland's PC is checked against that instead. */
+  const bool zva_fault_pc = voland->exit == EXIT_FAULT && is_dc_zva(word) &&
+                            unicorn->pc == FUZZ_PC + INSTRUCTION_BYTES;
+  const uint64_t want_pc = zva_fault_pc ? FUZZ_PC : unicorn->pc;
+  if (voland->pc != want_pc) {
+    detail_printf(detail, "pc: got 0x%" PRIx64 ", want 0x%" PRIx64, voland->pc, want_pc);
+    return false;
+  }
+  for (uint32_t i = 0; i < GPR_COUNT; i++) {
+    if (voland->state.x[i] != unicorn->state.x[i]) {
+      detail_printf(detail, "x%u: got 0x%" PRIx64 ", want 0x%" PRIx64, i, voland->state.x[i],
+                    unicorn->state.x[i]);
+      return false;
+    }
+  }
+  if (voland->state.sp != unicorn->state.sp) {
+    detail_printf(detail, "sp: got 0x%" PRIx64 ", want 0x%" PRIx64, voland->state.sp,
+                  unicorn->state.sp);
+    return false;
+  }
+  if (voland->state.nzcv != unicorn->state.nzcv) {
+    detail_printf(detail, "nzcv: got 0x%x, want 0x%x", voland->state.nzcv, unicorn->state.nzcv);
+    return false;
+  }
+  if (voland->state.tpidr_el0 != unicorn->state.tpidr_el0 ||
+      voland->state.tpidrro_el0 != unicorn->state.tpidrro_el0) {
+    detail_printf(detail, "thread pointer registers differ");
+    return false;
+  }
+  if (voland->exit == EXIT_FAULT) return true; /* memory is unspecified after an abort */
+  for (uint32_t i = 0; i < CODE_BYTES; i++) {
+    if (voland->state.code[i] != unicorn->state.code[i]) {
+      detail_printf(detail, "code window byte 0x%x: got 0x%02x, want 0x%02x", i,
+                    voland->state.code[i], unicorn->state.code[i]);
+      return false;
+    }
+  }
+  for (uint32_t i = 0; i < HARNESS_DATA_BYTES; i++) {
+    if (voland->state.data[i] != unicorn->state.data[i]) {
+      detail_printf(detail, "data window byte 0x%x: got 0x%02x, want 0x%02x", i,
+                    voland->state.data[i], unicorn->state.data[i]);
+      return false;
+    }
+  }
+  return true;
+}
+
+typedef struct Sides {
+  uint32_t word;               /* the instruction under test */
+  Voland_Side voland;
+  Unicorn_Side unicorn;
+  Fuzz_Result voland_result;   /* scratch, reused: results are 33 KiB each */
+  Fuzz_Result unicorn_result;
+} Sides;
+
+static bool run_and_compare(Sides *sides, const Fuzz_State *pre, char *detail) {
+  voland_run(&sides->voland, pre, &sides->voland_result);
+  unicorn_run(&sides->unicorn, pre, &sides->unicorn_result);
+  return results_match(sides->word, &sides->voland_result, &sides->unicorn_result, detail);
+}
+
+/* ------------------------------------------------------------------ */
+/* Shrinking and reporting.                                             */
+/* ------------------------------------------------------------------ */
+
+/* Resets as much of `state` as possible to the vector-test baseline while
+ * the two sides still disagree. */
+static void shrink_state(Sides *sides, uint32_t word, Fuzz_State *state) {
+  Fuzz_State *base = (Fuzz_State *)malloc(sizeof(*base));
+  CHECK(base != NULL);
+  baseline_state(base, word);
+  char detail[DETAIL_BYTES];
+
+  for (uint32_t i = 0; i < GPR_COUNT; i++) {
+    const uint64_t kept = state->x[i];
+    state->x[i] = base->x[i];
+    if (run_and_compare(sides, state, detail)) state->x[i] = kept;
+  }
+  const uint64_t kept_sp = state->sp;
+  state->sp = base->sp;
+  if (run_and_compare(sides, state, detail)) state->sp = kept_sp;
+  const uint32_t kept_nzcv = state->nzcv;
+  state->nzcv = 0;
+  if (run_and_compare(sides, state, detail)) state->nzcv = kept_nzcv;
+  const uint64_t kept_tpidr = state->tpidr_el0;
+  state->tpidr_el0 = 0;
+  if (run_and_compare(sides, state, detail)) state->tpidr_el0 = kept_tpidr;
+  const uint64_t kept_tpidrro = state->tpidrro_el0;
+  state->tpidrro_el0 = 0;
+  if (run_and_compare(sides, state, detail)) state->tpidrro_el0 = kept_tpidrro;
+
+  /* Memory: zero big chunks first, then ever smaller ones. */
+  static const uint32_t chunk_sizes[SHRINK_CHUNKS_COUNT] = {4096u, 512u, 64u, 8u};
+  uint8_t *regions[2] = {state->code, state->data};
+  const uint32_t region_bytes[2] = {CODE_BYTES, HARNESS_DATA_BYTES};
+  for (uint32_t region = 0; region < 2; region++) {
+    for (uint32_t c = 0; c < SHRINK_CHUNKS_COUNT; c++) {
+      const uint32_t size = chunk_sizes[c];
+      for (uint32_t offset = 0; offset < region_bytes[region]; offset += size) {
+        uint8_t kept[4096];
+        uint8_t zeros_or_base[4096];
+        const uint8_t *baseline = region == 0 ? base->code : base->data;
+        memcpy(kept, regions[region] + offset, size);
+        memcpy(zeros_or_base, baseline + offset, size);
+        if (memcmp(kept, zeros_or_base, size) == 0) continue;
+        memcpy(regions[region] + offset, zeros_or_base, size);
+        if (run_and_compare(sides, state, detail)) memcpy(regions[region] + offset, kept, size);
+      }
+    }
+  }
+  free(base);
+}
+
+static void emit_post_mem(const Fuzz_State *pre, const Fuzz_State *post, uint32_t *count,
+                          bool *overflow) {
+  for (uint32_t offset = 0; offset < HARNESS_DATA_BYTES; offset += VECTOR_CHUNK_BYTES) {
+    if (memcmp(pre->data + offset, post->data + offset, VECTOR_CHUNK_BYTES) == 0) continue;
+    if (*count >= VECTOR_MAX_MEM) {
+      *overflow = true;
+      continue;
+    }
+    uint64_t value;
+    memcpy(&value, post->data + offset, sizeof(value));
+    printf("%s{0x%" PRIx64 "ull, 0x%" PRIx64 "ull, 8}", *count ? ", " : "",
+           (uint64_t)HARNESS_DATA_BASE + offset, value);
+    (*count)++;
+  }
+}
+
+/* Prints the failure in a64_vectors.inc format: pre-state as the difference
+ * from the vector-test baseline, post-state as what Unicorn produced. */
+static void report_vector(const char *form_name, uint64_t seed, uint32_t iteration, uint32_t word,
+                          const Fuzz_State *pre, const Fuzz_Result *want, const char *detail) {
+  Fuzz_State *base = (Fuzz_State *)malloc(sizeof(*base));
+  CHECK(base != NULL);
+  baseline_state(base, word);
+  const Fuzz_State *post = &want->state;
+
+  printf("\n/* DIVERGENCE %s 0x%08X (seed %" PRIu64 ", iteration %u): %s */\n", form_name, word, seed,
+         iteration, detail);
+  if (want->exit != EXIT_NORMAL) {
+    printf("/* Unicorn exit: %s. a64_vector_test.c expresses only retired instructions; "
+           "reproduce this with interpreter_test.c. */\n", exit_name(want->exit));
+  }
+  if (pre->tpidr_el0 || pre->tpidrro_el0) {
+    printf("/* Needs TPIDR_EL0 = 0x%" PRIx64 ", TPIDRRO_EL0 = 0x%" PRIx64 ", which vectors cannot set. */\n",
+           pre->tpidr_el0, pre->tpidrro_el0);
+  }
+  if (memcmp(pre->code, post->code, CODE_BYTES) != 0) {
+    printf("/* The instruction also writes the code window, which vectors do not check. */\n");
+  }
+
+  printf("  {\"%s fuzz\", 0x%08Xu, .pre = {", form_name, word);
+  uint32_t reg_count = 0;
+  printf(".regs = {");
+  for (uint32_t i = 0; i < GPR_COUNT; i++) {
+    if (pre->x[i] == base->x[i]) continue;
+    printf("%s{%u, 0x%" PRIx64 "ull}", reg_count ? ", " : "", i, pre->x[i]);
+    reg_count++;
+  }
+  printf("}, .reg_count = %u", reg_count);
+  if (reg_count > VECTOR_MAX_REGS) printf(" /* exceeds VECTOR_MAX_REGS */");
+  if (pre->sp != base->sp) printf(", .has_sp = true, .sp = 0x%" PRIx64 "ull", pre->sp);
+  if (pre->nzcv != base->nzcv) printf(", .has_nzcv = true, .nzcv = %u", pre->nzcv);
+  uint32_t mem_count = 0;
+  bool mem_overflow = false;
+  printf(", .mem = {");
+  for (uint32_t region = 0; region < 2; region++) {
+    const uint8_t *now = region == 0 ? pre->code : pre->data;
+    const uint8_t *then = region == 0 ? base->code : base->data;
+    const uint64_t origin = region == 0 ? HARNESS_CODE_BASE : HARNESS_DATA_BASE;
+    const uint32_t bytes = region == 0 ? CODE_BYTES : HARNESS_DATA_BYTES;
+    for (uint32_t offset = 0; offset < bytes; offset += VECTOR_CHUNK_BYTES) {
+      if (memcmp(now + offset, then + offset, VECTOR_CHUNK_BYTES) == 0) continue;
+      uint64_t value;
+      memcpy(&value, now + offset, sizeof(value));
+      printf("%s{0x%" PRIx64 "ull, 0x%" PRIx64 "ull, 8}", mem_count ? ", " : "", origin + offset, value);
+      if (++mem_count > VECTOR_MAX_MEM) mem_overflow = true;
+    }
+  }
+  printf("}, .mem_count = %u%s}", mem_count, mem_overflow ? " /* exceeds VECTOR_MAX_MEM */" : "");
+
+  printf(", .post = {.regs = {");
+  uint32_t post_regs = 0;
+  for (uint32_t i = 0; i < GPR_COUNT; i++) {
+    if (post->x[i] == pre->x[i]) continue;
+    printf("%s{%u, 0x%" PRIx64 "ull}", post_regs ? ", " : "", i, post->x[i]);
+    post_regs++;
+  }
+  printf("}, .reg_count = %u", post_regs);
+  if (post->sp != pre->sp) printf(", .has_sp = true, .sp = 0x%" PRIx64 "ull", post->sp);
+  if (post->nzcv != pre->nzcv) printf(", .has_nzcv = true, .nzcv = %u", post->nzcv);
+  uint32_t post_mem = 0;
+  bool post_overflow = false;
+  printf(", .mem = {");
+  emit_post_mem(pre, post, &post_mem, &post_overflow);
+  printf("}, .mem_count = %u%s}", post_mem, post_overflow ? " /* exceeds VECTOR_MAX_MEM */" : "");
+
+  if (want->pc == FUZZ_PC + INSTRUCTION_BYTES) {
+    printf(", .pc_delta = 4},\n");
+  } else {
+    printf(", .pc_is_absolute = true, .pc_target = 0x%" PRIx64 "ull},\n", want->pc);
+  }
+  free(base);
+}
+
+/* ------------------------------------------------------------------ */
+/* Driver.                                                              */
+/* ------------------------------------------------------------------ */
+
+typedef struct Options {
+  uint64_t seed;
+  uint32_t iterations;
+  uint32_t max_failures;
+  const char *only;  /* restrict to one form by name, e.g. LDP_X_POST */
+} Options;
+
+static void usage(void) {
+  printf("usage: a64_unicorn_fuzz [--seed N] [--iterations N] [--max-failures N] [--only FORM]\n"
+         "  Executes random instructions through the Voland interpreter and Unicorn and\n"
+         "  compares the results. Defaults: --seed %u --iterations %u --max-failures %u.\n"
+         "  Exit status 0: no divergence; 1: divergence or coverage hole; 2: setup error.\n",
+         DEFAULT_SEED, DEFAULT_ITERATIONS, DEFAULT_MAX_FAILURES);
+}
+
+static bool parse_number(const char *text, uint64_t *out) {
+  char *end = NULL;
+  *out = strtoull(text, &end, 0);
+  return end != text && *end == '\0';
+}
+
+static bool parse_options(int argc, char **argv, Options *options) {
+  options->seed = DEFAULT_SEED;
+  options->iterations = DEFAULT_ITERATIONS;
+  options->max_failures = DEFAULT_MAX_FAILURES;
+  options->only = NULL;
+  for (int i = 1; i < argc; i++) {
+    const char *flag = argv[i];
+    uint64_t number;
+    if (strcmp(flag, "--help") == 0 || strcmp(flag, "-h") == 0) {
+      usage();
+      exit(0);
+    }
+    if (i + 1 >= argc) return false;
+    const char *value = argv[++i];
+    if (strcmp(flag, "--only") == 0) {
+      options->only = value;
+    } else if (!parse_number(value, &number)) {
+      return false;
+    } else if (strcmp(flag, "--seed") == 0) {
+      options->seed = number;
+    } else if (strcmp(flag, "--iterations") == 0) {
+      options->iterations = (uint32_t)number;
+    } else if (strcmp(flag, "--max-failures") == 0) {
+      options->max_failures = (uint32_t)number;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+typedef struct Form_Stats {
+  uint32_t compared;
+  uint32_t starved;     /* no word of this form could be generated */
+} Form_Stats;
+
+int main(int argc, char **argv) {
+  Options options;
+  if (!parse_options(argc, argv, &options)) {
+    usage();
+    return 2;
+  }
+
+  Rng rng;
+  rng_seed(&rng, options.seed);
+  /* The read-only page's contents are part of the run, so seed them too. */
+  for (uint32_t i = 0; i < RODATA_BYTES; i += 8) {
+    const uint64_t v = rng_next(&rng);
+    memcpy(rodata_image + i, &v, 8);
+  }
+
+  Sides *sides = (Sides *)calloc(1, sizeof(*sides));
+  Fuzz_State *pre = (Fuzz_State *)calloc(1, sizeof(*pre));
+  CHECK(sides != NULL && pre != NULL);
+  voland_init(&sides->voland);
+  unicorn_init(&sides->unicorn);
+
+  static Form_Stats stats[FORM_COUNT];
+  uint32_t skipped_forms = 0;
+  uint32_t exits[EXIT_OTHER + 1] = {0};
+  uint32_t failures = 0;
+  uint32_t iteration_count = 0;
+
+  /* Round-robin over the forms so every one is exercised equally. */
+  for (uint32_t iteration = 0; iteration < options.iterations && failures < options.max_failures;
+       iteration++) {
+    const Fuzz_Form *form = &FUZZ_FORMS[iteration % FORM_COUNT];
+    if (!form_is_modelled(form->op)) continue;
+    if (options.only && strcmp(options.only, a64_op_name(form->op)) != 0) continue;
+    iteration_count++;
+
+    uint32_t word;
+    if (!gen_word(&rng, form, &word)) {
+      stats[iteration % FORM_COUNT].starved++;
+      continue;
+    }
+    gen_state(&rng, pre, word);
+    sides->word = word;
+
+    char detail[DETAIL_BYTES];
+    if (run_and_compare(sides, pre, detail)) {
+      stats[iteration % FORM_COUNT].compared++;
+      exits[sides->voland_result.exit]++;
+      continue;
+    }
+
+    failures++;
+    shrink_state(sides, word, pre);
+    char shrunk_detail[DETAIL_BYTES];
+    CHECK(!run_and_compare(sides, pre, shrunk_detail));
+    report_vector(a64_op_name(form->op), options.seed, iteration, word, pre, &sides->unicorn_result,
+                  shrunk_detail);
+  }
+
+  uint32_t covered = 0;
+  uint32_t holes = 0;
+  for (size_t i = 0; i < FORM_COUNT; i++) {
+    if (!form_is_modelled(FUZZ_FORMS[i].op)) {
+      skipped_forms++;
+    } else if (stats[i].compared > 0) {
+      covered++;
+    } else if (!options.only) {
+      holes++;
+    }
+  }
+  /* Coverage is only judged for a run that went the distance: a run cut short by
+   * --max-failures or restricted by --only has not tried most forms. */
+  const bool long_enough = options.iterations >= COVERAGE_CHECK_FACTOR * FORM_COUNT &&
+                           failures < options.max_failures && !options.only;
+
+  printf("[" CHECK_NAME "] seed %" PRIu64 ": %u instructions over %zu forms; exits: %u normal, %u svc, "
+         "%u brk, %u fault; %u divergence(s)\n",
+         options.seed, iteration_count, FORM_COUNT, exits[EXIT_NORMAL], exits[EXIT_SVC],
+         exits[EXIT_BRK], exits[EXIT_FAULT], failures);
+  printf("[" CHECK_NAME "] forms compared: %u; skipped (family not modelled): %u; never compared: %u\n",
+         covered, skipped_forms, holes);
+  for (size_t i = 0; i < FORM_COUNT; i++) {
+    if (!form_is_modelled(FUZZ_FORMS[i].op)) {
+      printf("[" CHECK_NAME "]   skipped %s\n", a64_op_name(FUZZ_FORMS[i].op));
+    } else if (stats[i].compared == 0 && long_enough) {
+      printf("[" CHECK_NAME "]   never compared %s (%u starved)\n", a64_op_name(FUZZ_FORMS[i].op),
+             stats[i].starved);
+    }
+  }
+
+  uc_close(sides->unicorn.uc);
+  harness_destroy(&sides->voland.h);
+  free(pre);
+  free(sides);
+  if (failures) return 1;
+  if (holes && long_enough) {
+    fprintf(stderr, "[" CHECK_NAME "] FAIL: %u form(s) were never compared\n", holes);
+    return 1;
+  }
+  return 0;
+}
