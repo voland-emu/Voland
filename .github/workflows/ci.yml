@@ -51,6 +51,34 @@ jobs:
       - name: Test
         run: ctest --preset native-noop
 
+  # The same suite against the real interpreter backend (DESIGN.md §10), on
+  # all three compilers: the generated A64 decoder and the interpreter are
+  # plain C11 that must build and pass everywhere the noop build does.
+  native-interpreter:
+    name: native-interpreter (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Linux GCC,     os: ubuntu-latest,  cc: gcc }
+          - { name: macOS Clang,   os: macos-latest,   cc: clang }
+          - { name: Windows MSVC,  os: windows-latest, cc: cl }
+    env:
+      CC: ${{ matrix.cc }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: seanmiddleditch/gha-setup-ninja@v6
+      - name: Set up MSVC environment
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+      - name: Configure
+        run: cmake --preset native-interpreter
+      - name: Build
+        run: cmake --build --preset native-interpreter
+      - name: Test
+        run: ctest --preset native-interpreter
+
   web-core:
     name: web (Emscripten)
     runs-on: ubuntu-latest
