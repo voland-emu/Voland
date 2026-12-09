@@ -119,3 +119,48 @@ if(Python3_Interpreter_FOUND)
            COMMAND ${Python3_EXECUTABLE} -I ${PROJECT_SOURCE_DIR}/tools/a64gen/a64gen.py --check
            WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
 endif()
+
+#
+# Differential fuzzing against Unicorn (DESIGN.md section 10). Opt-in:
+# -DVOLAND_UNICORN_FUZZ=ON. Unicorn is GPLv2, so it links into this one test
+# binary only (never switch_core, never anything shipped), and the target is
+# absent unless the option is on. The fuzzer builds
+# its instruction words from the encoding patterns of core/cpu/a64/forms/*.forms,
+# regenerated into the build tree by tools/a64gen/fuzz_patterns.py.
+#
+if(VOLAND_UNICORN_FUZZ)
+  find_package(Python3 REQUIRED COMPONENTS Interpreter)
+  find_path(UNICORN_INCLUDE_DIR unicorn/unicorn.h
+            HINTS ENV UNICORN_ROOT PATH_SUFFIXES include)
+  find_library(UNICORN_LIBRARY unicorn
+               HINTS ENV UNICORN_ROOT PATH_SUFFIXES lib lib64)
+  if(NOT UNICORN_INCLUDE_DIR OR NOT UNICORN_LIBRARY)
+    message(FATAL_ERROR
+      "VOLAND_UNICORN_FUZZ=ON but Unicorn was not found. Install libunicorn "
+      "(>= 2.0.1; e.g. 'pacman -S unicorn', 'apt install libunicorn-dev') or "
+      "point UNICORN_INCLUDE_DIR and UNICORN_LIBRARY at it.")
+  endif()
+
+  file(GLOB A64_FORMS_FILES CONFIGURE_DEPENDS
+       ${PROJECT_SOURCE_DIR}/core/cpu/a64/forms/*.forms)
+  set(A64_FUZZ_FORMS_INC ${CMAKE_CURRENT_BINARY_DIR}/a64_fuzz_forms.inc)
+  add_custom_command(
+    OUTPUT ${A64_FUZZ_FORMS_INC}
+    COMMAND ${Python3_EXECUTABLE} -I ${PROJECT_SOURCE_DIR}/tools/a64gen/fuzz_patterns.py
+            --out ${A64_FUZZ_FORMS_INC}
+    DEPENDS ${A64_FORMS_FILES}
+            ${PROJECT_SOURCE_DIR}/tools/a64gen/fuzz_patterns.py
+            ${PROJECT_SOURCE_DIR}/tools/a64gen/a64gen.py
+    COMMENT "Generating A64 fuzz patterns from the forms")
+
+  add_executable(a64_unicorn_fuzz a64_unicorn_fuzz.c ${A64_FUZZ_FORMS_INC})
+  target_include_directories(a64_unicorn_fuzz PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+  target_include_directories(a64_unicorn_fuzz SYSTEM PRIVATE ${UNICORN_INCLUDE_DIR})
+  target_link_libraries(a64_unicorn_fuzz PRIVATE switch_core ${UNICORN_LIBRARY})
+
+  # A fixed seed and iteration count: a regression run, reproducible bit for
+  # bit. Longer or differently seeded campaigns run the binary directly
+  # (a64_unicorn_fuzz --help).
+  add_test(NAME a64_unicorn_fuzz
+           COMMAND a64_unicorn_fuzz --seed 1 --iterations 200000)
+endif()

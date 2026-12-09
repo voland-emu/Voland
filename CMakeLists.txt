@@ -107,6 +107,11 @@ add_subdirectory(core)
 # Optional: tests (Phase 0 ships with a smoke test only)
 #
 option(SWITCH_EMU_BUILD_TESTS "Build test binaries" ON)
+# Differential fuzzing of the A64 interpreter against Unicorn (DESIGN.md section
+# 10). Off by default and never part of CI's default jobs: Unicorn is GPLv2, so
+# the fuzzer is a developer-run test tool that is linked only into its own
+# test binary and is never shipped. Needs libunicorn >= 2.0.1 and Python 3.
+option(VOLAND_UNICORN_FUZZ "Build the Unicorn differential fuzzer (GPLv2 dependency, opt-in)" OFF)
 if(SWITCH_EMU_BUILD_TESTS AND NOT EMSCRIPTEN)
   enable_testing()
   add_subdirectory(tests)
