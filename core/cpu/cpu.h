@@ -18,8 +18,8 @@ typedef struct CPU_Backend CPU_Backend;
 
 /* ------------------------------------------------------------------ */
 /* Common architectural state, embedded by every backend. Layout is    */
-/* fixed: the JIT's linear-memory register file (Ballistic, §10)       */
-/* already pins it.                                                    */
+/* fixed: the JIT's linear-memory register file (WASM_JIT.md J5)      */
+/* pins it.                                                            */
 /* ------------------------------------------------------------------ */
 
 typedef struct CPU_Register_File {
@@ -55,9 +55,12 @@ struct CPU_Backend
   CPU_State *(*create)(VMM_Context *vmm, void *userdata);
   void (*destroy)(CPU_State *state);
 
-  /* Execution. Runs the thread whose register file is `state` for at most
-   * `cycle_budget` cycles. Must be able to stop at translation-block
-   * boundaries when the budget expires. Never runs to completion. */
+  /* Execution. Runs the thread whose register file is `state` until the
+   * budget of `cycle_budget` cycles (one retired instruction each) is spent.
+   * The budget is tested only at check events (section 7: a taken backward
+   * direct branch, or any indirect branch), so a run can overrun it by up
+   * to one loop body; SVC, BRK, faults and YIELD/WFE/WFI exit sooner.
+   * Never runs to completion. */
   CPU_ExitReason (*run)(CPU_State *state, uint64_t cycle_budget);
   CPU_ExitReason (*step)(CPU_State *state);
 
@@ -126,12 +129,33 @@ struct CPU_Backend
   ((uint32_t)(((op0) << 19) | ((op1) << 16) | ((crn) << 12) | ((crm) << 8) | ((op2) << 5)))
 #define CPU_SYSREG_TPIDRRO_EL0 CPU_SYSREG_ENCODE(3u, 3u, 13u, 0u, 3u) /* S3_3_C13_C0_3 */
 
+/* The registers a Horizon title's own code reads and writes (libnx and the
+ * toolchain's runtime): the thread pointer, flags, FP control and status,
+ * the system counter, and the cache geometry the cache-maintenance
+ * sequences consult. The interpreter implements exactly these; any other
+ * MRS/MSR is an undefined-instruction exit. */
+#define CPU_SYSREG_TPIDR_EL0 CPU_SYSREG_ENCODE(3u, 3u, 13u, 0u, 2u)  /* S3_3_C13_C0_2 */
+#define CPU_SYSREG_NZCV CPU_SYSREG_ENCODE(3u, 3u, 4u, 2u, 0u)        /* S3_3_C4_C2_0 */
+#define CPU_SYSREG_FPCR CPU_SYSREG_ENCODE(3u, 3u, 4u, 4u, 0u)        /* S3_3_C4_C4_0 */
+#define CPU_SYSREG_FPSR CPU_SYSREG_ENCODE(3u, 3u, 4u, 4u, 1u)        /* S3_3_C4_C4_1 */
+#define CPU_SYSREG_CTR_EL0 CPU_SYSREG_ENCODE(3u, 3u, 0u, 0u, 1u)     /* S3_3_C0_C0_1 */
+#define CPU_SYSREG_DCZID_EL0 CPU_SYSREG_ENCODE(3u, 3u, 0u, 0u, 7u)   /* S3_3_C0_C0_7 */
+#define CPU_SYSREG_CNTFRQ_EL0 CPU_SYSREG_ENCODE(3u, 3u, 14u, 0u, 0u) /* S3_3_C14_C0_0 */
+#define CPU_SYSREG_CNTPCT_EL0 CPU_SYSREG_ENCODE(3u, 3u, 14u, 0u, 1u) /* S3_3_C14_C0_1 */
+#define CPU_SYSREG_CNTVCT_EL0 CPU_SYSREG_ENCODE(3u, 3u, 14u, 0u, 2u) /* S3_3_C14_C0_2 */
+
+/* PSTATE.NZCV sits in bits 31:28 of CPU_Register_File.pstate (N 31, Z 30,
+ * C 29, V 28): the architectural position, which is also what MRS NZCV
+ * returns. The remaining bits are zero. */
+#define CPU_PSTATE_NZCV_SHIFT 28u
+#define CPU_PSTATE_NZCV_MASK (0xFu << CPU_PSTATE_NZCV_SHIFT)
+
 /* ------------------------------------------------------------------ */
 /* Backend registry.                                                   */
 /* ------------------------------------------------------------------ */
 
 extern const CPU_Backend CPU_BACKEND_NOOP;
-extern const CPU_Backend CPU_BACKEND_INTERPRETER; /* Phase 2 */
+extern const CPU_Backend CPU_BACKEND_INTERPRETER; /* core/cpu/backends/interpreter */
 extern const CPU_Backend CPU_BACKEND_BALLISTIC;   /* only if -DCPU_BACKEND=ballistic */
 
 /* Returns the backend selected at configure time (see CPU_BACKEND CMake option). */

@@ -1,0 +1,223 @@
+/**
+ * Tests for the generated A64 decoder (core/cpu/a64, WASM_JIT.md J3).
+ *
+ *   1. Decode expectations: LLVM-assembled words and the record each must
+ *      produce (a64_decode_cases.inc).
+ *   2. Per-form metadata: the J3 table facts the JIT will rely on.
+ *   3. Unallocated and not-yet-decoded encodings are rejected.
+ *   4. Totality: pseudo-random words either decode to a coherent record or
+ *      are rejected; the decoder never traps.
+ *   5. The bitmask-immediate expansion against known encodings.
+ */
+#define CHECK_NAME "a64_decode_test"
+#include "check.h"
+
+#include <inttypes.h>
+
+#include "cpu/a64/decode_support.h"
+#include "cpu/a64/decoder.h"
+#include "cpu/cpu.h"
+
+typedef struct Decode_Case {
+  const char *text;
+  uint32_t word;
+  A64_Op op;
+  uint8_t rd, rn, rm, ra;
+  uint16_t aux;
+  uint64_t imm;
+} Decode_Case;
+
+static const Decode_Case DECODE_CASES[] = {
+#include "a64_decode_cases.inc"
+};
+
+static void fail_case(const Decode_Case *test, const char *what, uint64_t got, uint64_t want) {
+  fprintf(stderr, "[" CHECK_NAME "] FAIL `%s` (0x%08X): %s: got 0x%" PRIx64 ", want 0x%" PRIx64 "\n",
+          test->text, test->word, what, got, want);
+  exit(1);
+}
+
+static void test_decode_cases(void) {
+  const size_t count = sizeof(DECODE_CASES) / sizeof(DECODE_CASES[0]);
+  CHECK(count > 80);
+  for (size_t i = 0; i < count; i++) {
+    const Decode_Case *test = &DECODE_CASES[i];
+    A64_Insn insn;
+    if (!a64_decode(test->word, &insn)) fail_case(test, "decoded", 0, 1);
+    if (insn.op != test->op) {
+      fprintf(stderr, "[" CHECK_NAME "] FAIL `%s`: decoded as %s, want %s\n", test->text,
+              a64_op_name(insn.op), a64_op_name((uint16_t)test->op));
+      exit(1);
+    }
+    if (insn.rd != test->rd) fail_case(test, "rd", insn.rd, test->rd);
+    if (insn.rn != test->rn) fail_case(test, "rn", insn.rn, test->rn);
+    if (insn.rm != test->rm) fail_case(test, "rm", insn.rm, test->rm);
+    if (insn.ra != test->ra) fail_case(test, "ra", insn.ra, test->ra);
+    if (insn.aux != test->aux) fail_case(test, "aux", insn.aux, test->aux);
+    if (insn.imm != test->imm) fail_case(test, "imm", insn.imm, test->imm);
+  }
+}
+
+static const A64_Op_Info *info_of(A64_Op op) { return a64_op_info((uint16_t)op); }
+
+static void test_metadata(void) {
+  /* Flags and register classes. Rd = 31 is SP only where the form says so. */
+  const A64_Op_Info *add = info_of(A64_OP_ADD_IMM_X);
+  CHECK(add->datasize == 64 && add->kind == A64_KIND_SEQ);
+  CHECK(add->flags_written == 0 && add->flags_read == 0);
+  CHECK(add->gpr_reads == A64_GPR_RN && add->gpr_writes == A64_GPR_RD);
+  CHECK(add->sp_operands == (A64_GPR_RD | A64_GPR_RN));
+
+  const A64_Op_Info *adds = info_of(A64_OP_ADDS_IMM_W);
+  CHECK(adds->datasize == 32);
+  CHECK(adds->flags_written == (A64_FLAG_N | A64_FLAG_Z | A64_FLAG_C | A64_FLAG_V));
+  CHECK(adds->sp_operands == A64_GPR_RN); /* ADDS writes XZR, not SP */
+
+  CHECK(info_of(A64_OP_ADC_X)->flags_read == A64_FLAG_C);
+  CHECK(info_of(A64_OP_ADCS_X)->flags_written == (A64_FLAG_N | A64_FLAG_Z | A64_FLAG_C | A64_FLAG_V));
+  CHECK(info_of(A64_OP_CSEL_X)->flags_read == (A64_FLAG_N | A64_FLAG_Z | A64_FLAG_C | A64_FLAG_V));
+  CHECK(info_of(A64_OP_CCMP_REG_X)->flags_read != 0 && info_of(A64_OP_CCMP_REG_X)->flags_written != 0);
+  CHECK(info_of(A64_OP_ANDS_IMM_X)->flags_written != 0 && info_of(A64_OP_AND_IMM_X)->flags_written == 0);
+  CHECK(info_of(A64_OP_MOVK_X)->gpr_reads == A64_GPR_RD); /* MOVK keeps the other bits */
+  CHECK(info_of(A64_OP_MOVZ_X)->gpr_reads == 0);
+
+  /* Block structure (J4). */
+  CHECK(info_of(A64_OP_B)->kind == A64_KIND_B);
+  CHECK(info_of(A64_OP_B_COND)->kind == A64_KIND_BCOND && info_of(A64_OP_B_COND)->flags_read != 0);
+  CHECK(info_of(A64_OP_CBZ_X)->kind == A64_KIND_BCOND && info_of(A64_OP_TBZ)->kind == A64_KIND_BCOND);
+  CHECK(info_of(A64_OP_BL)->kind == A64_KIND_CALL && info_of(A64_OP_BL)->implicit_writes == A64_IMPLICIT_X30);
+  CHECK(info_of(A64_OP_BLR)->kind == A64_KIND_CALL_INDIRECT &&
+        info_of(A64_OP_BLR)->implicit_writes == A64_IMPLICIT_X30);
+  CHECK(info_of(A64_OP_BR)->kind == A64_KIND_INDIRECT && info_of(A64_OP_RET)->kind == A64_KIND_INDIRECT);
+  CHECK(info_of(A64_OP_RET)->implicit_writes == 0);
+  CHECK(info_of(A64_OP_SVC)->kind == A64_KIND_SVC && info_of(A64_OP_BRK)->kind == A64_KIND_EXC);
+  CHECK(info_of(A64_OP_YIELD)->kind == A64_KIND_WAIT && info_of(A64_OP_WFE)->kind == A64_KIND_WAIT &&
+        info_of(A64_OP_WFI)->kind == A64_KIND_WAIT);
+  CHECK(info_of(A64_OP_NOP)->kind == A64_KIND_SEQ && info_of(A64_OP_HINT)->kind == A64_KIND_SEQ);
+  CHECK(info_of(A64_OP_DMB)->kind == A64_KIND_BARRIER && info_of(A64_OP_ISB)->kind == A64_KIND_BARRIER);
+  CHECK(info_of(A64_OP_MRS)->kind == A64_KIND_SYS && info_of(A64_OP_SYS)->kind == A64_KIND_SYS);
+
+  /* Memory access shape (softmmu lowering, precise faults). */
+  const A64_Op_Info *ldr = info_of(A64_OP_LDRX_UIMM);
+  CHECK(ldr->mem_kind == A64_MEM_LOAD && ldr->mem_bytes == 8 && ldr->mem_count == 1);
+  CHECK(ldr->gpr_writes == A64_GPR_RD && ldr->gpr_reads == A64_GPR_RN && ldr->sp_operands == A64_GPR_RN);
+  const A64_Op_Info *strb = info_of(A64_OP_STRB_UIMM);
+  CHECK(strb->mem_kind == A64_MEM_STORE && strb->mem_bytes == 1);
+  CHECK(strb->gpr_reads == (A64_GPR_RD | A64_GPR_RN) && strb->gpr_writes == 0);
+  const A64_Op_Info *ldp_pre = info_of(A64_OP_LDPX_PRE);
+  CHECK(ldp_pre->mem_kind == A64_MEM_LOAD && ldp_pre->mem_bytes == 8 && ldp_pre->mem_count == 2);
+  CHECK(ldp_pre->gpr_writes == (A64_GPR_RD | A64_GPR_RA | A64_GPR_RN)); /* writeback */
+  CHECK(info_of(A64_OP_LDRX_REG)->gpr_reads == (A64_GPR_RN | A64_GPR_RM));
+  CHECK(info_of(A64_OP_LDRSW_UIMM)->mem_bytes == 4 && info_of(A64_OP_LDRSW_UIMM)->datasize == 64);
+  CHECK(info_of(A64_OP_PRFM_UIMM)->mem_kind == A64_MEM_NONE); /* prefetch never accesses memory */
+
+  /* Every form is interpreter-only for now (J4.6), has a name, and a family. */
+  for (uint32_t op = 1; op < A64_OP_COUNT; op++) {
+    const A64_Op_Info *info = info_of((A64_Op)op);
+    CHECK(info->family != A64_FAMILY_NONE && info->family < A64_FAMILY_COUNT);
+    CHECK(info->jit_tier == 0 && info->fp_mode_dependent == 0);
+    CHECK(info->kind <= A64_KIND_WAIT);
+    CHECK(a64_op_name((uint16_t)op) != NULL && a64_op_name((uint16_t)op)[0] != '\0');
+    CHECK(info->mem_kind == A64_MEM_NONE ? info->mem_count == 0 : info->mem_count >= 1);
+  }
+  CHECK(strcmp(a64_op_name(A64_OP_INVALID), "INVALID") == 0);
+  CHECK(strcmp(a64_op_name(A64_OP_ADD_IMM_X), "ADD_IMM_X") == 0);
+  CHECK(a64_op_info(0xFFFF) == a64_op_info(A64_OP_INVALID)); /* out-of-range op is safe */
+}
+
+static void expect_rejected(uint32_t word, const char *why) {
+  A64_Insn insn;
+  memset(&insn, 0x5A, sizeof(insn));
+  if (a64_decode(word, &insn)) {
+    fprintf(stderr, "[" CHECK_NAME "] FAIL 0x%08X (%s) decoded as %s, want rejected\n", word, why,
+            a64_op_name(insn.op));
+    exit(1);
+  }
+  CHECK(insn.op == 0x5A5A); /* untouched on failure */
+}
+
+static void expect_decoded(uint32_t word, A64_Op op, const char *why) {
+  A64_Insn insn;
+  if (!a64_decode(word, &insn) || insn.op != op) {
+    fprintf(stderr, "[" CHECK_NAME "] FAIL 0x%08X (%s): want %s\n", word, why, a64_op_name((uint16_t)op));
+    exit(1);
+  }
+}
+
+static void test_rejections(void) {
+  expect_rejected(0x00000000u, "UDF #0");
+  expect_rejected(0xFFFFFFFFu, "all ones");
+  expect_rejected(0x0B028420u, "add w, shifted by 32 or more");
+  expect_rejected(0x0BC20420u, "add, shift type 3");
+  expect_rejected(0xF8620820u, "ldr, register offset with option UXTB");
+  expect_rejected(0x12400020u, "and w, logical immediate with N set");
+  expect_rejected(0x9240FC20u, "and x, all-ones logical immediate");
+  expect_rejected(0x52C00020u, "movz w, hw = 2");
+  expect_rejected(0x1300FC20u, "sbfm w, imms >= 32");
+  expect_rejected(0xFA420034u, "ccmp with bit 4 set");
+  expect_rejected(0xD5204BABu, "mrs with op0 < 2");
+  /* Not decoded yet: each is a Phase 2 follow-up and must reach the undefined exit. */
+  expect_rejected(0x1E622820u, "fadd d0, d1, d2");
+  expect_rejected(0x3DC00000u, "ldr q0, [x0]");
+  expect_rejected(0xC85F7C20u, "ldxr x0, [x1]");
+  expect_rejected(0xC802FC20u, "stlxr w2, x0, [x1]");
+  expect_rejected(0xC8DFFC20u, "ldar x0, [x1]");
+  expect_rejected(0x9E670000u, "fmov d0, x0");
+  expect_rejected(0x4C407800u, "ld1 {v0.4s}, [x0]");
+
+  /* Accepted by hardware, so accepted here. */
+  expect_decoded(0x9B420020u, A64_OP_SMULH, "smulh ignores Ra");
+  expect_decoded(0xD5033FDFu, A64_OP_ISB, "isb");
+  expect_decoded(0xD503201Fu | (127u << 5), A64_OP_HINT, "hint #127 is a NOP");
+}
+
+static void test_totality(void) {
+  /* xorshift32: deterministic, covers the space well enough to find a trap or a bad field. */
+  uint32_t state = 0x2545F491u;
+  uint32_t accepted = 0;
+  const uint32_t trials = 3000000u;
+  for (uint32_t i = 0; i < trials; i++) {
+    state ^= state << 13;
+    state ^= state >> 17;
+    state ^= state << 5;
+    A64_Insn insn;
+    if (!a64_decode(state, &insn)) continue;
+    accepted++;
+    CHECK(insn.op > A64_OP_INVALID && insn.op < A64_OP_COUNT);
+    CHECK(insn.rd <= 31 && insn.rn <= 31 && insn.rm <= 31 && insn.ra <= 31);
+    const A64_Op_Info *info = a64_op_info(insn.op);
+    CHECK(info->family != A64_FAMILY_NONE);
+    A64_Insn again;
+    CHECK(a64_decode(state, &again) && memcmp(&insn, &again, sizeof(insn)) == 0);
+  }
+  CHECK(accepted > trials / 10); /* about a fifth of the space is integer A64: catches a broken tree */
+}
+
+static void test_bitmask_immediates(void) {
+  CHECK(a64_decode_bitmask(1, 0, 0, 64) == 1);                        /* one bit set */
+  CHECK(a64_decode_bitmask(1, 62, 0, 64) == 0x7FFFFFFFFFFFFFFFull);   /* 63 ones */
+  CHECK(a64_decode_bitmask(1, 0, 1, 64) == 0x8000000000000000ull);    /* rotated */
+  CHECK(a64_decode_bitmask(0, 0x30, 0, 64) == 0x0101010101010101ull); /* 8-bit element, one bit */
+  CHECK(a64_decode_bitmask(0, 0x32, 0, 64) == 0x0707070707070707ull); /* 8-bit element, three bits */
+  CHECK(a64_decode_bitmask(0, 0x20, 0, 32) == 0x00010001u);           /* 16-bit element, one bit */
+  CHECK(a64_decode_bitmask(0, 0x00, 0, 64) == 0x0000000100000001ull); /* 32-bit element, one bit */
+  CHECK(a64_decode_bitmask(0, 0x3F, 0, 64) == A64_BITMASK_INVALID);   /* reserved: all ones */
+  CHECK(a64_decode_bitmask(1, 0x3F, 0, 64) == A64_BITMASK_INVALID);
+  CHECK(a64_decode_bitmask(1, 0, 0, 32) == A64_BITMASK_INVALID);      /* 64-bit element, 32-bit op */
+
+  uint64_t wmask, tmask;
+  a64_decode_bitfield_masks(1, 59, 60, 64, &wmask, &tmask); /* lsl x, #4 */
+  CHECK(wmask == 0xFFFFFFFFFFFFFFF0ull); /* 60 ones, rotated right by 60 */
+  CHECK(tmask == 0xFFFFFFFFFFFFFFFFull);
+}
+
+int main(void) {
+  test_decode_cases();
+  test_metadata();
+  test_rejections();
+  test_totality();
+  test_bitmask_immediates();
+  printf("[" CHECK_NAME "] ok (%zu decode cases, %u forms)\n",
+         sizeof(DECODE_CASES) / sizeof(DECODE_CASES[0]), (unsigned)(A64_OP_COUNT - 1));
+  return 0;
+}

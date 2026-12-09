@@ -1,0 +1,184 @@
+# Data processing, register (Arm ARM: "Data Processing -- Register").
+
+form {OP}_SHIFT_{SZ}
+  vary OP: ADD(op=0,S=0,fw=-) ADDS(op=0,S=1,fw=NZCV) SUB(op=1,S=0,fw=-) SUBS(op=1,S=1,fw=NZCV)
+  vary SZ @SZ
+  family ADDSUB_SHIFT
+  enc $sf $op $S 01011 shift:2 0 Rm:5 imm6:6 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  rm Rm
+  reject shift == 3 || (!$sf && (imm6 & 0x20u))
+  aux A64_AUX_ADDSUB_SHIFT($op, shift, imm6)
+  datasize $dsz
+  reads rn:zr rm:zr
+  writes rd:zr
+  flags_w $fw
+
+# Extended register: Rd and Rn may name SP (Rd only without flag setting).
+form {OP}_EXT_{SZ}
+  vary OP: ADD(op=0,S=0,rdk=sp,fw=-) ADDS(op=0,S=1,rdk=zr,fw=NZCV) SUB(op=1,S=0,rdk=sp,fw=-) SUBS(op=1,S=1,rdk=zr,fw=NZCV)
+  vary SZ @SZ
+  family ADDSUB_EXT
+  enc $sf $op $S 01011 00 1 Rm:5 option:3 imm3:3 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  rm Rm
+  reject imm3 > 4
+  aux A64_AUX_ADDSUB_EXT($op, option, imm3)
+  datasize $dsz
+  reads rn:sp rm:zr
+  writes rd:$rdk
+  flags_w $fw
+
+form {OP}_{SZ}
+  vary OP: ADC(op=0,S=0,fw=-) ADCS(op=0,S=1,fw=NZCV) SBC(op=1,S=0,fw=-) SBCS(op=1,S=1,fw=NZCV)
+  vary SZ @SZ
+  family ADDSUB_CARRY
+  enc $sf $op $S 11010000 Rm:5 000000 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  rm Rm
+  aux $op
+  datasize $dsz
+  reads rn:zr rm:zr
+  writes rd:zr
+  flags_r C
+  flags_w $fw
+
+# opc: A64_LOGIC_*; n inverts the shifted operand (BIC, ORN, EON, BICS).
+form {OP}_SHIFT_{SZ}
+  vary OP: AND(opc=0,n=0,fw=-) BIC(opc=0,n=1,fw=-) ORR(opc=1,n=0,fw=-) ORN(opc=1,n=1,fw=-) EOR(opc=2,n=0,fw=-) EON(opc=2,n=1,fw=-) ANDS(opc=3,n=0,fw=NZCV) BICS(opc=3,n=1,fw=NZCV)
+  vary SZ @SZ
+  family LOGIC_SHIFT
+  enc $sf $opc:2 01010 shift:2 $n Rm:5 imm6:6 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  rm Rm
+  reject !$sf && (imm6 & 0x20u)
+  aux A64_AUX_LOGIC_SHIFT($opc, $n, shift, imm6)
+  datasize $dsz
+  reads rn:zr rm:zr
+  writes rd:zr
+  flags_w $fw
+
+form {OP}_{SZ}
+  vary OP: LSLV(type=0) LSRV(type=1) ASRV(type=2) RORV(type=3)
+  vary SZ @SZ
+  family SHIFT_VAR
+  enc $sf 0 0 11010110 Rm:5 0010 $type:2 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  rm Rm
+  aux $type
+  datasize $dsz
+  reads rn:zr rm:zr
+  writes rd:zr
+
+form {OP}_{SZ}
+  vary OP: MADD(o0=0) MSUB(o0=1)
+  vary SZ @SZ
+  family MUL_ADD
+  enc $sf 00 11011 000 Rm:5 $o0 Ra:5 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  rm Rm
+  ra Ra
+  aux $o0
+  datasize $dsz
+  reads rn:zr rm:zr ra:zr
+  writes rd:zr
+
+# Widening multiply-add: 32 x 32 + 64 -> 64.
+form {OP}
+  vary OP: SMADDL(u=0,o0=0) SMSUBL(u=0,o0=1) UMADDL(u=1,o0=0) UMSUBL(u=1,o0=1)
+  family MUL_LONG
+  enc 1 00 11011 $u 01 Rm:5 $o0 Ra:5 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  rm Rm
+  ra Ra
+  aux A64_AUX_MUL_LONG($u, $o0)
+  datasize 64
+  reads rn:zr rm:zr ra:zr
+  writes rd:zr
+
+# High half of the 64 x 64 -> 128-bit product. Ra is ignored (the manual
+# writes it as 11111; hardware and LLVM accept any value).
+form {OP}
+  vary OP: SMULH(u=0) UMULH(u=1)
+  family MUL_HIGH
+  enc 1 00 11011 $u 10 Rm:5 0 Ra:5 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  rm Rm
+  aux $u
+  datasize 64
+  reads rn:zr rm:zr
+  writes rd:zr
+
+form {OP}_{SZ}
+  vary OP: UDIV(s=0) SDIV(s=1)
+  vary SZ @SZ
+  family DIV
+  enc $sf 0 0 11010110 Rm:5 00001 $s Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  rm Rm
+  aux $s
+  datasize $dsz
+  reads rn:zr rm:zr
+  writes rd:zr
+
+form {OP}_{SZ}
+  vary OP: CSEL(op=0,o2=0) CSINC(op=0,o2=1) CSINV(op=1,o2=0) CSNEG(op=1,o2=1)
+  vary SZ @SZ
+  family COND_SELECT
+  enc $sf $op 0 11010100 Rm:5 cond:4 0 $o2 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  rm Rm
+  aux A64_AUX_COND_SELECT($op, $o2, cond)
+  datasize $dsz
+  reads rn:zr rm:zr
+  writes rd:zr
+  flags_r NZCV
+
+form {OP}_REG_{SZ}
+  vary OP: CCMN(op=0) CCMP(op=1)
+  vary SZ @SZ
+  family COND_COMPARE
+  enc $sf $op 1 11010010 Rm:5 cond:4 0 0 Rn:5 0 nzcv:4
+  rn Rn
+  rm Rm
+  aux A64_AUX_COND_COMPARE($op, 0, cond, nzcv)
+  datasize $dsz
+  reads rn:zr rm:zr
+  flags_r NZCV
+  flags_w NZCV
+
+form {OP}_IMM_{SZ}
+  vary OP: CCMN(op=0) CCMP(op=1)
+  vary SZ @SZ
+  family COND_COMPARE
+  enc $sf $op 1 11010010 imm5:5 cond:4 1 0 Rn:5 0 nzcv:4
+  rn Rn
+  imm imm5
+  aux A64_AUX_COND_COMPARE($op, 1, cond, nzcv)
+  datasize $dsz
+  reads rn:zr
+  flags_r NZCV
+  flags_w NZCV
+
+# One-source data processing. REV32 exists only in the 64-bit form; REV is
+# opcode 2 in the 32-bit form and opcode 3 in the 64-bit form.
+form {OP}
+  vary OP: RBIT_W(sf=0,dsz=32,opcode=0,sub=A64_BITS_RBIT) RBIT_X(sf=1,dsz=64,opcode=0,sub=A64_BITS_RBIT) REV16_W(sf=0,dsz=32,opcode=1,sub=A64_BITS_REV16) REV16_X(sf=1,dsz=64,opcode=1,sub=A64_BITS_REV16) REV_W(sf=0,dsz=32,opcode=2,sub=A64_BITS_REV64) REV32_X(sf=1,dsz=64,opcode=2,sub=A64_BITS_REV32) REV_X(sf=1,dsz=64,opcode=3,sub=A64_BITS_REV64) CLZ_W(sf=0,dsz=32,opcode=4,sub=A64_BITS_CLZ) CLZ_X(sf=1,dsz=64,opcode=4,sub=A64_BITS_CLZ) CLS_W(sf=0,dsz=32,opcode=5,sub=A64_BITS_CLS) CLS_X(sf=1,dsz=64,opcode=5,sub=A64_BITS_CLS)
+  family BIT_1SRC
+  enc $sf 1 0 11010110 00000 $opcode:6 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  aux $sub
+  datasize $dsz
+  reads rn:zr
+  writes rd:zr

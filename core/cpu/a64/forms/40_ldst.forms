@@ -1,0 +1,130 @@
+# Loads and stores (Arm ARM: "Loads and Stores"), general-purpose registers.
+# FP/SIMD transfers, exclusives and atomics are not decoded yet (Phase 2
+# follow-up items): they fall through to the undefined-instruction exit.
+#
+# Record layout: rd = Rt, rn = Rn (31 = SP), rm = Rm (register offset),
+# ra = Rt2 (pairs), imm = the byte offset (already scaled), aux = A64_AUX_LDST.
+
+# Unsigned scaled offset: imm = imm12 * access size.
+form {ACC}_UIMM
+  vary ACC @ACC
+  family LDST_SINGLE
+  enc $size:2 111 0 01 $opc:2 imm12:12 Rn:5 Rt:5
+  rd Rt
+  rn Rn
+  imm (uint64_t)imm12 << $size
+  aux A64_AUX_LDST($sx, A64_LS_MODE_OFFSET, 0, 0)
+  datasize $dsz
+  reads $tr rn:sp
+  writes $tw
+  mem $mem $bytes
+
+# Unscaled signed offset (LDUR/STUR family).
+form {ACC}_UNSC
+  vary ACC @ACC
+  family LDST_SINGLE
+  enc $size:2 111 0 00 $opc:2 0 imm9:9 00 Rn:5 Rt:5
+  rd Rt
+  rn Rn
+  imm A64_SEXT(imm9, 9)
+  aux A64_AUX_LDST($sx, A64_LS_MODE_OFFSET, 0, 0)
+  datasize $dsz
+  reads $tr rn:sp
+  writes $tw
+  mem $mem $bytes
+
+form {ACC}_PRE
+  vary ACC @ACC
+  family LDST_SINGLE
+  enc $size:2 111 0 00 $opc:2 0 imm9:9 11 Rn:5 Rt:5
+  rd Rt
+  rn Rn
+  imm A64_SEXT(imm9, 9)
+  aux A64_AUX_LDST($sx, A64_LS_MODE_PRE, 0, 0)
+  datasize $dsz
+  reads $tr rn:sp
+  writes $tw rn:sp
+  mem $mem $bytes
+
+form {ACC}_POST
+  vary ACC @ACC
+  family LDST_SINGLE
+  enc $size:2 111 0 00 $opc:2 0 imm9:9 01 Rn:5 Rt:5
+  rd Rt
+  rn Rn
+  imm A64_SEXT(imm9, 9)
+  aux A64_AUX_LDST($sx, A64_LS_MODE_POST, 0, 0)
+  datasize $dsz
+  reads $tr rn:sp
+  writes $tw rn:sp
+  mem $mem $bytes
+
+# Register offset: only the UXTW, LSL (UXTX), SXTW and SXTX extends exist
+# (option bit 1 set). S scales the offset by the access size.
+form {ACC}_REG
+  vary ACC @ACC
+  family LDST_SINGLE
+  enc $size:2 111 0 00 $opc:2 1 Rm:5 option:3 S:1 10 Rn:5 Rt:5
+  rd Rt
+  rn Rn
+  rm Rm
+  reject !(option & 2u)
+  aux A64_AUX_LDST($sx, A64_LS_MODE_REGISTER, option, S)
+  datasize $dsz
+  reads $tr rn:sp rm:zr
+  writes $tw
+  mem $mem $bytes
+
+# Pairs. imm7 is scaled by the element size; ra carries Rt2.
+form {ACC}_{MODE}
+  vary ACC @PAIR
+  vary MODE: OFF(m=2,mode=A64_LS_MODE_OFFSET,wb=-) PRE(m=3,mode=A64_LS_MODE_PRE,wb=rn:sp) POST(m=1,mode=A64_LS_MODE_POST,wb=rn:sp)
+  family LDST_PAIR
+  enc $opc:2 101 0 $m:3 $l imm7:7 Rt2:5 Rn:5 Rt:5
+  rd Rt
+  rn Rn
+  ra Rt2
+  imm A64_SEXT(imm7, 7) << $scale
+  aux A64_AUX_LDST($sx, $mode, 0, 0)
+  datasize $dsz
+  reads $tr rn:sp
+  writes $tw $wb
+  mem $mem $bytes pair
+
+# PC-relative literal loads. imm is the offset from the instruction.
+form {OP}
+  vary OP: LDR_LIT_W(opc=0,bytes=4,dsz=32,sx=0) LDR_LIT_X(opc=1,bytes=8,dsz=64,sx=0) LDRSW_LIT(opc=2,bytes=4,dsz=64,sx=1)
+  family LDST_LITERAL
+  enc $opc:2 011 0 00 imm19:19 Rt:5
+  rd Rt
+  imm A64_SEXT(imm19, 19) << 2
+  aux A64_AUX_LDST($sx, A64_LS_MODE_OFFSET, 0, 0)
+  datasize $dsz
+  writes rd:zr
+  mem load $bytes
+
+# Prefetches are hints: they decode (so the guest's memcpy runs) and do
+# nothing, and never fault.
+form PRFM_UIMM
+  family PREFETCH
+  enc 11 111 0 01 10 imm12:12 Rn:5 Rt:5
+  rn Rn
+  reads rn:sp
+
+form PRFM_UNSC
+  family PREFETCH
+  enc 11 111 0 00 10 0 imm9:9 00 Rn:5 Rt:5
+  rn Rn
+  reads rn:sp
+
+form PRFM_REG
+  family PREFETCH
+  enc 11 111 0 00 10 1 Rm:5 option:3 S:1 10 Rn:5 Rt:5
+  rn Rn
+  rm Rm
+  reject !(option & 2u)
+  reads rn:sp rm:zr
+
+form PRFM_LIT
+  family PREFETCH
+  enc 11 011 0 00 imm19:19 Rt:5

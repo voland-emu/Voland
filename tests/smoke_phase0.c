@@ -14,6 +14,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #define CHECK(cond)                                                   \
   do                                                                  \
@@ -79,8 +80,16 @@ int main(void)
   /* Bounded run: the no-op backend must honor the exit-reason contract
    * (§9) rather than running to completion. */
   const CPU_ExitReason reason = emulator_run(&emu, 5000);
-  CHECK(reason == CPU_EXIT_CYCLES_ELAPSED);
-  CHECK(cpu->get_cycles_consumed(emu.cpu_state) == 5000);
+  if (strcmp(cpu->name, "noop") == 0) {
+    CHECK(reason == CPU_EXIT_CYCLES_ELAPSED);
+    CHECK(cpu->get_cycles_consumed(emu.cpu_state) == 5000);
+  } else {
+    /* A real backend executes: PC 0x1000 is unmapped here, so the fetch
+     * faults precisely - at the PC, with nothing retired. */
+    CHECK(reason == CPU_EXIT_FAULT);
+    CHECK(cpu->get_fault_address(emu.cpu_state) == 0x1000);
+    CHECK(cpu->get_cycles_consumed(emu.cpu_state) == 0);
+  }
 
   /* Simulate the backend calling the SVC handler on a CPU_EXIT_SVC: `swi`
    * is the SVC instruction's immediate, the actual Horizon syscall id -

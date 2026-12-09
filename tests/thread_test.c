@@ -15,6 +15,8 @@
 #include "hle/kernel/thread.h"
 #include "hle/kernel/tls.h"
 
+#include <string.h>
+
 #define PAGE VMM_PAGE_SIZE
 #define TLS_REGION_BASE ((uint64_t)0x20000000)
 #define ENTRY ((uint64_t)0x8001000)
@@ -98,8 +100,16 @@ int main(void) {
   CHECK(hle.svc_call_count == svc_before + 1);
   CHECK(cpu->get_reg(b.cpu_state, CPU_REG_X0) == HLE_RESULT_NOT_IMPLEMENTED);
   CHECK(cpu->get_reg(a.cpu_state, CPU_REG_X0) == ARGUMENT); /* a untouched */
-  /* And obeys the bounded-run contract (§9). */
-  CHECK(cpu->run(b.cpu_state, 100) == CPU_EXIT_CYCLES_ELAPSED);
+  /* And obeys the bounded-run contract (§9): the noop backend always burns
+   * the budget; a real backend runs the thread's code, and this one's entry
+   * point holds no instructions, so it faults rather than overrunning. */
+  const CPU_ExitReason bounded = cpu->run(b.cpu_state, 100);
+  if (strcmp(cpu->name, "noop") == 0) {
+    CHECK(bounded == CPU_EXIT_CYCLES_ELAPSED);
+  } else {
+    CHECK(bounded == CPU_EXIT_FAULT || bounded == CPU_EXIT_CYCLES_ELAPSED);
+    CHECK(cpu->get_cycles_consumed(b.cpu_state) <= 100);
+  }
 
   /* Rejections leave the pool untouched. */
   Guest_Thread rejected;

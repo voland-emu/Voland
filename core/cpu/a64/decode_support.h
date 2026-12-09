@@ -1,0 +1,93 @@
+/**
+ * Helpers the generated decoder (gen/a64_decode.c) and the instruction
+ * semantics call. Everything here is a pure function of its arguments, so
+ * the interpreter and `wasm_jit` can share it (J3).
+ */
+#ifndef SWITCH_CPU_A64_DECODE_SUPPORT_H
+#define SWITCH_CPU_A64_DECODE_SUPPORT_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "cpu/a64/decoder.h"
+
+/* Sign-extends the low `bits` bits of `value` to 64 bits. */
+#define A64_SEXT(value, bits)                                              \
+  ((((uint64_t)(value)) ^ ((uint64_t)1 << ((bits) - 1))) - ((uint64_t)1 << ((bits) - 1)))
+
+/* Instruction bits [20:5], unshifted: the CPU_SYSREG_ENCODE layout (cpu.h). */
+#define A64_SYSREG_FIELD_MASK 0x001FFFE0u
+#define A64_SYSREG_ENCODING(word) ((word) & A64_SYSREG_FIELD_MASK)
+
+/* op1:CRn:CRm:op2, instruction bits [18:5] shifted down: the SYS operand. */
+#define A64_SYS_OPERAND_SHIFT 5u
+#define A64_SYS_OPERAND_MASK 0x3FFFu
+#define A64_SYS_OPERAND(word) (((word) >> A64_SYS_OPERAND_SHIFT) & A64_SYS_OPERAND_MASK)
+
+/* Packs a SYS operand from its four fields, for tests and the cache
+ * maintenance decode. */
+#define A64_SYS_OPERAND_PACK(op1, crn, crm, op2) \
+  ((((uint32_t)(op1)) << 11) | (((uint32_t)(crn)) << 7) | (((uint32_t)(crm)) << 3) | ((uint32_t)(op2)))
+
+#define A64_BITMASK_INVALID 0u
+
+static inline uint32_t a64_highest_set_bit(uint32_t value) {
+  uint32_t position = 0;
+  while (value >>= 1) position++;
+  return position;
+}
+
+static inline uint64_t a64_replicate(uint64_t element, uint32_t element_bits,
+                                     uint32_t total_bits) {
+  uint64_t result = 0;
+  for (uint32_t shift = 0; shift < total_bits; shift += element_bits) result |= element << shift;
+  return result;
+}
+
+static inline uint64_t a64_ones(uint32_t count) {
+  return count >= 64 ? ~(uint64_t)0 : (((uint64_t)1 << count) - 1);
+}
+
+static inline uint64_t a64_ror(uint64_t value, uint32_t amount, uint32_t bits) {
+  amount %= bits;
+  if (amount == 0) return value;
+  const uint64_t mask = a64_ones(bits);
+  return ((value >> amount) | (value << (bits - amount))) & mask;
+}
+
+/* The architecture's bitmask-immediate expansion (logical immediate). Returns
+ * A64_BITMASK_INVALID (0) for a reserved encoding; valid immediates are never
+ * all-zero or all-ones, so 0 is unambiguous. */
+static inline uint64_t a64_decode_bitmask(uint32_t n, uint32_t imms, uint32_t immr,
+                                          uint32_t datasize) {
+  const uint32_t combined = (n << 6) | (~imms & 0x3Fu);
+  if (combined == 0) return A64_BITMASK_INVALID;
+  const uint32_t len = a64_highest_set_bit(combined);
+  if (len < 1) return A64_BITMASK_INVALID;
+  const uint32_t esize = 1u << len;
+  if (esize > datasize) return A64_BITMASK_INVALID;
+  const uint32_t levels = esize - 1;
+  if ((imms & levels) == levels) return A64_BITMASK_INVALID;
+  const uint32_t s = imms & levels;
+  const uint32_t r = immr & levels;
+  const uint64_t element = a64_ones(s + 1);
+  return a64_replicate(a64_ror(element, r, esize), esize, datasize);
+}
+
+/* The bitfield-move masks (SBFM/BFM/UBFM). wmask selects the bits moved in,
+ * tmask the bits of the result that are written. Valid for every encoding the
+ * decoder accepts (N == sf, 32-bit fields below 32). */
+static inline void a64_decode_bitfield_masks(uint32_t n, uint32_t imms, uint32_t immr,
+                                             uint32_t datasize, uint64_t *wmask,
+                                             uint64_t *tmask) {
+  const uint32_t len = a64_highest_set_bit((n << 6) | (~imms & 0x3Fu));
+  const uint32_t esize = 1u << len;
+  const uint32_t levels = esize - 1;
+  const uint32_t s = imms & levels;
+  const uint32_t r = immr & levels;
+  const uint32_t diff = (s - r) & levels;
+  *wmask = a64_replicate(a64_ror(a64_ones(s + 1), r, esize), esize, datasize);
+  *tmask = a64_replicate(a64_ones(diff + 1), esize, datasize);
+}
+
+#endif /* SWITCH_CPU_A64_DECODE_SUPPORT_H */

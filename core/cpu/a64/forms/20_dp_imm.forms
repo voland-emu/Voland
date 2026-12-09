@@ -1,0 +1,84 @@
+# Data processing, immediate (Arm ARM: "Data Processing -- Immediate").
+# rdk: whether Rd = 31 names SP (non-flag-setting forms) or XZR.
+
+form {OP}_IMM_{SZ}
+  vary OP: ADD(op=0,S=0,rdk=sp,fw=-) ADDS(op=0,S=1,rdk=zr,fw=NZCV) SUB(op=1,S=0,rdk=sp,fw=-) SUBS(op=1,S=1,rdk=zr,fw=NZCV)
+  vary SZ @SZ
+  family ADDSUB_IMM
+  enc $sf $op $S 100010 sh:1 imm12:12 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  imm sh ? ((uint64_t)imm12 << 12) : (uint64_t)imm12
+  aux $op
+  datasize $dsz
+  reads rn:sp
+  writes rd:$rdk
+  flags_w $fw
+
+form {OP}_IMM_{SZ}
+  vary OP: AND(opc=0,rdk=sp,fw=-) ORR(opc=1,rdk=sp,fw=-) EOR(opc=2,rdk=sp,fw=-) ANDS(opc=3,rdk=zr,fw=NZCV)
+  vary SZ @SZ
+  family LOGIC_IMM
+  enc $sf $opc:2 100100 N:1 immr:6 imms:6 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  imm a64_decode_bitmask(N, imms, immr, $dsz)
+  reject imm == A64_BITMASK_INVALID || (N && !$sf)
+  aux $opc
+  datasize $dsz
+  reads rn:zr
+  writes rd:$rdk
+  flags_w $fw
+
+# MOVK keeps the other bits of Rd, so it reads Rd as well.
+form {OP}_{SZ}
+  vary OP: MOVN(opc=0,mr=-) MOVZ(opc=2,mr=-) MOVK(opc=3,mr=rd:zr)
+  vary SZ @SZ
+  family MOVE_WIDE
+  enc $sf $opc:2 100101 hw:2 imm16:16 Rd:5
+  rd Rd
+  imm (uint64_t)imm16 << (hw * 16u)
+  reject !$sf && (hw & 2u)
+  aux A64_AUX_MOVE_WIDE($opc, hw * 16u)
+  datasize $dsz
+  reads $mr
+  writes rd:zr
+
+# ADRP's imm is the page offset (already shifted); the page base comes from
+# PC at execution time, so records stay position-independent.
+form {OP}
+  vary OP: ADR(page=0) ADRP(page=1)
+  family PCREL
+  enc $page immlo:2 10000 immhi:19 Rd:5
+  rd Rd
+  imm A64_SEXT((immhi << 2) | immlo, 21) << ($page ? 12 : 0)
+  aux $page
+  datasize 64
+  writes rd:zr
+
+# BFM keeps the destination bits outside the field, so it reads Rd too.
+form {OP}_{SZ}
+  vary OP: SBFM(opc=0,br=rn:zr) BFM(opc=1,br=rn:zr rd:zr) UBFM(opc=2,br=rn:zr)
+  vary SZ @SZ
+  family BITFIELD
+  enc $sf $opc:2 100110 N:1 immr:6 imms:6 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  reject N != $sf || (!$sf && ((immr | imms) & 0x20u))
+  aux A64_AUX_BITFIELD($opc, immr, imms)
+  datasize $dsz
+  reads $br
+  writes rd:zr
+
+form EXTR_{SZ}
+  vary SZ @SZ
+  family EXTRACT
+  enc $sf 00 100111 N:1 0 Rm:5 imms:6 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  rm Rm
+  reject N != $sf || (!$sf && (imms & 0x20u))
+  aux imms
+  datasize $dsz
+  reads rn:zr rm:zr
+  writes rd:zr

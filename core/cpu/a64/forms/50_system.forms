@@ -1,0 +1,80 @@
+# Exception generation, hints, barriers and system instructions.
+
+form SVC
+  family EXCEPTION_SVC
+  enc 11010100 000 imm16:16 000 01
+  imm imm16
+  aux imm16
+  kind svc
+
+form BRK
+  family EXCEPTION_BRK
+  enc 11010100 001 imm16:16 000 00
+  imm imm16
+  aux imm16
+  kind exc
+
+# HINT: every unallocated hint number executes as a NOP, which also covers
+# the pointer-authentication hints (PACIASP and friends) and BTI. The
+# specific forms below take priority over it. aux is CRm:op2.
+form HINT
+  family HINT
+  enc 1101010100 0 00 011 0010 CRm:4 op2:3 11111
+  aux (CRm << 3) | op2
+
+form NOP
+  family HINT
+  enc 1101010100 0 00 011 0010 0000 000 11111
+
+form SEV
+  family HINT
+  enc 1101010100 0 00 011 0010 0000 100 11111
+
+form SEVL
+  family HINT
+  enc 1101010100 0 00 011 0010 0000 101 11111
+
+# YIELD, WFE and WFI end the core's quantum early (section 7).
+form {OP}
+  vary OP: YIELD(op2=1) WFE(op2=2) WFI(op2=3)
+  family WAIT
+  enc 1101010100 0 00 011 0010 0000 $op2:3 11111
+  kind wait
+
+form {OP}
+  vary OP: DSB(op2=4) DMB(op2=5) ISB(op2=6)
+  family BARRIER
+  enc 1101010100 0 00 011 0011 CRm:4 $op2:3 11111
+  aux CRm
+  kind barrier
+
+# MRS/MSR (register): imm is the encoding in instruction bits [20:5], the
+# layout CPU_SYSREG_ENCODE (cpu.h) produces.
+form MRS
+  family SYSREG_READ
+  enc 1101010100 1 1 o0:1 op1:3 CRn:4 CRm:4 op2:3 Rt:5
+  rd Rt
+  imm A64_SYSREG_ENCODING(word)
+  kind sys
+  datasize 64
+  writes rd:zr
+
+form MSR
+  family SYSREG_WRITE
+  enc 1101010100 0 1 o0:1 op1:3 CRn:4 CRm:4 op2:3 Rt:5
+  rd Rt
+  imm A64_SYSREG_ENCODING(word)
+  kind sys
+  datasize 64
+  reads rd:zr
+
+# SYS: the cache-maintenance aliases (IC IVAU, DC ZVA, DC CIVAC, ...). imm is
+# op1:CRn:CRm:op2 (A64_SYS_OPERAND).
+form SYS
+  family SYSTEM_OP
+  enc 1101010100 0 01 op1:3 CRn:4 CRm:4 op2:3 Rt:5
+  rd Rt
+  imm A64_SYS_OPERAND(word)
+  kind sys
+  datasize 64
+  reads rd:zr

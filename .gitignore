@@ -36,3 +36,6 @@ Thumbs.db
 
 # Local scratch notes
 BUGREPORT_*.md
+
+# Python bytecode
+__pycache__/

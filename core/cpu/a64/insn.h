@@ -1,0 +1,250 @@
+/**
+ * Predecoded A64 instruction record and per-form metadata (WASM_JIT.md J3).
+ *
+ * The generated decoder (gen/a64_decode.c, generated from the .forms tables) turns one
+ * 32-bit instruction word into one fixed-size A64_Insn. The record is the
+ * IR the predecoded interpreter executes and `wasm_jit` lowers (DESIGN.md
+ * section 10): both consume the same records, so the JIT can never decode
+ * differently from the interpreter.
+ *
+ * Records are position-independent: PC-relative fields stay offsets, never
+ * absolute addresses (the translation cache depends on it, J5.5).
+ *
+ * What an `aux` word means depends on the form's A64_Family; the layouts
+ * are the A64_AUX_* constants below. Every constant is a shift/mask pair or
+ * a pack macro, so the forms files, the interpreter and the JIT share one
+ * definition instead of repeating numbers.
+ */
+#ifndef SWITCH_CPU_A64_INSN_H
+#define SWITCH_CPU_A64_INSN_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "cpu/a64/gen/a64_op.h"
+
+/* ------------------------------------------------------------------ */
+/* The record.                                                         */
+/* ------------------------------------------------------------------ */
+
+typedef struct A64_Insn {
+  uint16_t op;     /* A64_Op: one value per instruction form */
+  uint8_t rd, rn;  /* raw 5-bit register fields; 31 means SP or XZR as A64_Op_Info says */
+  uint8_t rm, ra;  /* ra also carries the second transfer register (Rt2) of pair accesses */
+  uint16_t aux;    /* small form-specific fields; layout per family, below */
+  uint64_t imm;    /* decoded immediate: bitmask immediates expanded, branch offsets
+                    * sign-extended, shifted forms pre-shifted */
+} A64_Insn;        /* 16 bytes: four records per 64-byte cache line */
+
+/* Register field 31 is the zero register or the stack pointer depending on
+ * the instruction and the field (A64_Op_Info.sp_operands). It is never a
+ * valid index into the 31-entry register file (DESIGN.md section 8). */
+#define A64_REGISTER_FIELD_31 31u
+
+/* ------------------------------------------------------------------ */
+/* Per-form metadata (generated table indexed by A64_Op).               */
+/* ------------------------------------------------------------------ */
+
+/* How an instruction ends (or does not end) a basic block (J4). */
+typedef enum A64_Kind {
+  A64_KIND_SEQ = 0,        /* falls through to the next instruction */
+  A64_KIND_B,              /* direct unconditional branch */
+  A64_KIND_BCOND,          /* direct conditional branch (B.cond, CBZ, TBZ, ...) */
+  A64_KIND_CALL,           /* BL: the return site joins the region as an entry */
+  A64_KIND_INDIRECT,       /* BR, RET */
+  A64_KIND_CALL_INDIRECT,  /* BLR */
+  A64_KIND_SVC,
+  A64_KIND_EXC,            /* BRK and other synchronous exceptions */
+  A64_KIND_SYS,            /* MRS, MSR, SYS: system register and cache maintenance */
+  A64_KIND_BARRIER,        /* DMB, DSB, ISB */
+  A64_KIND_WAIT,           /* YIELD, WFE, WFI: end the core's quantum early (section 7) */
+} A64_Kind;
+
+typedef enum A64_Mem_Kind {
+  A64_MEM_NONE = 0,
+  A64_MEM_LOAD,
+  A64_MEM_STORE,
+  A64_MEM_LOADSTORE        /* exclusive read-modify-write pairs (not decoded yet) */
+} A64_Mem_Kind;
+
+/* Which of the record's register fields an instruction reads or writes. */
+#define A64_GPR_RD 0x01u
+#define A64_GPR_RN 0x02u
+#define A64_GPR_RM 0x04u
+#define A64_GPR_RA 0x08u
+
+/* Registers written without a record field. */
+#define A64_IMPLICIT_X30 0x01u   /* BL, BLR: the link register */
+
+/* NZCV masks, in the order of the architectural nzcv nibble. */
+#define A64_FLAG_N 0x8u
+#define A64_FLAG_Z 0x4u
+#define A64_FLAG_C 0x2u
+#define A64_FLAG_V 0x1u
+
+typedef struct A64_Op_Info {
+  uint8_t family;            /* A64_Family */
+  uint8_t kind;              /* A64_Kind */
+  uint8_t datasize;          /* 32 or 64: the width the operation computes in; 0 if n/a */
+  uint8_t gpr_reads;         /* A64_GPR_* of the fields read */
+  uint8_t gpr_writes;        /* A64_GPR_* of the fields written */
+  uint8_t sp_operands;       /* A64_GPR_* of the fields where 31 means SP, not XZR */
+  uint8_t implicit_writes;   /* A64_IMPLICIT_* */
+  uint8_t flags_read;        /* A64_FLAG_* */
+  uint8_t flags_written;     /* A64_FLAG_* */
+  uint8_t mem_kind;          /* A64_Mem_Kind */
+  uint8_t mem_bytes;         /* bytes per element */
+  uint8_t mem_count;         /* 1, or 2 for load/store pair */
+  uint8_t fp_mode_dependent; /* result depends on FPCR mode bits (J4.5); none decoded yet */
+  uint8_t jit_tier;          /* 0 = interpreter only; 1 = translated by tier 1; ... (J4.6) */
+} A64_Op_Info;
+
+/* ------------------------------------------------------------------ */
+/* aux layouts, by family. "[hi:lo]" are bit positions within aux.      */
+/* ------------------------------------------------------------------ */
+
+#define A64_AUX_FIELD(aux, shift, mask) (((uint32_t)(aux) >> (shift)) & (mask))
+
+/* Single-bit flags that sit at bit 0 of their family's aux word:
+ *   ADDSUB_IMM, ADDSUB_CARRY, MUL_ADD   [0] subtract
+ *   MUL_HIGH                            [0] unsigned
+ *   DIV                                 [0] signed
+ *   COMPARE_BRANCH                      [0] branch when non-zero
+ *   BRANCH, BRANCH_REG                  [0] link (BL, BLR)
+ *   PCREL                               [0] page (ADRP)
+ *   PREFETCH, HINT                      unused / hint number */
+#define A64_AUX_BIT0 0x1u
+
+/* LOGIC_IMM [1:0] opc: AND, ORR, EOR, ANDS */
+#define A64_AUX_LOGIC_OPC_MASK 0x3u
+#define A64_LOGIC_AND 0u
+#define A64_LOGIC_ORR 1u
+#define A64_LOGIC_EOR 2u
+#define A64_LOGIC_ANDS 3u
+
+/* MOVE_WIDE [1:0] opc (MOVN 0, MOVZ 2, MOVK 3), [9:4] shift amount */
+#define A64_AUX_MOVW_OPC_MASK 0x3u
+#define A64_AUX_MOVW_SHIFT_POS 4u
+#define A64_AUX_MOVW_SHIFT_MASK 0x3Fu
+#define A64_MOVW_MOVN 0u
+#define A64_MOVW_MOVZ 2u
+#define A64_MOVW_MOVK 3u
+#define A64_AUX_MOVE_WIDE(opc, shift) ((uint32_t)(opc) | ((uint32_t)(shift) << A64_AUX_MOVW_SHIFT_POS))
+
+/* BITFIELD [5:0] imms, [11:6] immr, [13:12] opc (SBFM 0, BFM 1, UBFM 2) */
+#define A64_AUX_BF_IMMR_POS 6u
+#define A64_AUX_BF_OPC_POS 12u
+#define A64_AUX_BF_FIELD_MASK 0x3Fu
+#define A64_AUX_BF_OPC_MASK 0x3u
+#define A64_BF_SBFM 0u
+#define A64_BF_BFM 1u
+#define A64_BF_UBFM 2u
+#define A64_AUX_BITFIELD(opc, immr, imms) \
+  ((uint32_t)(imms) | ((uint32_t)(immr) << A64_AUX_BF_IMMR_POS) | ((uint32_t)(opc) << A64_AUX_BF_OPC_POS))
+
+/* Shifted-register operand, shared by ADDSUB_SHIFT and LOGIC_SHIFT:
+ * [5:0] amount, [7:6] type (LSL 0, LSR 1, ASR 2, ROR 3).
+ *   ADDSUB_SHIFT [8] subtract
+ *   LOGIC_SHIFT  [9:8] opc (A64_LOGIC_*), [10] invert the shifted operand */
+#define A64_AUX_SHIFT_AMOUNT_MASK 0x3Fu
+#define A64_AUX_SHIFT_TYPE_POS 6u
+#define A64_AUX_SHIFT_TYPE_MASK 0x3u
+#define A64_AUX_ADDSUB_SUBTRACT_POS 8u
+#define A64_AUX_LOGIC_OPC_POS 8u
+#define A64_AUX_LOGIC_INVERT_POS 10u
+#define A64_SHIFT_LSL 0u
+#define A64_SHIFT_LSR 1u
+#define A64_SHIFT_ASR 2u
+#define A64_SHIFT_ROR 3u
+#define A64_AUX_ADDSUB_SHIFT(sub, type, amount) \
+  ((uint32_t)(amount) | ((uint32_t)(type) << A64_AUX_SHIFT_TYPE_POS) | \
+   ((uint32_t)(sub) << A64_AUX_ADDSUB_SUBTRACT_POS))
+#define A64_AUX_LOGIC_SHIFT(opc, invert, type, amount) \
+  ((uint32_t)(amount) | ((uint32_t)(type) << A64_AUX_SHIFT_TYPE_POS) | \
+   ((uint32_t)(opc) << A64_AUX_LOGIC_OPC_POS) | ((uint32_t)(invert) << A64_AUX_LOGIC_INVERT_POS))
+
+/* ADDSUB_EXT [2:0] left-shift amount, [5:3] extend option, [6] subtract */
+#define A64_AUX_EXT_AMOUNT_MASK 0x7u
+#define A64_AUX_EXT_OPTION_POS 3u
+#define A64_AUX_EXT_OPTION_MASK 0x7u
+#define A64_AUX_EXT_SUBTRACT_POS 6u
+#define A64_AUX_ADDSUB_EXT(sub, option, amount) \
+  ((uint32_t)(amount) | ((uint32_t)(option) << A64_AUX_EXT_OPTION_POS) | \
+   ((uint32_t)(sub) << A64_AUX_EXT_SUBTRACT_POS))
+
+/* MUL_LONG [0] subtract, [1] unsigned */
+#define A64_AUX_MUL_LONG_UNSIGNED_POS 1u
+#define A64_AUX_MUL_LONG(unsigned_op, sub) \
+  ((uint32_t)(sub) | ((uint32_t)(unsigned_op) << A64_AUX_MUL_LONG_UNSIGNED_POS))
+
+/* SHIFT_VAR [1:0] type (A64_SHIFT_*) */
+#define A64_AUX_SHIFT_VAR_TYPE_MASK 0x3u
+
+/* COND_SELECT [3:0] cond, [4] invert, [5] increment */
+#define A64_AUX_COND_MASK 0xFu
+#define A64_AUX_SELECT_INVERT_POS 4u
+#define A64_AUX_SELECT_INCREMENT_POS 5u
+#define A64_AUX_COND_SELECT(invert, increment, cond) \
+  ((uint32_t)(cond) | ((uint32_t)(invert) << A64_AUX_SELECT_INVERT_POS) | \
+   ((uint32_t)(increment) << A64_AUX_SELECT_INCREMENT_POS))
+
+/* COND_COMPARE [3:0] nzcv, [7:4] cond, [8] subtract (CCMP), [9] immediate form */
+#define A64_AUX_CMP_NZCV_MASK 0xFu
+#define A64_AUX_CMP_COND_POS 4u
+#define A64_AUX_CMP_SUBTRACT_POS 8u
+#define A64_AUX_CMP_IMMEDIATE_POS 9u
+#define A64_AUX_COND_COMPARE(sub, immediate, cond, nzcv) \
+  ((uint32_t)(nzcv) | ((uint32_t)(cond) << A64_AUX_CMP_COND_POS) | \
+   ((uint32_t)(sub) << A64_AUX_CMP_SUBTRACT_POS) | ((uint32_t)(immediate) << A64_AUX_CMP_IMMEDIATE_POS))
+
+/* BIT_1SRC [2:0] operation */
+#define A64_AUX_BITS_OP_MASK 0x7u
+#define A64_BITS_RBIT 0u
+#define A64_BITS_REV16 1u
+#define A64_BITS_REV32 2u
+#define A64_BITS_REV64 3u
+#define A64_BITS_CLZ 4u
+#define A64_BITS_CLS 5u
+
+/* BRANCH_COND [3:0] cond */
+
+/* TEST_BRANCH [5:0] bit number, [6] branch when set */
+#define A64_AUX_TB_BIT_MASK 0x3Fu
+#define A64_AUX_TB_NONZERO_POS 6u
+#define A64_AUX_TEST_BRANCH(nonzero, bit) \
+  ((uint32_t)(bit) | ((uint32_t)(nonzero) << A64_AUX_TB_NONZERO_POS))
+
+/* LDST_SINGLE and LDST_PAIR: [0] sign-extend the loaded value,
+ * [2:1] addressing mode, [5:3] register-offset extend option,
+ * [6] register-offset amount is scaled by the access size.
+ * Pair accesses use the offset, pre and post modes only. */
+#define A64_AUX_LS_SIGNEXT_MASK 0x1u
+#define A64_AUX_LS_MODE_POS 1u
+#define A64_AUX_LS_MODE_MASK 0x3u
+#define A64_AUX_LS_OPTION_POS 3u
+#define A64_AUX_LS_OPTION_MASK 0x7u
+#define A64_AUX_LS_SCALED_POS 6u
+#define A64_LS_MODE_OFFSET 0u    /* base + imm; scaled or unscaled is already in imm */
+#define A64_LS_MODE_PRE 1u       /* base += imm, then access */
+#define A64_LS_MODE_POST 2u      /* access, then base += imm */
+#define A64_LS_MODE_REGISTER 3u  /* base + extend(Rm) << (scaled ? log2 size : 0) */
+#define A64_AUX_LDST(signext, mode, option, scaled) \
+  ((uint32_t)(signext) | ((uint32_t)(mode) << A64_AUX_LS_MODE_POS) | \
+   ((uint32_t)(option) << A64_AUX_LS_OPTION_POS) | ((uint32_t)(scaled) << A64_AUX_LS_SCALED_POS))
+
+/* Extend options shared by ADDSUB_EXT and register-offset accesses. */
+#define A64_EXTEND_UXTB 0u
+#define A64_EXTEND_UXTH 1u
+#define A64_EXTEND_UXTW 2u
+#define A64_EXTEND_UXTX 3u
+#define A64_EXTEND_SXTB 4u
+#define A64_EXTEND_SXTH 5u
+#define A64_EXTEND_SXTW 6u
+#define A64_EXTEND_SXTX 7u
+
+/* SVC, BRK: aux is the 16-bit immediate. HINT: aux is CRm:op2 (7 bits).
+ * BARRIER: aux is CRm. MRS, MSR: imm is the system register's encoding
+ * (instruction bits [20:5], as CPU_SYSREG_ENCODE in cpu.h). SYSTEM_OP:
+ * imm is op1:CRn:CRm:op2 (instruction bits [18:5] shifted down). */
+
+#endif /* SWITCH_CPU_A64_INSN_H */
