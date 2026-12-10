@@ -1357,7 +1357,7 @@ Dozens of services × dozens of commands makes this the prime candidate for the 
 
 ### Process bootstrap — what "load a game" actually does
 
-1. Parse decrypted NCA → ExeFS. ExeFS contains **NSO** executables (`rtld`, `main`, `subsdk*`, `sdk`): per-segment **LZ4-compressed** .text/.rodata/.data plus bss. The loader tree gains `nso.{h,c}` and `nro.{h,c}` (NRO is the homebrew format — required for the Phase 2 goal, not optional). LZ4 (single-file, BSD) joins the core dependency list; it is the only third-party code in `core/`.
+1. Parse decrypted NCA → ExeFS. ExeFS contains **NSO** executables (`rtld`, `main`, `subsdk*`, `sdk`): per-segment **LZ4-compressed** .text/.rodata/.data plus bss. The loader tree gains `nso.{h,c}` and `nro.{h,c}` (NRO is the homebrew format — required for the Phase 2 goal, not optional). *NRO as landed (v3.36):* an NRO is one flat, uncompressed image whose file offsets are its memory offsets; there is no ExeFS, npdm or rtld, so `process_bootstrap_nro` maps it as the process's only module, enters at its first instruction, and synthesizes the process descriptor (39-bit space, 1 MiB main-thread stack, every SVC allowed). `emulator_load_program` recognises an NRO by its magic, so the web file picker needs no change. The main thread's entry state is a title's (X0 = 0, X1 = main thread handle); the hbloader environment block (argv, next-load path, service overrides) is not provided yet. LZ4 (single-file, BSD) joins the core dependency list; it is the only third-party code in `core/`.
 2. `npdm` supplies address-space type, main-thread priority/core/stack size, and the kernel capability list.
 3. Map NSOs at an ASLR'd base inside the 39-bit space; carve heap/alias/stack regions per the Horizon layout; vmm answers the `GetInfo` region queries from this same layout — one source of truth — and its total-memory queries report the application pool (§4).
 4. Allocate the main thread: TLS block, stack, and the Horizon entry ABI — **X0 = 0, X1 = main thread handle**, PC = rtld entry. From here the scheduler runs it like any other guest thread.
@@ -2575,7 +2575,7 @@ Build-verified: both the `native-noop` and `web` presets configure, compile, and
 ### Phase 2 — First Instructions
 
 - [ ] Interpreter backend (partial ARM64), all memory access via vmm. Its decoder is generated from an A64 encoding table and emits the record format `wasm_jit` shares (WASM_JIT.md J3), checked by Unicorn differential fuzzing (§10). *Partly landed (v3.34), so the box stays open: `core/cpu/a64/` holds the generator's output (235 forms, with the per-form metadata table of WASM_JIT.md J3), and `core/cpu/backends/interpreter/` executes the integer set: arithmetic, logic, bitfield, multiply and divide, conditional select and compare, branches, single and pair loads and stores in every addressing mode, literal loads, hints and barriers, SVC and BRK, and the system registers a Horizon title touches. Every guest access goes through `vmm`. Tested by 252 instruction vectors and decoder, bounded-execution and fault-precision suites, and run in CI under `native-interpreter` beside `native-noop`. Not yet: FP and Advanced SIMD, exclusives and atomics, and the Crypto Extension (J17 question 1). The Unicorn differential fuzzer landed in v3.35 as an opt-in native test (§10), so it is no longer outstanding.*
-- [ ] NRO loader — homebrew is this phase's proof of life
+- [x] NRO loader — homebrew is this phase's proof of life. *`hle/loader/nro.{h,c}` parses and validates the image (the optional asset section is detected, not read); `process_bootstrap_nro` and `emulator_load_nro` map it with .text RX (header included), .rodata R, .data and .bss RW, and arm the main thread. `nro_load_test` runs a synthesized NRO through the interpreter end to end: the header's start branch, the SetHeapSize SVC, stores to and loads from the heap it was given, and a BRK. Not yet shown: a real libnx program. That needs the FP/SIMD and exclusive-access groups of the interpreter item above, the scheduler, and the hbloader environment block; the box ticks the loader, not the Phase 2 goal.*
 - [ ] **Guest thread scheduler** (§7): virtual cores, bounded run, exit reasons, wait objects, virtual time and pacing; the CPU worker driver (§6)
 - [ ] Threading + sync HLE (CreateThread, StartThread, SleepThread, WaitSynchronization) on the scheduler
 - [ ] Basic IPC routing
@@ -2721,9 +2721,16 @@ The format of this register is "what could go wrong," not "what will go wrong." 
 
 ---
 
-*Document version: 3.35.0*
+*Document version: 3.36.0*
 *Last updated: December 2026*
 *Maintained by: proxy-alt and Null6598*
+
+### Changelog v3.35 → v3.36 (summary)
+
+- **§25 Phase 2 "NRO loader" closed (the loader, not the phase goal).** `core/hle/loader/nro.{h,c}` is the NRO reader, validated like the NSO reader: magic and version, `size` against the source, .text at offset 0 covering the header, page-aligned ascending non-overlapping segments, per-segment and bss caps. `core/hle/kernel/process.c` gains `process_bootstrap_nro` and shares its stack and TLS step with `process_bootstrap`. `core/emulator.c` gains `emulator_load_nro`, and `emulator_load_program` dispatches to it on the NRO magic, so the web FFI and file picker are unchanged. Nothing in `platform/web/` or the Emscripten flags changed.
+  - **Process descriptor for a program with no npdm** (§12): `PROCESS_NRO_*` in `process.h`. 39-bit address space, 1 MiB main-thread stack, priority 44 and core 0 (the thread priority and core are inert until the scheduler), every SVC allowed.
+  - **Not provided, stated so nothing assumes it:** the hbloader environment block, the asset section's contents (icon, NACP, RomFS), and the embedded api_info, dynstr and dynsym tables. Whether a given libnx program starts without the environment block is unverified until a real program runs; that is the Phase 2 goal, not this box.
+  - **Tests:** `nro_test` (parser, every rejection, asset probe), `nro_load_test` (mapping, permissions, bytes, entry state, ASLR, dispatch, rollback after a failed read, and, under the interpreter backend, running a program end to end through the SetHeapSize SVC), and an NRO fixture builder in `loader_fixtures`.
 
 ### Changelog v3.34 → v3.35 (summary)
 

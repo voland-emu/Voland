@@ -34,7 +34,7 @@ target_include_directories(loader_fixtures PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 # NSO fixtures compress segments with the vendored LZ4 (core/third_party).
 target_link_libraries(loader_fixtures PRIVATE switch_core)
 
-foreach(loader_test byte_source_test exefs_test romfs_test npdm_test nca_parse_test nso_test loader_smoke)
+foreach(loader_test byte_source_test exefs_test romfs_test npdm_test nca_parse_test nso_test nro_test loader_smoke)
   add_executable(${loader_test} ${loader_test}.c)
   target_link_libraries(${loader_test} PRIVATE switch_core loader_fixtures)
   add_test(NAME ${loader_test} COMMAND ${loader_test})
@@ -56,6 +56,12 @@ add_test(NAME address_space_test COMMAND address_space_test)
 add_executable(process_test process_test.c)
 target_link_libraries(process_test PRIVATE switch_core loader_fixtures)
 add_test(NAME process_test COMMAND process_test)
+
+# Homebrew (§25 Phase 2): process_bootstrap_nro and emulator_load_nro over a
+# synthesized NRO; runs the program end to end when the backend executes.
+add_executable(nro_load_test nro_load_test.c)
+target_link_libraries(nro_load_test PRIVATE switch_core loader_fixtures)
+add_test(NAME nro_load_test COMMAND nro_load_test)
 
 #
 # core/hle/kernel TLS + threads (§12 "TLS is the transport"): tls_test

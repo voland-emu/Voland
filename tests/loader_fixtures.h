@@ -185,6 +185,47 @@ typedef struct Fixture_NSO_Params {
 void fixture_build_nso(const Fixture_NSO_Params *params, Fixture_Buffer *out);
 
 /* ------------------------------------------------------------------ */
+/* NRO.                                                                */
+/* ------------------------------------------------------------------ */
+
+typedef struct Fixture_NRO_Params {
+  const void *text;      /* code placed right after the 0x80-byte header */
+  size_t text_size;
+  const void *rodata;
+  size_t rodata_size;
+  const void *data;
+  size_t data_size;
+  uint32_t bss_size;
+  const uint8_t *module_id; /* 0x20 bytes, or NULL for zeros */
+  uint32_t mod0_offset;
+  uint32_t flags;
+  bool append_assets;    /* an "ASET" section after the image */
+} Fixture_NRO_Params;
+
+#define FIXTURE_NRO_HEADER_SIZE 0x80u
+#define FIXTURE_NRO_OFFSET_START_BRANCH 0x00u
+#define FIXTURE_NRO_OFFSET_MOD0 0x04u
+#define FIXTURE_NRO_OFFSET_MAGIC 0x10u
+#define FIXTURE_NRO_OFFSET_VERSION 0x14u
+#define FIXTURE_NRO_OFFSET_SIZE 0x18u
+#define FIXTURE_NRO_OFFSET_FLAGS 0x1Cu
+#define FIXTURE_NRO_OFFSET_TEXT_SEGMENT 0x20u
+#define FIXTURE_NRO_OFFSET_RODATA_SEGMENT 0x28u
+#define FIXTURE_NRO_OFFSET_DATA_SEGMENT 0x30u
+#define FIXTURE_NRO_OFFSET_BSS_SIZE 0x38u
+#define FIXTURE_NRO_OFFSET_MODULE_ID 0x40u
+#define FIXTURE_NRO_MODULE_ID_SIZE 0x20u
+#define FIXTURE_NRO_ASSET_HEADER_SIZE 0x38u
+/* The start branch the builder writes: `b #0x80`, over the header to the
+ * first byte of `text`. */
+#define FIXTURE_NRO_START_BRANCH 0x14000020u
+
+/* Builds header | text | pad | rodata | pad | data, each segment starting
+ * on a page boundary and the header's `size` set to the end of .data. The
+ * text segment covers the header, as real NROs do. */
+void fixture_build_nro(const Fixture_NRO_Params *params, Fixture_Buffer *out);
+
+/* ------------------------------------------------------------------ */
 /* NCA (plaintext).                                                    */
 /* ------------------------------------------------------------------ */
 
