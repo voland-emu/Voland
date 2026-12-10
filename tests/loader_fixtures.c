@@ -471,6 +471,60 @@ void fixture_build_nso(const Fixture_NSO_Params *p, Fixture_Buffer *out) {
 }
 
 /* ------------------------------------------------------------------ */
+/* NRO.                                                                */
+/* ------------------------------------------------------------------ */
+
+#define FIXTURE_NRO_PAGE ((size_t)0x1000)
+
+static void nro_put_segment_header(uint8_t *header, uint32_t at, size_t memory_offset, size_t size) {
+  fixture_put_le32(header + at, (uint32_t)memory_offset);
+  fixture_put_le32(header + at + 4, (uint32_t)size);
+}
+
+void fixture_build_nro(const Fixture_NRO_Params *p, Fixture_Buffer *out) {
+  fixture_buffer_init(out);
+  fixture_append_zeros(out, FIXTURE_NRO_HEADER_SIZE);
+  if (p->text_size > 0) fixture_append(out, p->text, p->text_size);
+  const size_t text_size = out->size;
+
+  fixture_align(out, FIXTURE_NRO_PAGE);
+  const size_t rodata_offset = out->size;
+  if (p->rodata_size > 0) fixture_append(out, p->rodata, p->rodata_size);
+
+  fixture_align(out, FIXTURE_NRO_PAGE);
+  const size_t data_offset = out->size;
+  if (p->data_size > 0) fixture_append(out, p->data, p->data_size);
+  const size_t data_end = out->size;
+
+  /* Pad the image to a page so `size` is what a real elf2nro output holds. */
+  fixture_align(out, FIXTURE_NRO_PAGE);
+  const size_t image_size = out->size;
+  (void)data_end;
+
+  if (p->append_assets) {
+    uint8_t asset[FIXTURE_NRO_ASSET_HEADER_SIZE];
+    memset(asset, 0, sizeof(asset));
+    memcpy(asset, "ASET", 4);
+    fixture_append(out, asset, sizeof(asset));
+  }
+
+  uint8_t *header = out->bytes;
+  fixture_put_le32(header + FIXTURE_NRO_OFFSET_START_BRANCH, FIXTURE_NRO_START_BRANCH);
+  fixture_put_le32(header + FIXTURE_NRO_OFFSET_MOD0, p->mod0_offset);
+  memcpy(header + FIXTURE_NRO_OFFSET_MAGIC, "NRO0", 4);
+  fixture_put_le32(header + FIXTURE_NRO_OFFSET_VERSION, 0);
+  fixture_put_le32(header + FIXTURE_NRO_OFFSET_SIZE, (uint32_t)image_size);
+  fixture_put_le32(header + FIXTURE_NRO_OFFSET_FLAGS, p->flags);
+  nro_put_segment_header(header, FIXTURE_NRO_OFFSET_TEXT_SEGMENT, 0, text_size);
+  nro_put_segment_header(header, FIXTURE_NRO_OFFSET_RODATA_SEGMENT, rodata_offset, p->rodata_size);
+  nro_put_segment_header(header, FIXTURE_NRO_OFFSET_DATA_SEGMENT, data_offset, p->data_size);
+  fixture_put_le32(header + FIXTURE_NRO_OFFSET_BSS_SIZE, p->bss_size);
+  if (p->module_id) {
+    memcpy(header + FIXTURE_NRO_OFFSET_MODULE_ID, p->module_id, FIXTURE_NRO_MODULE_ID_SIZE);
+  }
+}
+
+/* ------------------------------------------------------------------ */
 /* NCA.                                                                */
 /* ------------------------------------------------------------------ */
 

@@ -48,6 +48,15 @@
  * retries resets the allocator. The scratch arena is likewise left
  * advanced - callers reset it.
  *
+ * Homebrew (NRO) has no ExeFS, npdm or rtld: process_bootstrap_nro maps
+ * the one image at the code base and enters at its first instruction, and
+ * the process descriptor the npdm would have supplied is synthesized from
+ * the PROCESS_NRO_* defaults below. The main thread's entry state is the
+ * same as a title's (X0 = 0, X1 = main thread handle), so the hbloader
+ * environment block (argv, next-load path, service overrides) does not
+ * exist yet: a program that needs it falls back to what its runtime does
+ * without one.
+ *
  * What is deliberately NOT here: kernel capability enforcement (the SVC
  * mask is consulted by the HLE dispatcher at call time via
  * npdm_svc_allowed), the argument block (switchbrew "Arguments": only
@@ -70,6 +79,7 @@
 #include "hle/kernel/tls.h"
 #include "hle/loader/exefs.h"
 #include "hle/loader/npdm.h"
+#include "hle/loader/nro.h"
 #include "hle/loader/nso.h"
 
 /* rtld + main + subsdk0..9 + sdk. */
@@ -160,6 +170,34 @@ typedef struct Process_Bootstrap_Params {
  *   RESULT_OUT_OF_MEMORY    physical pages, L2 tables, or scratch exhausted
  *   RESULT_IO_ERROR         propagated from the source */
 Error process_bootstrap(const Process_Bootstrap_Params *params, Process *out);
+
+/* What a title's main.npdm would say, for a program that has none. The
+ * stack is 1 MiB, the priority and core mirror a typical title's npdm, and
+ * every SVC is permitted because homebrew declares no capability list. */
+#define PROCESS_NRO_MAIN_THREAD_STACK_SIZE ((uint32_t)0x100000)
+#define PROCESS_NRO_MAIN_THREAD_PRIORITY ((uint8_t)44)
+#define PROCESS_NRO_MAIN_THREAD_CORE ((uint8_t)0)
+#define PROCESS_NRO_MODULE_NAME "nro"
+
+typedef struct Process_Bootstrap_NRO_Params {
+  const NRO *nro;        /* opened; its source must outlive the call */
+  VMM_Context *vmm;
+  Page_Allocator *pages;
+  uint64_t aslr_seed;    /* 0 = no ASLR (address_space.h) */
+} Process_Bootstrap_NRO_Params;
+
+/* Steps 3-4 over a single NRO. On success `out` describes a fully mapped
+ * process with one module (named PROCESS_NRO_MODULE_NAME) whose main
+ * thread is ready to run; on failure `out` is unspecified and every
+ * mapping made has been undone. The image is mapped RW, filled from the
+ * source, zero-extended through .bss, then reprotected: .text RX (it holds
+ * the header), .rodata R, .data and .bss RW. No scratch arena: an NRO is
+ * never compressed.
+ *   RESULT_INVALID_ARGUMENT NULL params or members; the image does not fit
+ *                           the code region
+ *   RESULT_OUT_OF_MEMORY    physical pages or L2 tables exhausted
+ *   RESULT_IO_ERROR         propagated from the source */
+Error process_bootstrap_nro(const Process_Bootstrap_NRO_Params *params, Process *out);
 
 /* Writes the Horizon entry ABI into `state` through the backend: X0 = 0,
  * X1 = main thread handle, every other X register 0, SP = stack top,

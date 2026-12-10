@@ -6,6 +6,7 @@
 #include "hle/loader/exefs.h"
 #include "hle/loader/nca_parse.h"
 #include "hle/loader/npdm.h"
+#include "hle/loader/nro.h"
 
 #include <string.h>
 
@@ -82,6 +83,22 @@ void emulator_destroy(Emulator* emulator) {
   memset(emulator, 0, sizeof(*emulator));
 }
 
+/* Step 4's last move, common to every format: arm the single CPU_State with
+ * the main thread's entry state and mark the program loaded. */
+static Error arm_loaded_process(Emulator* emulator) {
+  const Error err =
+      process_enter_main_thread(&emulator->process, emulator->cpu_backend, emulator->cpu_state);
+  if (!error_is_ok(err)) {
+    process_teardown(&emulator->process, emulator->vmm, &emulator->pages);
+    page_allocator_reset(&emulator->pages);
+    return err;
+  }
+  emulator->program_loaded = true;
+  log_info("[emulator] program '%s' loaded; main thread armed at pc=0x%010llx",
+           emulator->process.npdm.name, (unsigned long long)emulator->process.entry_point);
+  return OK;
+}
+
 /* §12 "what load a game actually does", step 1 through 4, with the §1.6
  * encrypted-input diagnosis surfaced before any structural parse. */
 Error emulator_load_program(Emulator* emulator, const Byte_Source* nca_source,
@@ -93,6 +110,10 @@ Error emulator_load_program(Emulator* emulator, const Byte_Source* nca_source,
     return ERR(RESULT_INVALID_ARGUMENT,
                "emulator_load_program: a program is already loaded; unload it first");
   }
+
+  /* Homebrew is told apart by its magic, so one entry point (and the web
+   * file picker behind it) serves both formats. */
+  if (nro_probe(nca_source)) return emulator_load_nro(emulator, nca_source, aslr_seed);
 
   /* Step 1: NCA -> ExeFS -> npdm. */
   NCA_File nca;
@@ -155,16 +176,35 @@ Error emulator_load_program(Emulator* emulator, const Byte_Source* nca_source,
   arena_destroy(&scratch);
   if (!error_is_ok(err)) return err;
 
-  err = process_enter_main_thread(&emulator->process, emulator->cpu_backend, emulator->cpu_state);
+  return arm_loaded_process(emulator);
+}
+
+/* Homebrew (§12 "Process bootstrap", step 1's NRO half): one flat image, no
+ * NCA, ExeFS or npdm, so no scratch arena either. */
+Error emulator_load_nro(Emulator* emulator, const Byte_Source* nro_source, uint64_t aslr_seed) {
+  if (!emulator || !nro_source) {
+    return ERR(RESULT_INVALID_ARGUMENT, "emulator_load_nro: NULL argument");
+  }
+  if (emulator->program_loaded) {
+    return ERR(RESULT_INVALID_ARGUMENT,
+               "emulator_load_nro: a program is already loaded; unload it first");
+  }
+  NRO nro;
+  Error err = nro_open(nro_source, &nro);
+  if (!error_is_ok(err)) return err;
+
+  const Process_Bootstrap_NRO_Params params = {
+      .nro = &nro,
+      .vmm = emulator->vmm,
+      .pages = &emulator->pages,
+      .aslr_seed = aslr_seed,
+  };
+  err = process_bootstrap_nro(&params, &emulator->process);
   if (!error_is_ok(err)) {
-    process_teardown(&emulator->process, emulator->vmm, &emulator->pages);
-    page_allocator_reset(&emulator->pages);
+    page_allocator_reset(&emulator->pages); /* nothing else has allocated yet */
     return err;
   }
-  emulator->program_loaded = true;
-  log_info("[emulator] program '%s' loaded; main thread armed at pc=0x%010llx",
-           emulator->process.npdm.name, (unsigned long long)emulator->process.entry_point);
-  return OK;
+  return arm_loaded_process(emulator);
 }
 
 void emulator_unload_program(Emulator* emulator) {

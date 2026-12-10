@@ -61,7 +61,8 @@ void emulator_destroy(Emulator *emulator);
 
 /* "Load a game" (§12): parses the decrypted PROGRAM NCA in `nca` (§1.6:
  * pre-decrypted only; RESULT_ENCRYPTED_INPUT otherwise, message naming
- * docs/DUMP.md), bootstraps the process (process.h) and arms `cpu_state`
+ * docs/DUMP.md) - or, when the source begins like an NRO (nro_probe), loads
+ * it as homebrew through emulator_load_nro() - bootstraps the process (process.h) and arms `cpu_state`
  * with the main thread's entry state. `aslr_seed` 0 disables ASLR. The
  * source must stay readable for the duration of the call only: every
  * byte the guest needs is in guest RAM afterwards (RomFS access is
@@ -69,6 +70,15 @@ void emulator_destroy(Emulator *emulator);
  * Emulator: a second call fails with RESULT_INVALID_ARGUMENT until
  * emulator_unload_program(). */
 Error emulator_load_program(Emulator *emulator, const Byte_Source *nca, uint64_t aslr_seed);
+
+/* Loads a homebrew NRO (§12; nro.h): maps its single image, arms the main
+ * thread at the image's first instruction with the same entry state as a
+ * title's, and synthesizes the process descriptor an npdm would have given
+ * (process.h, PROCESS_NRO_*). Same lifetime and one-program rules as
+ * emulator_load_program(); every NRO parse failure is
+ * RESULT_INVALID_ARGUMENT. Not for NCAs: use emulator_load_program(), which
+ * dispatches here for NROs. */
+Error emulator_load_nro(Emulator *emulator, const Byte_Source *nro, uint64_t aslr_seed);
 
 /* Unmaps the process and resets the page allocator. No-op if nothing is
  * loaded. */

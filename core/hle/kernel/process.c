@@ -148,6 +148,45 @@ static void describe_module(const NSO *nso, const char *name, uint64_t base_gva,
   module->data.size = nso->image_size - data->memory_offset; /* through .bss */
 }
 
+/* Step 4: the main-thread stack behind a guard page, then the process's
+ * TLS allocator with the main thread's block. Shared by every bootstrap
+ * path. On failure the caller unwinds `mapped` and the TLS allocator; this
+ * only appends what it maps to `mapped`. */
+static Error bootstrap_main_thread(VMM_Context *vmm, Page_Allocator *pages, const NPDM *npdm,
+                                   Mapping_List *mapped, Process *out) {
+  out->main_thread_stack.base =
+      out->address_space.stack.base + PROCESS_STACK_GUARD_PAGES * VMM_PAGE_SIZE;
+  out->main_thread_stack.size = npdm->main_thread_stack_size;
+  /* Validate against the layout, not against vmm: a stack that spills
+   * past the stack region would otherwise fail only if something else
+   * happens to be mapped there. */
+  if (!address_region_contains(&out->address_space.stack, out->main_thread_stack.base,
+                               out->main_thread_stack.size)) {
+    return ERR(RESULT_INVALID_ARGUMENT,
+               "process_bootstrap: main thread stack does not fit the stack region");
+  }
+  Error err = map_fresh_rw(vmm, pages, mapped, out->main_thread_stack.base,
+                           out->main_thread_stack.size);
+  if (!error_is_ok(err)) return err;
+  err = zero_range(vmm, out->main_thread_stack.base, out->main_thread_stack.size);
+  if (!error_is_ok(err)) return err;
+
+  /* The process's TLS allocator over tls_io; the main thread's block is
+   * its first allocation (block 0 of the first page, zeroed). */
+  err = tls_allocator_init(&out->tls, vmm, pages, out->address_space.tls_io);
+  if (!error_is_ok(err)) return err;
+  err = tls_allocate(&out->tls, &out->main_thread_tls_gva);
+  if (!error_is_ok(err)) return err;
+
+  out->main_thread_handle = PROCESS_MAIN_THREAD_HANDLE;
+  out->npdm = *npdm;
+  log_info("process: '%s' bootstrapped, %u modules, entry 0x%010llx, stack 0x%010llx+0x%x, tls 0x%010llx",
+           npdm->name, (unsigned)out->module_count, (unsigned long long)out->entry_point,
+           (unsigned long long)out->main_thread_stack.base, (unsigned)npdm->main_thread_stack_size,
+           (unsigned long long)out->main_thread_tls_gva);
+  return OK;
+}
+
 Error process_bootstrap(const Process_Bootstrap_Params *params, Process *out) {
   if (!params || !out || !params->exefs || !params->npdm || !params->vmm || !params->pages ||
       !params->scratch) {
@@ -224,44 +263,122 @@ Error process_bootstrap(const Process_Bootstrap_Params *params, Process *out) {
    * .text offset, and the image base is RW there. */
   out->entry_point = out->modules[0].text.base;
 
-  /* Step 4a: main-thread stack behind a guard page. */
-  out->main_thread_stack.base =
-      out->address_space.stack.base + PROCESS_STACK_GUARD_PAGES * VMM_PAGE_SIZE;
-  out->main_thread_stack.size = npdm->main_thread_stack_size;
-  /* Validate against the layout, not against vmm: a stack that spills
-   * past the stack region would otherwise fail only if something else
-   * happens to be mapped there. */
-  if (!address_region_contains(&out->address_space.stack, out->main_thread_stack.base,
-                               out->main_thread_stack.size)) {
-    err = ERR(RESULT_INVALID_ARGUMENT,
-              "process_bootstrap: main thread stack does not fit the stack region");
-    goto fail;
-  }
-  err = map_fresh_rw(params->vmm, params->pages, &mapped, out->main_thread_stack.base,
-                     out->main_thread_stack.size);
+  /* Step 4: the main thread's stack and TLS block. */
+  err = bootstrap_main_thread(params->vmm, params->pages, npdm, &mapped, out);
   if (!error_is_ok(err)) goto fail;
-  err = zero_range(params->vmm, out->main_thread_stack.base, out->main_thread_stack.size);
-  if (!error_is_ok(err)) goto fail;
-
-  /* Step 4b: the process's TLS allocator over tls_io; the main thread's
-   * block is its first allocation (block 0 of the first page, zeroed). */
-  err = tls_allocator_init(&out->tls, params->vmm, params->pages, out->address_space.tls_io);
-  if (!error_is_ok(err)) goto fail;
-  err = tls_allocate(&out->tls, &out->main_thread_tls_gva);
-  if (!error_is_ok(err)) goto fail;
-
-  out->main_thread_handle = PROCESS_MAIN_THREAD_HANDLE;
-  out->npdm = *npdm;
-  log_info("process: '%s' bootstrapped, %u modules, entry 0x%010llx, stack 0x%010llx+0x%x, tls 0x%010llx",
-           npdm->name, (unsigned)out->module_count, (unsigned long long)out->entry_point,
-           (unsigned long long)out->main_thread_stack.base, (unsigned)npdm->main_thread_stack_size,
-           (unsigned long long)out->main_thread_tls_gva);
   return OK;
 
 fail:
   tls_allocator_teardown(&out->tls);
   unmap_all(params->vmm, &mapped);
   arena_rewind_to(params->scratch, scratch_mark);
+  memset(out, 0, sizeof(*out));
+  return err;
+}
+
+/* ------------------------------------------------------------------ */
+/* Homebrew (NRO).                                                      */
+/* ------------------------------------------------------------------ */
+
+/* The process descriptor a title's npdm would have supplied. */
+static void synthesize_nro_npdm(NPDM *npdm) {
+  memset(npdm, 0, sizeof(*npdm));
+  npdm->is_64bit_instruction = true;
+  npdm->address_space = NPDM_ADDRESS_SPACE_64_BIT_39;
+  npdm->main_thread_priority = PROCESS_NRO_MAIN_THREAD_PRIORITY;
+  npdm->main_thread_core_number = PROCESS_NRO_MAIN_THREAD_CORE;
+  npdm->main_thread_stack_size = PROCESS_NRO_MAIN_THREAD_STACK_SIZE;
+  copy_name(npdm->name, PROCESS_NRO_MODULE_NAME);
+  npdm->capabilities.has_program_type = true;
+  npdm->capabilities.program_type = NPDM_PROGRAM_TYPE_APPLICATION;
+  for (uint32_t word = 0; word < NPDM_SVC_MASK_WORDS; word++) {
+    npdm->capabilities.svc_mask[word] = UINT64_MAX;
+  }
+}
+
+/* Fills the mapped RW image: zero everything (.bss and the gaps between
+ * segments), copy each segment to its memory offset, then apply final
+ * permissions. */
+static Error load_nro_image(VMM_Context *vmm, const NRO *nro, Process_Module *module) {
+  void *host = NULL;
+  vmm_borrow_scope_begin(vmm);
+  Error err = vmm_guest_to_host(vmm, module->base_gva, module->image_size, VMM_PERM_RW, &host);
+  if (error_is_ok(err)) {
+    memset(host, 0, (size_t)module->image_size);
+    for (uint32_t kind = 0; kind < NRO_SEGMENT_COUNT && error_is_ok(err); kind++) {
+      const NRO_Segment *segment = &nro->segments[kind];
+      err = nro_read_segment(nro, (NRO_Segment_Kind)kind, (uint8_t *)host + segment->memory_offset,
+                             segment->size);
+    }
+  }
+  vmm_borrow_scope_end(vmm);
+  if (!error_is_ok(err)) return err;
+
+  if (module->text.size > 0) {
+    err = vmm_reprotect(vmm, module->text.base, module->text.size, VMM_PERM_RX);
+    if (!error_is_ok(err)) return err;
+  }
+  if (module->rodata.size > 0) {
+    err = vmm_reprotect(vmm, module->rodata.base, module->rodata.size, VMM_PERM_R);
+    if (!error_is_ok(err)) return err;
+  }
+  return OK; /* .data + .bss stay RW */
+}
+
+static void describe_nro_module(const NRO *nro, uint64_t base_gva, Process_Module *module) {
+  memset(module, 0, sizeof(*module));
+  copy_name(module->name, PROCESS_NRO_MODULE_NAME);
+  module->base_gva = base_gva;
+  module->image_size = nro->image_size;
+  memcpy(module->module_id, nro->module_id, NRO_MODULE_ID_SIZE);
+
+  const NRO_Segment *text = &nro->segments[NRO_SEGMENT_TEXT];
+  const NRO_Segment *rodata = &nro->segments[NRO_SEGMENT_RODATA];
+  const NRO_Segment *data = &nro->segments[NRO_SEGMENT_DATA];
+  module->text.base = base_gva + text->memory_offset;
+  module->text.size = align_up_page(text->size);
+  module->rodata.base = base_gva + rodata->memory_offset;
+  module->rodata.size = align_up_page(rodata->size);
+  module->data.base = base_gva + data->memory_offset;
+  module->data.size = nro->image_size - data->memory_offset; /* through .bss */
+}
+
+Error process_bootstrap_nro(const Process_Bootstrap_NRO_Params *params, Process *out) {
+  if (!params || !out || !params->nro || !params->nro->source || !params->vmm || !params->pages) {
+    return ERR(RESULT_INVALID_ARGUMENT, "process_bootstrap_nro: NULL argument");
+  }
+  const NRO *nro = params->nro;
+  memset(out, 0, sizeof(*out));
+
+  NPDM npdm;
+  synthesize_nro_npdm(&npdm);
+
+  Error err = address_space_init(npdm.address_space, nro->image_size, params->aslr_seed,
+                                 &out->address_space);
+  if (!error_is_ok(err)) return err;
+
+  Mapping_List mapped;
+  mapped.count = 0;
+  Process_Module *module = &out->modules[0];
+  describe_nro_module(nro, out->address_space.code.base, module);
+  err = map_fresh_rw(params->vmm, params->pages, &mapped, module->base_gva, module->image_size);
+  if (!error_is_ok(err)) goto fail;
+  err = load_nro_image(params->vmm, nro, module);
+  if (!error_is_ok(err)) goto fail;
+  out->module_count = 1;
+  out->code_bytes_mapped = module->image_size;
+  /* The image's first instruction is the entry (nro.h): .text starts at 0. */
+  out->entry_point = module->text.base;
+  log_info("process: %-8s at 0x%010llx (%llu KB)", module->name,
+           (unsigned long long)module->base_gva, (unsigned long long)(module->image_size / 1024));
+
+  err = bootstrap_main_thread(params->vmm, params->pages, &npdm, &mapped, out);
+  if (!error_is_ok(err)) goto fail;
+  return OK;
+
+fail:
+  tls_allocator_teardown(&out->tls);
+  unmap_all(params->vmm, &mapped);
   memset(out, 0, sizeof(*out));
   return err;
 }
