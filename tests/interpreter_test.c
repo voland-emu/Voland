@@ -1,8 +1,8 @@
 /**
  * Interpreter backend behaviour that the per-instruction vectors cannot
  * express (DESIGN.md sections 7, 8, 10): bounded execution and check
- * events, exit reasons, handlers, precise faults, system registers and
- * virtual time. Encodings are LLVM's assembly of the text in the comments.
+ * events, exit reasons, handlers, precise faults, the exclusive monitor, system
+ * registers and virtual time. Encodings are LLVM's assembly of the text in the comments.
  */
 #define CHECK_NAME "interpreter_test"
 #include "check.h"
@@ -35,6 +35,23 @@
 #define INSN_MSR_TPIDRRO 0xD51BD060u   /* msr tpidrro_el0, x0: read-only at EL0 */
 #define INSN_MSR_CNTFRQ 0xD51BE000u    /* msr cntfrq_el0, x0: read-only at EL0 */
 #define INSN_UDF 0x00000000u           /* permanently undefined */
+#define INSN_LDXR_X0_X1 0xC85F7C20u           /* ldxr x0, [x1] */
+#define INSN_LDAXR_W0_X1 0x885FFC20u          /* ldaxr w0, [x1] */
+#define INSN_STXR_W2_X0_X1 0xC8027C20u        /* stxr w2, x0, [x1] */
+#define INSN_STXR_W2_X3_X1 0xC8027C23u        /* stxr w2, x3, [x1] */
+#define INSN_STXR_W4_X5_X1 0xC8047C25u        /* stxr w4, x5, [x1] */
+#define INSN_STXR_W4_X3_X6 0xC8047CC3u        /* stxr w4, x3, [x6] */
+#define INSN_STLXR_W2_W0_X1 0x8802FC20u       /* stlxr w2, w0, [x1] */
+#define INSN_ADD_W0_W0_1 0x11000400u          /* add w0, w0, #1 */
+#define INSN_ADD_X0_X0_1 0x91000400u          /* add x0, x0, #1 */
+#define INSN_CLREX 0xD5033F5Fu                /* clrex */
+#define INSN_LDXP_X5_X6_X1 0xC87F1825u        /* ldxp x5, x6, [x1] */
+#define INSN_LDXP_W5_W6_X1 0x887F1825u        /* ldxp w5, w6, [x1] */
+#define INSN_STXP_W4_X7_X8_X1 0xC8242027u     /* stxp w4, x7, x8, [x1] */
+#define INSN_LDAR_W0_X1 0x88DFFC20u           /* ldar w0, [x1] */
+#define INSN_STLRH_W0_X1 0x489FFC20u          /* stlrh w0, [x1] */
+#define INSN_SUBS_X6_X6_1 0xF10004C6u         /* subs x6, x6, #1 */
+#define INSN_CBNZ_W2_BACK_12 0x35FFFFA2u      /* cbnz w2, #-12 */
 
 #define BUDGET_UNLIMITED ((uint64_t)1 << 40)
 #define LOOP_ITERATIONS 10u
@@ -332,6 +349,242 @@ static void test_load_store_faults_are_precise(void) {
   CHECK(h.regs->x[0] == x0_before && h.regs->x[1] == x1_before);
 }
 
+/* ---- exclusives (WASM_JIT.md J7.3/J7.4, DESIGN.md section 7) ---- */
+
+#define EXCL_ADDRESS (HARNESS_DATA_BASE + 0x200) /* 16-byte aligned */
+#define EXCL_STXR_OFFSET 0x20u                   /* where the grace-cap test parks a store-exclusive */
+
+/* The status register of a store-exclusive and the stored memory, after a run to the SVC. */
+static void run_to_svc(void) { CHECK(h.cpu->run(h.state, BUDGET_UNLIMITED) == CPU_EXIT_SVC); }
+
+static void test_exclusive_increment_loop(void) {
+  /* loop: ldaxr w0, [x1] ; add w0, w0, #1 ; stlxr w2, w0, [x1] ; cbnz w2, loop ; svc #1 */
+  const uint32_t code[] = {INSN_LDAXR_W0_X1, INSN_ADD_W0_W0_1, INSN_STLXR_W2_W0_X1,
+                           INSN_CBNZ_W2_BACK_12, INSN_SVC_1};
+  load(code, 5);
+  h.regs->x[1] = EXCL_ADDRESS;
+  harness_write_u64(&h, EXCL_ADDRESS, 41);
+  run_to_svc();
+  CHECK(h.regs->x[2] == 0);                          /* the store-exclusive succeeded... */
+  CHECK(harness_read_u64(&h, EXCL_ADDRESS) == 42);   /* ...so the loop ran once */
+  CHECK(h.cpu->get_cycles_consumed(h.state) == 5);
+}
+
+static void test_store_exclusive_needs_the_monitor(void) {
+  /* No load-exclusive first: the store fails, reports 1, and leaves memory alone. */
+  const uint32_t lone[] = {INSN_STXR_W2_X3_X1, INSN_SVC_1};
+  load(lone, 2);
+  h.regs->x[1] = EXCL_ADDRESS;
+  h.regs->x[3] = 0x1234;
+  harness_write_u64(&h, EXCL_ADDRESS, 7);
+  run_to_svc();
+  CHECK(h.regs->x[2] == 1);
+  CHECK(harness_read_u64(&h, EXCL_ADDRESS) == 7);
+
+  /* A store-exclusive consumes the monitor: the second one, to the same address, fails. */
+  const uint32_t twice[] = {INSN_LDXR_X0_X1, INSN_STXR_W2_X3_X1, INSN_STXR_W4_X5_X1, INSN_SVC_1};
+  load(twice, 4);
+  h.regs->x[1] = EXCL_ADDRESS;
+  h.regs->x[3] = 0xAAAA;
+  h.regs->x[5] = 0xBBBB;
+  run_to_svc();
+  CHECK(h.regs->x[2] == 0 && h.regs->x[4] == 1);
+  CHECK(harness_read_u64(&h, EXCL_ADDRESS) == 0xAAAA);
+}
+
+static void test_store_exclusive_to_another_address_fails(void) {
+  /* ldxr x0, [x1] ; stxr w4, x3, [x6] ; stxr w2, x3, [x1] ; svc #1
+   * The monitor is open on x1, so the store to x6 fails. Failing still closes the
+   * monitor, so the store to x1 that follows fails as well. */
+  const uint32_t code[] = {INSN_LDXR_X0_X1, INSN_STXR_W4_X3_X6, INSN_STXR_W2_X3_X1, INSN_SVC_1};
+  load(code, 4);
+  h.regs->x[1] = EXCL_ADDRESS;
+  h.regs->x[6] = EXCL_ADDRESS + 8;
+  h.regs->x[3] = 0xCCCC;
+  harness_write_u64(&h, EXCL_ADDRESS, 1);
+  harness_write_u64(&h, EXCL_ADDRESS + 8, 2);
+  run_to_svc();
+  CHECK(h.regs->x[4] == 1 && h.regs->x[2] == 1);
+  CHECK(harness_read_u64(&h, EXCL_ADDRESS) == 1);
+  CHECK(harness_read_u64(&h, EXCL_ADDRESS + 8) == 2);
+}
+
+static void test_clrex_closes_the_monitor(void) {
+  const uint32_t code[] = {INSN_LDXR_X0_X1, INSN_CLREX, INSN_STXR_W2_X3_X1, INSN_SVC_1};
+  load(code, 4);
+  h.regs->x[1] = EXCL_ADDRESS;
+  h.regs->x[3] = 0x5555;
+  run_to_svc();
+  CHECK(h.regs->x[2] == 1);
+  CHECK(harness_read_u64(&h, EXCL_ADDRESS) == 0);
+}
+
+static void test_monitor_lifetime(void) {
+  /* Entering run() closes the monitor (a context switch does): a load-exclusive in one
+   * run is no use to a store-exclusive in the next. */
+  const uint32_t split[] = {INSN_LDXR_X0_X1, INSN_SVC_1, INSN_STXR_W2_X3_X1, INSN_SVC_1};
+  load(split, 4);
+  h.regs->x[1] = EXCL_ADDRESS;
+  h.regs->x[3] = 0x6666;
+  CHECK(h.cpu->run(h.state, BUDGET_UNLIMITED) == CPU_EXIT_SVC);
+  CHECK(h.cpu->run(h.state, BUDGET_UNLIMITED) == CPU_EXIT_SVC);
+  CHECK(h.regs->x[2] == 1);
+  CHECK(harness_read_u64(&h, EXCL_ADDRESS) == 0);
+
+  /* step() does not close it, so a debugger can single-step a load/store-exclusive pair. */
+  const uint32_t pair[] = {INSN_LDXR_X0_X1, INSN_STXR_W2_X3_X1};
+  load(pair, 2);
+  h.regs->x[1] = EXCL_ADDRESS;
+  h.regs->x[3] = 0x6666;
+  CHECK(h.cpu->step(h.state) == CPU_EXIT_CYCLES_ELAPSED);
+  CHECK(h.cpu->step(h.state) == CPU_EXIT_CYCLES_ELAPSED);
+  CHECK(h.regs->x[2] == 0);
+  CHECK(harness_read_u64(&h, EXCL_ADDRESS) == 0x6666);
+}
+
+static void test_exclusive_window_is_not_preempted(void) {
+  /* ldxr x0, [x1] ; subs x6, x6, #1 ; b.ne #-4 ; stxr w2, x3, [x1] ; svc #1
+   * The taken backward branch inside the window is a check event, and the budget is 0,
+   * but the open monitor defers the preemption, so the store-exclusive still succeeds. */
+  const uint32_t window[] = {INSN_LDXR_X0_X1, INSN_SUBS_X6_X6_1, INSN_BNE_BACK_4, INSN_STXR_W2_X3_X1,
+                             INSN_SVC_1};
+  load(window, 5);
+  h.regs->x[1] = EXCL_ADDRESS;
+  h.regs->x[3] = 0x7777;
+  h.regs->x[6] = 3;
+  CHECK(h.cpu->run(h.state, 0) == CPU_EXIT_SVC);
+  CHECK(h.regs->x[2] == 0 && h.regs->x[6] == 0);
+  CHECK(harness_read_u64(&h, EXCL_ADDRESS) == 0x7777);
+
+  /* Control: the same loop without the load-exclusive is preempted at the first check event. */
+  const uint32_t control[] = {INSN_NOP, INSN_SUBS_X6_X6_1, INSN_BNE_BACK_4, INSN_STXR_W2_X3_X1,
+                              INSN_SVC_1};
+  load(control, 5);
+  h.regs->x[1] = EXCL_ADDRESS;
+  h.regs->x[6] = 3;
+  CHECK(h.cpu->run(h.state, 0) == CPU_EXIT_CYCLES_ELAPSED);
+}
+
+static void test_exclusive_grace_cap(void) {
+  /* ldxr x0, [x1] ; nop ; b #-4: opens the monitor and spins without ever storing.
+   * A check event comes every 2 cycles, odd-numbered from 3. With an odd budget the
+   * overshoot is even, so the cap being strict (more than the grace, not at it) shows. */
+  const uint64_t budget = 9;
+  const uint32_t spin[] = {INSN_LDXR_X0_X1, INSN_NOP, INSN_B_BACK_4};
+  load(spin, 3);
+  const uint32_t store = INSN_STXR_W2_X3_X1;
+  harness_write_code(&h, HARNESS_CODE_BASE + EXCL_STXR_OFFSET, &store, 1);
+  h.regs->x[1] = EXCL_ADDRESS;
+  h.regs->x[3] = 0x8888;
+  CHECK(h.cpu->run(h.state, budget) == CPU_EXIT_CYCLES_ELAPSED);
+  const uint64_t consumed = h.cpu->get_cycles_consumed(h.state);
+  CHECK(consumed > budget + CPU_EXCLUSIVE_GRACE_CYCLES);
+  CHECK(consumed <= budget + CPU_EXCLUSIVE_GRACE_CYCLES + 2u);
+
+  /* The preemption closed the monitor: a store-exclusive now fails. */
+  h.cpu->set_pc(h.state, HARNESS_CODE_BASE + EXCL_STXR_OFFSET);
+  CHECK(h.cpu->step(h.state) == CPU_EXIT_CYCLES_ELAPSED);
+  CHECK(h.regs->x[2] == 1);
+  CHECK(harness_read_u64(&h, EXCL_ADDRESS) == 0);
+}
+
+static void expect_fault_at(uint64_t address) {
+  CHECK(h.cpu->step(h.state) == CPU_EXIT_FAULT);
+  CHECK(h.cpu->get_fault_address(h.state) == address);
+  CHECK(h.regs->pc == HARNESS_CODE_BASE); /* precise: the instruction is not retired */
+  CHECK(h.cpu->get_cycles_consumed(h.state) == 0);
+}
+
+static void test_exclusive_alignment_faults(void) {
+  /* Natural alignment over the whole transfer is mandatory (WASM_JIT.md J7.3). */
+  const uint32_t ldxr[] = {INSN_LDXR_X0_X1};
+  load(ldxr, 1);
+  h.regs->x[1] = EXCL_ADDRESS + 1;
+  uint64_t x0_before = h.regs->x[0];
+  expect_fault_at(EXCL_ADDRESS + 1);
+  CHECK(h.regs->x[0] == x0_before);
+
+  const uint32_t ldar[] = {INSN_LDAR_W0_X1};
+  load(ldar, 1);
+  h.regs->x[1] = EXCL_ADDRESS + 2;
+  expect_fault_at(EXCL_ADDRESS + 2);
+
+  const uint32_t stlrh[] = {INSN_STLRH_W0_X1};
+  load(stlrh, 1);
+  h.regs->x[1] = EXCL_ADDRESS + 1;
+  expect_fault_at(EXCL_ADDRESS + 1);
+  load(stlrh, 1);
+  h.regs->x[0] = 0xBEEF;
+  h.regs->x[1] = EXCL_ADDRESS + 2;
+  CHECK(h.cpu->step(h.state) == CPU_EXIT_CYCLES_ELAPSED);
+
+  /* A pair of X registers needs 16 bytes, a pair of W registers needs 8. */
+  const uint32_t ldxp_x[] = {INSN_LDXP_X5_X6_X1};
+  load(ldxp_x, 1);
+  h.regs->x[1] = EXCL_ADDRESS + 8;
+  expect_fault_at(EXCL_ADDRESS + 8);
+  const uint32_t ldxp_w[] = {INSN_LDXP_W5_W6_X1};
+  load(ldxp_w, 1);
+  h.regs->x[1] = EXCL_ADDRESS + 8;
+  harness_write_u64(&h, EXCL_ADDRESS + 8, 0x2222222211111111ull);
+  CHECK(h.cpu->step(h.state) == CPU_EXIT_CYCLES_ELAPSED);
+  CHECK(h.regs->x[5] == 0x11111111u && h.regs->x[6] == 0x22222222u);
+
+  /* The alignment check comes before the monitor is consulted, so even a store-exclusive
+   * that would fail faults, and leaves its status register alone. */
+  const uint32_t stxr[] = {INSN_STXR_W2_X3_X1};
+  load(stxr, 1);
+  h.regs->x[1] = EXCL_ADDRESS + 4;
+  const uint64_t x2_before = h.regs->x[2];
+  expect_fault_at(EXCL_ADDRESS + 4);
+  CHECK(h.regs->x[2] == x2_before);
+}
+
+static void test_store_exclusive_memory_faults(void) {
+  /* A store-exclusive that fails never touches memory, so it cannot fault on it. */
+  const uint32_t lone[] = {INSN_STXR_W2_X3_X1, INSN_SVC_1};
+  load(lone, 2);
+  h.regs->x[1] = HARNESS_RODATA_BASE;
+  run_to_svc();
+  CHECK(h.regs->x[2] == 1);
+
+  /* One that would succeed does touch memory, and faults precisely: its status register is
+   * not written and only the load-exclusive before it retired. */
+  const uint32_t armed[] = {INSN_LDXR_X0_X1, INSN_STXR_W2_X3_X1};
+  load(armed, 2);
+  h.regs->x[1] = HARNESS_RODATA_BASE;
+  const uint64_t x2_before = h.regs->x[2];
+  CHECK(h.cpu->step(h.state) == CPU_EXIT_CYCLES_ELAPSED);
+  CHECK(h.cpu->step(h.state) == CPU_EXIT_FAULT);
+  CHECK(h.cpu->get_fault_address(h.state) == HARNESS_RODATA_BASE);
+  CHECK(h.regs->pc == HARNESS_CODE_BASE + 4);
+  CHECK(h.regs->x[2] == x2_before);
+  CHECK(h.cpu->get_cycles_consumed(h.state) == 0);
+
+  /* A load-exclusive from unmapped memory faults at the access address. */
+  const uint32_t ldxr[] = {INSN_LDXR_X0_X1};
+  load(ldxr, 1);
+  const uint64_t end = HARNESS_DATA_BASE + HARNESS_DATA_BYTES;
+  h.regs->x[1] = end;
+  expect_fault_at(end);
+}
+
+static void test_exclusive_pair(void) {
+  /* ldxp x5, x6, [x1] ; stxp w4, x7, x8, [x1] ; svc #1: both elements move as one access. */
+  const uint32_t code[] = {INSN_LDXP_X5_X6_X1, INSN_STXP_W4_X7_X8_X1, INSN_SVC_1};
+  load(code, 3);
+  h.regs->x[1] = EXCL_ADDRESS;
+  h.regs->x[7] = 0x7777777777777777ull;
+  h.regs->x[8] = 0x8888888888888888ull;
+  harness_write_u64(&h, EXCL_ADDRESS, 0x1111111111111111ull);
+  harness_write_u64(&h, EXCL_ADDRESS + 8, 0x2222222222222222ull);
+  run_to_svc();
+  CHECK(h.regs->x[5] == 0x1111111111111111ull && h.regs->x[6] == 0x2222222222222222ull);
+  CHECK(h.regs->x[4] == 0);
+  CHECK(harness_read_u64(&h, EXCL_ADDRESS) == 0x7777777777777777ull);
+  CHECK(harness_read_u64(&h, EXCL_ADDRESS + 8) == 0x8888888888888888ull);
+}
+
 /* ---- system registers and virtual time ---- */
 
 static void test_thread_pointer_registers(void) {
@@ -407,6 +660,16 @@ int main(void) {
   test_breakpoint_and_undefined();
   test_fetch_faults();
   test_load_store_faults_are_precise();
+  test_exclusive_increment_loop();
+  test_store_exclusive_needs_the_monitor();
+  test_store_exclusive_to_another_address_fails();
+  test_clrex_closes_the_monitor();
+  test_monitor_lifetime();
+  test_exclusive_window_is_not_preempted();
+  test_exclusive_grace_cap();
+  test_exclusive_alignment_faults();
+  test_store_exclusive_memory_faults();
+  test_exclusive_pair();
   test_thread_pointer_registers();
   test_nzcv_accessors();
   test_virtual_time();

@@ -1,6 +1,7 @@
 # Loads and stores (Arm ARM: "Loads and Stores"), general-purpose registers.
-# FP/SIMD transfers, exclusives and atomics are not decoded yet (Phase 2
-# follow-up items): they fall through to the undefined-instruction exit.
+# FP/SIMD transfers are not decoded yet (a Phase 2 follow-up item): they fall
+# through to the undefined-instruction exit, as do the ARMv8.1 LSE atomics and
+# LORegion accesses, which the Cortex-A57 does not implement (WASM_JIT.md J1).
 #
 # Record layout: rd = Rt, rn = Rn (31 = SP), rm = Rm (register offset),
 # ra = Rt2 (pairs), imm = the byte offset (already scaled), aux = A64_AUX_LDST.
@@ -128,3 +129,91 @@ form PRFM_REG
 form PRFM_LIT
   family PREFETCH
   enc 11 011 0 00 imm19:19 Rt:5
+
+# ---- Exclusive and ordered accesses ("Load/store exclusive") ----
+#
+# One encoding class: size:2 001000 o2 L o1 Rs o0 Rt2 Rn Rt. Only the ARMv8.0
+# members exist: o2 = 0 gives the exclusives (o1 = 0 single register, o1 = 1
+# pair), and o2 = 1, o1 = 0, o0 = 1 gives LDAR and STLR. The rest of the class
+# (CAS, CASP, LDLAR, STLLR) is ARMv8.1 and stays undefined, as on the A57.
+#
+# Record layout: rd = Rt, rn = Rn (31 = SP), rm = Rs (the status register of a
+# store-exclusive), ra = Rt2 (pairs). aux = A64_AUX_LDEXCL(exclusive, ordered).
+# Every access must be naturally aligned, as wide as the whole transfer (a
+# pair of X registers needs 16 bytes); the interpreter faults otherwise
+# (WASM_JIT.md J7.3). The "should be one" fields (Rs of a load, Rt2 of a
+# single register) are ignored, as on hardware.
+
+group XSZ: B(size=0,bytes=1,dsz=32) H(size=1,bytes=2,dsz=32) W(size=2,bytes=4,dsz=32) X(size=3,bytes=8,dsz=64)
+
+form {OP}_{SZ}
+  vary OP: STXR(o0=0,ord=0) STLXR(o0=1,ord=1)
+  vary SZ @XSZ
+  family LDST_EXCL
+  enc $size:2 001000 0 0 0 Rs:5 $o0 Rt2:5 Rn:5 Rt:5
+  rd Rt
+  rn Rn
+  rm Rs
+  aux A64_AUX_LDEXCL(1, $ord)
+  datasize $dsz
+  reads rd:zr rn:sp
+  writes rm:zr
+  mem store $bytes
+
+form {OP}_{SZ}
+  vary OP: LDXR(o0=0,ord=0) LDAXR(o0=1,ord=1)
+  vary SZ @XSZ
+  family LDST_EXCL
+  enc $size:2 001000 0 1 0 Rs:5 $o0 Rt2:5 Rn:5 Rt:5
+  rd Rt
+  rn Rn
+  aux A64_AUX_LDEXCL(1, $ord)
+  datasize $dsz
+  reads rn:sp
+  writes rd:zr
+  mem load $bytes
+
+# Pairs: sz = 0 is two W registers, sz = 1 two X registers.
+form {OP}_{SZ}
+  vary OP: STXP(o0=0,ord=0) STLXP(o0=1,ord=1)
+  vary SZ: W(sz=0,bytes=4,dsz=32) X(sz=1,bytes=8,dsz=64)
+  family LDST_EXCL
+  enc 1 $sz 001000 0 0 1 Rs:5 $o0 Rt2:5 Rn:5 Rt:5
+  rd Rt
+  rn Rn
+  rm Rs
+  ra Rt2
+  aux A64_AUX_LDEXCL(1, $ord)
+  datasize $dsz
+  reads rd:zr ra:zr rn:sp
+  writes rm:zr
+  mem store $bytes pair
+
+form {OP}_{SZ}
+  vary OP: LDXP(o0=0,ord=0) LDAXP(o0=1,ord=1)
+  vary SZ: W(sz=0,bytes=4,dsz=32) X(sz=1,bytes=8,dsz=64)
+  family LDST_EXCL
+  enc 1 $sz 001000 0 1 1 Rs:5 $o0 Rt2:5 Rn:5 Rt:5
+  rd Rt
+  rn Rn
+  ra Rt2
+  aux A64_AUX_LDEXCL(1, $ord)
+  datasize $dsz
+  reads rn:sp
+  writes rd:zr ra:zr
+  mem load $bytes pair
+
+# Load-acquire and store-release: ordinary accesses that need natural
+# alignment and have no effect on the exclusive monitor.
+form {OP}_{SZ}
+  vary OP: STLR(l=0,mem=store,tr=rd:zr,tw=-) LDAR(l=1,mem=load,tr=-,tw=rd:zr)
+  vary SZ @XSZ
+  family LDST_EXCL
+  enc $size:2 001000 1 $l 0 Rs:5 1 Rt2:5 Rn:5 Rt:5
+  rd Rt
+  rn Rn
+  aux A64_AUX_LDEXCL(0, 1)
+  datasize $dsz
+  reads $tr rn:sp
+  writes $tw
+  mem $mem $bytes
