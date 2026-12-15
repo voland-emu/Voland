@@ -17,10 +17,10 @@
  * nothing that ships (DESIGN.md section 10).
  *
  * Scope. The generator derives words from whatever forms exist, then keeps
- * only the families this file models (form_is_modelled). FP/SIMD, the
- * exclusives and the Crypto Extension are not decoded yet, so they cannot
- * be generated; when their families land they stay skipped, and are listed
- * in the summary, until the state and comparison below learn about them.
+ * only the families this file models (form_is_modelled). FP/SIMD and the
+ * Crypto Extension are not decoded yet, so they cannot be generated; when
+ * their families land they stay skipped, and are listed in the summary,
+ * until the state and comparison below learn about them.
  *
  * Where the two sides legitimately differ, the fuzzer constrains the input
  * instead of ignoring the output:
@@ -35,9 +35,21 @@
  *   - Encodings the Arm ARM calls CONSTRAINED UNPREDICTABLE (a load pair
  *     with Rt == Rt2, writeback with the base equal to a transfer register)
  *     are not generated; see insn_is_predictable.
- *   - One Unicorn defect is tolerated, in results_match: a faulting DC ZVA
- *     leaves Unicorn's PC on the next instruction. Voland's PC is checked
- *     against the architecture (the DC ZVA itself).
+ *   - Four Unicorn differences are tolerated, in results_match. A faulting
+ *     DC ZVA leaves Unicorn's PC on the next instruction; Voland's PC is
+ *     checked against the architecture (the DC ZVA itself). QEMU checks the
+ *     exclusive monitor before alignment, so a misaligned store-exclusive on
+ *     a closed monitor fails quietly (status 1, no abort), where the Arm ARM
+ *     pseudocode (AArch64.ExclusiveMonitorsPass) and Voland fault first.
+ *     And Unicorn 2.x (QEMU 5.0) performs a misaligned LDAR or STLR, which
+ *     the architecture faults on (WASM_JIT.md J7.3). Last, QEMU marks a closed
+ *     monitor with the address -1, so a byte store-exclusive to -1 looks armed
+ *     to it: it goes on to the store and faults, where Voland fails the store
+ *     (status 1). The last three are in is_known_exclusive_difference;
+ *     Voland's own alignment faults are asserted in interpreter_test.c.
+ *   - Each side keeps its exclusive monitor from one iteration to the next
+ *     (Unicorn always; Voland's step() too), so a CLREX before each run puts
+ *     both in the same closed state (unicorn_close_monitor, voland_close_monitor).
  *
  * Findings from the first campaigns (seeds 1-7, about 18 million
  * instructions over the 233 modelled forms) are in docs/DESIGN.md section 10.
@@ -175,6 +187,8 @@ static bool form_is_modelled(uint16_t op) {
     case A64_FAMILY_LDST_SINGLE:
     case A64_FAMILY_LDST_PAIR:
     case A64_FAMILY_LDST_LITERAL:
+    case A64_FAMILY_LDST_EXCL:
+    case A64_FAMILY_CLREX:
     case A64_FAMILY_PREFETCH:
     case A64_FAMILY_EXCEPTION_SVC:
     case A64_FAMILY_EXCEPTION_BRK:
@@ -378,9 +392,19 @@ static uint32_t constrain_word(Rng *r, uint32_t word, uint16_t op) {
  *   - a load pair whose two destinations are the same register;
  *   - a load or store with writeback whose base register is also a transfer
  *     register (register 31 is SP for the base and XZR for the data, so two
- *     31s never alias). */
+ *     31s never alias);
+ *   - a load-exclusive pair whose two destinations are the same register;
+ *   - a store-exclusive whose status register is also a transfer register
+ *     or, other than SP, the base. */
 static bool insn_is_predictable(const A64_Insn *insn) {
   const A64_Op_Info *info = a64_op_info(insn->op);
+  if (info->family == A64_FAMILY_LDST_EXCL) {
+    if ((insn->aux & A64_AUX_EXCL_EXCLUSIVE_MASK) == 0) return true; /* LDAR, STLR */
+    const bool pair = info->mem_count == 2u;
+    if (info->mem_kind == A64_MEM_LOAD) return !(pair && insn->rd == insn->ra);
+    if (insn->rm == insn->rd || (pair && insn->rm == insn->ra)) return false;
+    return insn->rm != insn->rn || insn->rn == A64_REGISTER_FIELD_31;
+  }
   const bool pair = info->family == A64_FAMILY_LDST_PAIR;
   if (!pair && info->family != A64_FAMILY_LDST_SINGLE) return true;
   if (pair && info->mem_kind == A64_MEM_LOAD && insn->rd == insn->ra) return false;
@@ -450,8 +474,21 @@ static void voland_init(Voland_Side *side) {
   CHECK_OK(vmm_reprotect(side->h.vmm, HARNESS_RODATA_BASE, RODATA_BYTES, VMM_PERM_R));
 }
 
+/* The harness steps one instruction at a time, and step() leaves the exclusive monitor
+ * alone (so a debugger can single-step a load/store-exclusive pair), which means a
+ * load-exclusive in one iteration would leave it open for the next. A CLREX starts every
+ * iteration with it closed, as run() would, and as unicorn_close_monitor does for Unicorn. */
+static void voland_close_monitor(Voland_Side *side) {
+  Harness *h = &side->h;
+  const uint32_t clrex = 0xD5033F5Fu;
+  CHECK_OK(vmm_write_block(h->vmm, FUZZ_PC, &clrex, sizeof(clrex)));
+  h->regs->pc = FUZZ_PC;
+  CHECK(h->cpu->step(h->state) == CPU_EXIT_CYCLES_ELAPSED);
+}
+
 static void voland_run(Voland_Side *side, const Fuzz_State *pre, Fuzz_Result *out) {
   Harness *h = &side->h;
+  voland_close_monitor(side);
   for (uint32_t i = 0; i < GPR_COUNT; i++) h->regs->x[i] = pre->x[i];
   h->regs->sp = pre->sp;
   h->regs->pc = FUZZ_PC;
@@ -495,6 +532,7 @@ static void voland_run(Voland_Side *side, const Fuzz_State *pre, Fuzz_Result *ou
 #define UC_REG_TPIDRRO_SLOT (GPR_COUNT + 4u)
 #define UC_EXCP_SWI 2u  /* QEMU's exception numbering, as Unicorn reports it */
 #define UC_EXCP_BKPT 7u
+#define UC_EXCP_DATA_ABORT 4u /* how Unicorn delivers an alignment fault */
 
 typedef struct Unicorn_Side {
   uc_engine *uc;
@@ -542,8 +580,22 @@ static void unicorn_init(Unicorn_Side *side) {
   side->reg_ids[UC_REG_TPIDRRO_SLOT] = UC_ARM64_REG_TPIDRRO_EL0;
 }
 
+/* One Unicorn instance serves every iteration and QEMU keeps its exclusive monitor
+ * from one to the next, while Voland's run() closes the monitor on entry. A CLREX
+ * puts Unicorn in the same starting state, so a store-exclusive here always faces
+ * a closed monitor, as it does in Voland. */
+static void unicorn_close_monitor(Unicorn_Side *side) {
+  const uint32_t clrex = 0xD5033F5Fu;
+  const uint64_t pc = FUZZ_PC;
+  uc_check(uc_mem_write(side->uc, FUZZ_PC, &clrex, sizeof(clrex)), "write clrex");
+  uc_check(uc_ctl_remove_cache(side->uc, FUZZ_PC, FUZZ_PC + INSTRUCTION_BYTES), "remove cache");
+  uc_check(uc_reg_write(side->uc, UC_ARM64_REG_PC, &pc), "write pc");
+  uc_check(uc_emu_start(side->uc, FUZZ_PC, FUZZ_PC + INSTRUCTION_BYTES, 0, 1), "run clrex");
+}
+
 static void unicorn_run(Unicorn_Side *side, const Fuzz_State *pre, Fuzz_Result *out) {
   uc_engine *uc = side->uc;
+  unicorn_close_monitor(side);
   uint64_t values[UC_REGISTER_COUNT];
   void *pointers[UC_REGISTER_COUNT];
   for (uint32_t i = 0; i < GPR_COUNT; i++) values[i] = pre->x[i];
@@ -574,13 +626,16 @@ static void unicorn_run(Unicorn_Side *side, const Fuzz_State *pre, Fuzz_Result *
       out->exit = EXIT_NORMAL;
       if (side->intr_seen) {
         out->exit = side->intr_number == UC_EXCP_SWI ? EXIT_SVC
-                    : side->intr_number == UC_EXCP_BKPT ? EXIT_BRK : EXIT_OTHER;
+                    : side->intr_number == UC_EXCP_BKPT ? EXIT_BRK
+                    : side->intr_number == UC_EXCP_DATA_ABORT ? EXIT_FAULT : EXIT_OTHER;
       }
       break;
     case UC_ERR_READ_UNMAPPED:
     case UC_ERR_WRITE_UNMAPPED:
     case UC_ERR_READ_PROT:
     case UC_ERR_WRITE_PROT:
+    case UC_ERR_READ_UNALIGNED:
+    case UC_ERR_WRITE_UNALIGNED:
       out->exit = EXIT_FAULT;
       break;
     default:
@@ -612,6 +667,49 @@ static void detail_printf(char *buffer, const char *format, ...) {
   va_end(args);
 }
 
+/* The tolerated QEMU differences for the exclusive family (see the header
+ * comment), each accepted only in its exact shape. */
+static bool is_known_exclusive_difference(uint32_t word, const Fuzz_Result *voland,
+                                          const Fuzz_Result *unicorn) {
+  A64_Insn insn;
+  if (!a64_decode(word, &insn)) return false;
+  const A64_Op_Info *info = a64_op_info(insn.op);
+  if (info->family != A64_FAMILY_LDST_EXCL) return false;
+  const bool exclusive = (insn.aux & A64_AUX_EXCL_EXCLUSIVE_MASK) != 0;
+  const bool exclusive_store = exclusive && info->mem_kind == A64_MEM_STORE;
+  const uint64_t address = insn.rn == A64_REGISTER_FIELD_31 ? voland->state.sp : voland->state.x[insn.rn];
+
+  /* True when Unicorn's registers are Voland's, but with the status register set to 1
+   * (the failed store-exclusive a closed monitor gives). */
+  bool others_unchanged = true;
+  for (uint32_t i = 0; i < GPR_COUNT; i++) {
+    const bool is_status = i == insn.rm && insn.rm != A64_REGISTER_FIELD_31;
+    if (voland->state.x[i] != unicorn->state.x[i] && !is_status) others_unchanged = false;
+  }
+
+  /* The -1 marker: Voland fails the store, Unicorn faults trying to do it. */
+  if (exclusive_store && address == ~(uint64_t)0 && voland->exit == EXIT_NORMAL &&
+      unicorn->exit == EXIT_FAULT) {
+    const bool status_set = insn.rm == A64_REGISTER_FIELD_31 || voland->state.x[insn.rm] == 1u;
+    return status_set && others_unchanged && voland->pc == FUZZ_PC + INSTRUCTION_BYTES &&
+           unicorn->pc == FUZZ_PC;
+  }
+
+  /* Alignment: Voland took the fault on a really misaligned address, Unicorn retired it. */
+  if (voland->exit != EXIT_FAULT || unicorn->exit != EXIT_NORMAL) return false;
+  if (unicorn->pc != FUZZ_PC + INSTRUCTION_BYTES) return false;
+  if ((address & (info->mem_bytes * info->mem_count - 1u)) == 0) return false; /* aligned: a real difference */
+  if (!exclusive) return true;                                                  /* LDAR, STLR */
+  if (!exclusive_store) return false;                                           /* a load-exclusive must fault on both */
+  /* A misaligned store-exclusive must match a failed one exactly: status 1, PC on the
+   * next instruction, nothing else changed (Voland's faulting state is the pre-state). */
+  return unicorn->state.x[insn.rm == A64_REGISTER_FIELD_31 ? 0 : insn.rm] ==
+             (insn.rm == A64_REGISTER_FIELD_31 ? voland->state.x[0] : 1u) &&
+         others_unchanged && unicorn->state.sp == voland->state.sp &&
+         unicorn->state.nzcv == voland->state.nzcv &&
+         memcmp(unicorn->state.data, voland->state.data, HARNESS_DATA_BYTES) == 0;
+}
+
 /* Returns true when the two results agree; otherwise describes the first
  * difference in `detail`. Unicorn's result is the reference ("want"). */
 static bool is_dc_zva(uint32_t word) {
@@ -622,6 +720,7 @@ static bool is_dc_zva(uint32_t word) {
 
 static bool results_match(uint32_t word, const Fuzz_Result *voland, const Fuzz_Result *unicorn,
                           char *detail) {
+  if (is_known_exclusive_difference(word, voland, unicorn)) return true;
   if (voland->exit != unicorn->exit) {
     detail_printf(detail, "exit: voland %s, unicorn %s", exit_name(voland->exit),
                   exit_name(unicorn->exit));
