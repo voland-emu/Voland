@@ -30,9 +30,24 @@ typedef struct Fp_Format {
 #define FP32_EXP_BITS 8u
 #define FP64_FRAC_BITS 52u
 #define FP64_EXP_BITS 11u
+#define FP16_FRAC_BITS 10u
+#define FP16_EXP_BITS 5u
 
+static const Fp_Format FP16 = {FP16_FRAC_BITS, FP16_EXP_BITS};
 static const Fp_Format FP32 = {FP32_FRAC_BITS, FP32_EXP_BITS};
 static const Fp_Format FP64 = {FP64_FRAC_BITS, FP64_EXP_BITS};
+
+/* Half precision is only converted to and from (FP-3). In Armv8.0 FPCR.FZ
+ * does not apply to it (FZ16 would, and is Armv8.2), and FPCR.AHP selects
+ * the alternative format, whose largest exponent is an ordinary number:
+ * no infinities, no NaNs. */
+static bool fmt_is_half(const Fp_Format *f) { return f->exp_bits == FP16_EXP_BITS; }
+static bool fmt_alt_half(const Fp_Format *f, const A64_FP_Env *env) {
+  return fmt_is_half(f) && (env->fpcr & A64_FPCR_AHP) != 0;
+}
+static bool fmt_flushes(const Fp_Format *f, const A64_FP_Env *env) {
+  return !fmt_is_half(f) && (env->fpcr & A64_FPCR_FZ) != 0;
+}
 
 static uint64_t fmt_frac_mask(const Fp_Format *f) { return ((uint64_t)1 << f->frac_bits) - 1u; }
 static uint64_t fmt_hidden_bit(const Fp_Format *f) { return (uint64_t)1 << f->frac_bits; }
@@ -172,14 +187,14 @@ static Fp_Value fp_unpack(const Fp_Format *f, uint64_t bits, A64_FP_Env *env) {
   const uint64_t frac = bits & fmt_frac_mask(f);
   if (exp_field == 0) {
     if (frac == 0) return v;
-    if (env->fpcr & A64_FPCR_FZ) {
+    if (fmt_flushes(f, env)) {
       env->flags |= A64_FPSR_IDC;
       return v;
     }
     v.type = FP_FINITE;
     v.sig = frac;
     v.exp = fmt_emin(f) - (int32_t)f->frac_bits;
-  } else if (exp_field == fmt_exp_max_field(f)) {
+  } else if (exp_field == fmt_exp_max_field(f) && !fmt_alt_half(f, env)) {
     v.type = frac == 0 ? FP_INFINITY : ((frac & fmt_quiet_bit(f)) ? FP_QNAN : FP_SNAN);
   } else {
     v.type = FP_FINITE;
@@ -235,12 +250,13 @@ static uint64_t fp_invalid(const Fp_Format *f, A64_FP_Env *env) {
  * sticky bit standing for nonzero bits below it; callers guarantee sig then
  * holds at least frac_bits + 3 significant bits, so it lies below the round
  * bit. Tininess is detected before rounding, as Arm does. */
-static uint64_t fp_round(const Fp_Format *f, bool sign, int32_t exp, U128 sig, A64_FP_Env *env) {
+static uint64_t fp_round_with(const Fp_Format *f, bool sign, int32_t exp, U128 sig, uint32_t rounding,
+                              A64_FP_Env *env) {
   const int32_t emin = fmt_emin(f);
   const int32_t frac_bits = (int32_t)f->frac_bits;
   const int32_t lead = exp + (int32_t)u128_msb(sig);  /* value in [2^lead, 2^(lead+1)) */
 
-  if ((env->fpcr & A64_FPCR_FZ) && lead < emin) {
+  if (fmt_flushes(f, env) && lead < emin) {
     env->flags |= A64_FPSR_UFC;
     return fp_zero(f, sign);
   }
@@ -263,10 +279,11 @@ static uint64_t fp_round(const Fp_Format *f, bool sign, int32_t exp, U128 sig, A
   if (tiny && inexact) env->flags |= A64_FPSR_UFC;
 
   bool round_up = false;
-  switch (fpcr_rmode(env)) {
+  switch (rounding) {
     case A64_FP_RMODE_NEAREST: round_up = half && (rest || (mant & 1u)); break;
     case A64_FP_RMODE_PLUS_INF: round_up = inexact && !sign; break;
     case A64_FP_RMODE_MINUS_INF: round_up = inexact && sign; break;
+    case A64_FP_ROUND_TIES_AWAY: round_up = half; break;
     default: break;  /* toward zero */
   }
   if (round_up) {
@@ -279,9 +296,19 @@ static uint64_t fp_round(const Fp_Format *f, bool sign, int32_t exp, U128 sig, A
     }
   }
 
+  if (fmt_alt_half(f, env)) {
+    /* The alternative format has no infinity: past its largest exponent
+     * the result saturates and the operation is invalid, not inexact. */
+    if (biased > fmt_exp_max_field(f)) {
+      env->flags |= A64_FPSR_IOC;
+      return fp_pack(f, sign, (uint64_t)fmt_exp_max_field(f), fmt_frac_mask(f));
+    }
+    if (inexact) env->flags |= A64_FPSR_IXC;
+    return fp_pack(f, sign, (uint64_t)biased, mant & fmt_frac_mask(f));
+  }
   if (biased >= fmt_exp_max_field(f)) {
-    const uint32_t mode = fpcr_rmode(env);
-    const bool to_infinity = mode == A64_FP_RMODE_NEAREST ||
+    const uint32_t mode = rounding;
+    const bool to_infinity = mode == A64_FP_RMODE_NEAREST || mode == A64_FP_ROUND_TIES_AWAY ||
                              (mode == A64_FP_RMODE_PLUS_INF && !sign) ||
                              (mode == A64_FP_RMODE_MINUS_INF && sign);
     env->flags |= A64_FPSR_OFC | A64_FPSR_IXC;
@@ -289,6 +316,11 @@ static uint64_t fp_round(const Fp_Format *f, bool sign, int32_t exp, U128 sig, A
   }
   if (inexact) env->flags |= A64_FPSR_IXC;
   return fp_pack(f, sign, (uint64_t)biased, mant & fmt_frac_mask(f));
+}
+
+/* FPRound with FPCR's rounding mode. */
+static uint64_t fp_round(const Fp_Format *f, bool sign, int32_t exp, U128 sig, A64_FP_Env *env) {
+  return fp_round_with(f, sign, exp, sig, fpcr_rmode(env), env);
 }
 
 /* An exact zero result of a sum: +0, or -0 when rounding toward minus
@@ -548,6 +580,148 @@ static uint32_t fp_compare(const Fp_Format *f, uint64_t op1, uint64_t op2, bool 
 }
 
 /* ------------------------------------------------------------------ */
+/* Conversions (FP-3).                                                 */
+/* ------------------------------------------------------------------ */
+
+/* FPConvertNaN: quiet, with the payload below the quiet bit kept left-
+ * aligned (truncated when narrowing, zero-filled when widening). */
+static uint64_t fp_convert_nan(const Fp_Format *to, const Fp_Format *from, uint64_t bits) {
+  const bool sign = ((bits >> fmt_sign_shift(from)) & 1u) != 0;
+  uint64_t payload = bits & (fmt_quiet_bit(from) - 1u);
+  if (to->frac_bits > from->frac_bits) {
+    payload <<= to->frac_bits - from->frac_bits;
+  } else {
+    payload >>= from->frac_bits - to->frac_bits;
+  }
+  return fp_pack(to, sign, (uint64_t)fmt_exp_max_field(to), fmt_quiet_bit(to) | payload);
+}
+
+/* FPConvert, rounding with FPCR. */
+static uint64_t fp_convert(const Fp_Format *to, const Fp_Format *from, uint64_t op, A64_FP_Env *env) {
+  const Fp_Value v = fp_unpack(from, op, env);
+  const bool alt = fmt_alt_half(to, env);
+  if (fp_is_nan(v.type)) {
+    if (v.type == FP_SNAN || alt) env->flags |= A64_FPSR_IOC;
+    if (alt) return fp_zero(to, v.sign);
+    return (env->fpcr & A64_FPCR_DN) ? fp_default_nan(to) : fp_convert_nan(to, from, op);
+  }
+  if (v.type == FP_INFINITY) {
+    if (!alt) return fp_infinity(to, v.sign);
+    env->flags |= A64_FPSR_IOC;
+    return fp_pack(to, v.sign, (uint64_t)fmt_exp_max_field(to), fmt_frac_mask(to));
+  }
+  if (v.type == FP_ZERO) return fp_zero(to, v.sign);
+  return fp_round(to, v.sign, v.exp, u128_from(v.sig), env);
+}
+
+/* The magnitude of a finite value rounded to an integer, by a rounding of
+ * the signed value (FPRoundInt, FPToFixed: RoundDown, then an increment).
+ * `scale` multiplies by 2^scale first. *inexact reports a discarded
+ * fraction; *overflow a magnitude of 2^64 or more. */
+#define FP_INT_MAGNITUDE_BITS 64
+
+static uint64_t fp_round_magnitude(const Fp_Value *v, int32_t scale, uint32_t rounding, bool *inexact,
+                                   bool *overflow) {
+  *inexact = false;
+  *overflow = false;
+  if (v->type != FP_FINITE) return 0;
+  const int32_t exp = v->exp + scale;
+  if (exp >= 0) {
+    if (exp + (int32_t)u64_msb(v->sig) >= FP_INT_MAGNITUDE_BITS) {
+      *overflow = true;
+      return 0;
+    }
+    return v->sig << exp;
+  }
+  const U128 sig = u128_from(v->sig);
+  const uint32_t drop = (uint32_t)-exp;
+  uint64_t magnitude = u128_shr(sig, drop).lo;
+  const bool half = u128_bit(sig, drop - 1u);
+  const bool rest = u128_low_bits_nonzero(sig, drop - 1u);
+  *inexact = half || rest;
+  bool round_up = false;
+  switch (rounding) {
+    case A64_FP_RMODE_NEAREST: round_up = half && (rest || (magnitude & 1u)); break;
+    case A64_FP_ROUND_TIES_AWAY: round_up = half; break;
+    case A64_FP_RMODE_PLUS_INF: round_up = *inexact && !v->sign; break;
+    case A64_FP_RMODE_MINUS_INF: round_up = *inexact && v->sign; break;
+    default: break;  /* toward zero */
+  }
+  if (round_up) {
+    magnitude++;
+    if (magnitude == 0) *overflow = true;
+  }
+  return magnitude;
+}
+
+/* FPRoundInt. A zero result keeps the operand's sign. */
+static uint64_t fp_round_int(const Fp_Format *f, uint64_t op, uint32_t rounding, bool exact,
+                             A64_FP_Env *env) {
+  const Fp_Value v = fp_unpack(f, op, env);
+  if (fp_is_nan(v.type)) return fp_process_nan(f, v.type, op, env);
+  if (v.type == FP_INFINITY) return fp_infinity(f, v.sign);
+  if (v.type == FP_ZERO) return fp_zero(f, v.sign);
+  if (v.exp >= 0) return op;  /* already an integer */
+  bool inexact, overflow;
+  const uint64_t magnitude = fp_round_magnitude(&v, 0, rounding, &inexact, &overflow);
+  if (inexact && exact) env->flags |= A64_FPSR_IXC;
+  if (magnitude == 0) return fp_zero(f, v.sign);
+  A64_FP_Env exact_env = {env->fpcr, 0};  /* an integer this small is exact */
+  return fp_round_with(f, v.sign, 0, u128_from(magnitude), A64_FP_RMODE_ZERO, &exact_env);
+}
+
+/* FPToFixed: saturating; NaN converts to 0. Overflow raises IOC instead of
+ * IXC. The result is the int_bits-wide two's complement pattern. */
+static uint64_t fp_to_fixed(const Fp_Format *f, uint64_t op, uint32_t fbits, uint32_t int_bits,
+                            bool is_unsigned, uint32_t rounding, A64_FP_Env *env) {
+  const Fp_Value v = fp_unpack(f, op, env);
+  const uint64_t width_mask = int_bits >= U64_BITS ? ~(uint64_t)0 : (((uint64_t)1 << int_bits) - 1u);
+  if (fp_is_nan(v.type)) {
+    env->flags |= A64_FPSR_IOC;
+    return 0;
+  }
+  bool inexact, overflow;
+  uint64_t magnitude = fp_round_magnitude(&v, (int32_t)fbits, rounding, &inexact, &overflow);
+  if (v.type == FP_INFINITY) overflow = true;
+
+  /* Saturation bounds as magnitudes: unsigned [0, 2^N - 1], signed
+   * [-2^(N-1), 2^(N-1) - 1]. */
+  const uint64_t positive_limit = is_unsigned ? width_mask : (width_mask >> 1);
+  const uint64_t negative_limit = is_unsigned ? 0 : (width_mask >> 1) + 1u;
+  uint64_t result;
+  if (!v.sign) {
+    if (overflow || magnitude > positive_limit) {
+      overflow = true;
+      magnitude = positive_limit;
+    }
+    result = magnitude;
+  } else {
+    if (overflow || magnitude > negative_limit) {
+      overflow = true;
+      magnitude = negative_limit;
+    }
+    result = (uint64_t)0 - magnitude;
+  }
+  if (overflow) {
+    env->flags |= A64_FPSR_IOC;
+  } else if (inexact) {
+    env->flags |= A64_FPSR_IXC;
+  }
+  return result & width_mask;
+}
+
+/* FixedToFP, rounding with FPCR. A zero converts to +0. */
+static uint64_t fp_from_fixed(const Fp_Format *f, uint64_t value, uint32_t fbits, uint32_t int_bits,
+                              bool is_unsigned, A64_FP_Env *env) {
+  const uint64_t width_mask = int_bits >= U64_BITS ? ~(uint64_t)0 : (((uint64_t)1 << int_bits) - 1u);
+  value &= width_mask;
+  const bool sign = !is_unsigned && ((value >> (int_bits - 1u)) & 1u) != 0;
+  const uint64_t magnitude = sign ? (((uint64_t)0 - value) & width_mask) : value;
+  if (magnitude == 0) return fp_zero(f, false);
+  return fp_round(f, sign, -(int32_t)fbits, u128_from(magnitude), env);
+}
+
+/* ------------------------------------------------------------------ */
 /* Public entry points.                                                */
 /* ------------------------------------------------------------------ */
 
@@ -581,4 +755,36 @@ uint64_t a64_fp64_muladd(uint64_t addend, uint64_t a, uint64_t b, A64_FP_Env *en
 }
 uint32_t a64_fp64_compare(uint64_t a, uint64_t b, bool signal_all_nans, A64_FP_Env *env) {
   return fp_compare(&FP64, a, b, signal_all_nans, env);
+}
+
+uint32_t a64_fp16_to_fp32(uint16_t a, A64_FP_Env *env) { return (uint32_t)fp_convert(&FP32, &FP16, a, env); }
+uint64_t a64_fp16_to_fp64(uint16_t a, A64_FP_Env *env) { return fp_convert(&FP64, &FP16, a, env); }
+uint16_t a64_fp32_to_fp16(uint32_t a, A64_FP_Env *env) { return (uint16_t)fp_convert(&FP16, &FP32, a, env); }
+uint64_t a64_fp32_to_fp64(uint32_t a, A64_FP_Env *env) { return fp_convert(&FP64, &FP32, a, env); }
+uint16_t a64_fp64_to_fp16(uint64_t a, A64_FP_Env *env) { return (uint16_t)fp_convert(&FP16, &FP64, a, env); }
+uint32_t a64_fp64_to_fp32(uint64_t a, A64_FP_Env *env) { return (uint32_t)fp_convert(&FP32, &FP64, a, env); }
+
+uint32_t a64_fp32_round_int(uint32_t a, uint32_t rounding, bool exact, A64_FP_Env *env) {
+  return (uint32_t)fp_round_int(&FP32, a, rounding, exact, env);
+}
+uint64_t a64_fp64_round_int(uint64_t a, uint32_t rounding, bool exact, A64_FP_Env *env) {
+  return fp_round_int(&FP64, a, rounding, exact, env);
+}
+
+uint64_t a64_fp32_to_fixed(uint32_t a, uint32_t fbits, uint32_t int_bits, bool is_unsigned,
+                           uint32_t rounding, A64_FP_Env *env) {
+  return fp_to_fixed(&FP32, a, fbits, int_bits, is_unsigned, rounding, env);
+}
+uint64_t a64_fp64_to_fixed(uint64_t a, uint32_t fbits, uint32_t int_bits, bool is_unsigned,
+                           uint32_t rounding, A64_FP_Env *env) {
+  return fp_to_fixed(&FP64, a, fbits, int_bits, is_unsigned, rounding, env);
+}
+
+uint32_t a64_fixed_to_fp32(uint64_t value, uint32_t fbits, uint32_t int_bits, bool is_unsigned,
+                           A64_FP_Env *env) {
+  return (uint32_t)fp_from_fixed(&FP32, value, fbits, int_bits, is_unsigned, env);
+}
+uint64_t a64_fixed_to_fp64(uint64_t value, uint32_t fbits, uint32_t int_bits, bool is_unsigned,
+                           A64_FP_Env *env) {
+  return fp_from_fixed(&FP64, value, fbits, int_bits, is_unsigned, env);
 }
