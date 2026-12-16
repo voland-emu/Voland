@@ -49,7 +49,11 @@
  *     section 9): QEMU sets them, Voland never does. They are compared only
  *     after MSR FPSR; otherwise Voland must leave them as they were.
  *   - V registers are seeded with FP edge values (gen_fp_low_half) so the
- *     arithmetic meets NaNs, infinities, denormals and exact halfway sums.
+ *     arithmetic meets NaNs, infinities, denormals and exact halfway sums,
+ *     and the conversions meet half-precision edges, exact halves and the
+ *     integer range limits (2^31, 2^32, 2^63, 2^64 and their neighbours).
+ *     General registers include integers that round exactly halfway when
+ *     converted to binary32 or binary64 (gen_tie_integer).
  *   - Four Unicorn differences are tolerated, in results_match. A faulting
  *     DC ZVA leaves Unicorn's PC on the next instruction; Voland's PC is
  *     checked against the architecture (the DC ZVA itself). QEMU checks the
@@ -242,6 +246,10 @@ static bool form_is_modelled(uint16_t op) {
     case A64_FAMILY_FP_CMP:
     case A64_FAMILY_FP_CCMP:
     case A64_FAMILY_FP_CSEL:
+    case A64_FAMILY_FP_CVT_PREC:
+    case A64_FAMILY_FP_ROUND_INT:
+    case A64_FAMILY_FP_TO_INT:
+    case A64_FAMILY_FP_FROM_INT:
       return true;
     case A64_FAMILY_WAIT:
       /* YIELD is a hint; WFE and WFI halt a Unicorn CPU with no wake-up. */
@@ -332,6 +340,20 @@ static uint64_t data_pointer(Rng *r) {
   return HARNESS_DATA_BASE + 16u + rng_below(r, HARNESS_DATA_BYTES - 32u);
 }
 
+/* An integer that SCVTF/UCVTF round exactly halfway: a leading one, the
+ * significand's bits, a one just below them and zeros (25 significant bits
+ * for binary32, 54 for binary64), shifted anywhere and of either sign. */
+#define TIE_BITS_SINGLE 25u
+#define TIE_BITS_DOUBLE 54u
+
+static uint64_t gen_tie_integer(Rng *r) {
+  const uint32_t bits = rng_below(r, 2) ? TIE_BITS_SINGLE : TIE_BITS_DOUBLE;
+  const uint64_t body = rng_next(r) & (((uint64_t)1 << (bits - 1u)) - 1u) & ~(uint64_t)1;
+  const uint64_t odd = ((uint64_t)1 << (bits - 1u)) | body | 1u;
+  const uint64_t value = odd << rng_below(r, 64u - bits + 1u);
+  return rng_below(r, 2) ? (uint64_t)0 - value : value;
+}
+
 /* Values that make loads, stores and address arithmetic interesting: mostly
  * pointers into the mapped windows (so accesses succeed), their edges (so
  * they fault or straddle), small numbers, and the usual integer boundaries. */
@@ -346,9 +368,11 @@ static uint64_t gen_register_value(Rng *r) {
                                      0x000000007FFFFFFFull,
                                      0xFFFFFFFF80000000ull,
                                      0x00000000FFFF0000ull};
-  switch (rng_below(r, 24)) {
+  switch (rng_below(r, 26)) {
     case 0: case 1: case 2: case 3: case 4: case 5: case 6: case 7:
       return data_pointer(r);
+    case 24: case 25:
+      return gen_tie_integer(r);
     case 8:
       return data_pointer(r) & ~(uint64_t)0xF;
     case 9: {  /* around either end of the data window */
@@ -377,14 +401,27 @@ static uint64_t gen_register_value(Rng *r) {
  * small exponent spread (so sums cancel and products neither overflow nor
  * underflow). Used as a binary64 value or as two binary32 values. */
 #define FP_SHORT_FRACTION 0x7u
+#define FP_QUARTERS 4.0f
+#define FP_QUARTERS_MASK 0xFFFFu /* up to 16383.75 */
 
 static uint32_t gen_fp32(Rng *r) {
   static const uint32_t special[] = {
       0x00000000u, 0x80000000u, 0x7F800000u, 0xFF800000u, 0x7FC00000u, 0xFFC00001u, 0x7F800001u,
       0xFFA00000u, 0x00000001u, 0x807FFFFFu, 0x00800000u, 0x7F7FFFFFu, 0xFF7FFFFFu, 0x3F800000u,
-      0xBF800000u, 0x3F7FFFFFu, 0x3F800001u, 0x40000000u, 0x00400000u};
+      0xBF800000u, 0x3F7FFFFFu, 0x3F800001u, 0x40000000u, 0x00400000u,
+      /* integer range limits: 2^31, 2^32, 2^63, 2^64, one ulp either side */
+      0x4F000000u, 0x4EFFFFFFu, 0x4F000001u, 0x4F800000u, 0x4F7FFFFFu, 0x5F000000u, 0x5EFFFFFFu,
+      0x5F800000u, 0x5F7FFFFFu, 0xCF000000u, 0xCF000001u, 0xDF000000u, 0xDF000001u,
+      /* the half-precision range: 65504, 65520, 2^-24, 2^-25 */
+      0x477FE000u, 0x477FF000u, 0x33800000u, 0x33000000u};
   const uint32_t sign = (uint32_t)rng_below(r, 2) << 31;
-  switch (rng_below(r, 5)) {
+  switch (rng_below(r, 6)) {
+    case 4: { /* an exact quarter: rounding to integral meets ties */
+      const float value = (float)(int32_t)(rng_next(r) & FP_QUARTERS_MASK) / FP_QUARTERS;
+      uint32_t bits;
+      memcpy(&bits, &value, sizeof(bits));
+      return sign | bits;
+    }
     case 0: return special[rng_below(r, ARRAY_COUNT(special))];
     case 1: return sign | ((uint32_t)(0x7Cu + rng_below(r, 8)) << 23) | ((uint32_t)rng_next(r) & 0x7FFFFFu);
     case 3: /* few low fraction bits: sums of these round exactly halfway */
@@ -400,9 +437,23 @@ static uint64_t gen_fp64(Rng *r) {
       0x7FF8000000000000ull, 0xFFF8000000000001ull, 0x7FF0000000000001ull, 0xFFF4000000000000ull,
       0x0000000000000001ull, 0x800FFFFFFFFFFFFFull, 0x0010000000000000ull, 0x7FEFFFFFFFFFFFFFull,
       0xFFEFFFFFFFFFFFFFull, 0x3FF0000000000000ull, 0xBFF0000000000000ull, 0x3FEFFFFFFFFFFFFFull,
-      0x3FF0000000000001ull, 0x4000000000000000ull, 0x0008000000000000ull};
+      0x3FF0000000000001ull, 0x4000000000000000ull, 0x0008000000000000ull,
+      /* integer range limits, and 2^31 - 0.5, 2^32 - 0.5 */
+      0x41E0000000000000ull, 0x41DFFFFFFFC00000ull, 0x41DFFFFFFFE00000ull, 0x41E0000000100000ull,
+      0x41F0000000000000ull, 0x41EFFFFFFFE00000ull, 0x41EFFFFFFFF00000ull, 0x43E0000000000000ull,
+      0x43DFFFFFFFFFFFFFull, 0x43F0000000000000ull, 0x43EFFFFFFFFFFFFFull, 0xC1E0000000000000ull,
+      0xC1E0000000200000ull, 0xC3E0000000000000ull, 0xC3E0000000000001ull,
+      /* binary32 and binary16 edges, for FCVT */
+      0x47EFFFFFE0000000ull, 0x47EFFFFFF0000000ull, 0x380FFFFFF0000000ull, 0x40EFFC0000000000ull,
+      0x40EFFE0000000000ull, 0x3E70000000000000ull, 0x3E60000000000000ull};
   const uint64_t sign = (uint64_t)rng_below(r, 2) << 63;
-  switch (rng_below(r, 5)) {
+  switch (rng_below(r, 6)) {
+    case 4: {
+      const double value = (double)(int64_t)(rng_next(r) & FP_QUARTERS_MASK) / FP_QUARTERS;
+      uint64_t bits;
+      memcpy(&bits, &value, sizeof(bits));
+      return sign | bits;
+    }
     case 0: return special[rng_below(r, ARRAY_COUNT(special))];
     case 1: return sign | ((0x3FCull + rng_below(r, 8)) << 52) | (rng_next(r) & 0xFFFFFFFFFFFFFull);
     case 3: return sign | ((0x3FCull + rng_below(r, 8)) << 52) | (rng_next(r) & FP_SHORT_FRACTION);
@@ -411,10 +462,23 @@ static uint64_t gen_fp64(Rng *r) {
   }
 }
 
+/* Half-precision operands for FCVT: zeros, infinities, NaNs, denormals,
+ * the extremes (0x7FFF is 131008 under AHP), values around 1, or random. */
+#define FP16_MASK 0xFFFFu
+
+static uint16_t gen_fp16(Rng *r) {
+  static const uint16_t special[] = {0x0000u, 0x8000u, 0x7C00u, 0xFC00u, 0x7E00u, 0xFE01u, 0x7C01u, 0x7D00u,
+                                     0x0001u, 0x83FFu, 0x0400u, 0x7BFFu, 0xFBFFu, 0x7FFFu, 0x3C00u, 0xBC00u,
+                                     0x3BFFu, 0x3800u, 0x4100u};
+  if (rng_below(r, 2)) return special[rng_below(r, ARRAY_COUNT(special))];
+  return (uint16_t)rng_next(r);
+}
+
 static uint64_t gen_fp_low_half(Rng *r) {
-  switch (rng_below(r, 3)) {
+  switch (rng_below(r, 4)) {
     case 0: return gen_fp64(r);
     case 1: return ((uint64_t)gen_fp32(r) << 32) | gen_fp32(r);
+    case 2: return (rng_next(r) & ~(uint64_t)FP16_MASK) | gen_fp16(r);
     default: return rng_next(r);
   }
 }
