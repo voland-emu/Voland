@@ -104,7 +104,7 @@ typedef struct A64_Op_Info {
   uint8_t mem_kind;          /* A64_Mem_Kind */
   uint8_t mem_bytes;         /* bytes per element (16 for a Q register) */
   uint8_t mem_count;         /* 1, or 2 for load/store pair */
-  uint8_t fp_mode_dependent; /* result depends on FPCR mode bits (J4.5); none decoded yet */
+  uint8_t fp_mode_dependent; /* result depends on FPCR's RMode, FZ or DN (J4.5) */
   uint8_t jit_tier;          /* 0 = interpreter only; 1 = translated by tier 1; ... (J4.6) */
   uint8_t vec_reads;         /* A64_VEC_* of the fields read */
   uint8_t vec_writes;        /* A64_VEC_* of the fields written */
@@ -273,6 +273,44 @@ typedef struct A64_Op_Info {
  *   FP_MOV_IMM                      imm is the expanded bit pattern (a64_vfp_expand_imm)
  *   FP_MOV_TO_GPR, FP_MOV_FROM_GPR  [0] the upper half, Vn.D[1]
  *   FP_MOV_REG                      no aux */
+
+/* Scalar FP data processing (FP-2). Precision is A64_Op_Info.datasize (32
+ * or 64). Every form computes through core/cpu/a64/fp.h.
+ *   FP_ARITH1 [1:0] operation (A64_FP1_*: the encoding's opcode field)
+ *   FP_ARITH2 [3:0] operation (A64_FP2_*: the encoding's opcode field)
+ *   FP_FMA    [0] negate the product operand (FMSUB, FNMADD),
+ *             [1] negate the addend (FNMADD, FNMSUB); ra is the addend
+ *   FP_CMP    [0] signal on quiet NaNs too (FCMPE), [1] compare with +0.0 (rm unused)
+ *   FP_CCMP   [3:0] nzcv, [7:4] cond (as COND_COMPARE), [8] signal on quiet NaNs (FCCMPE)
+ *   FP_CSEL   [3:0] cond */
+#define A64_AUX_FP1_OP_MASK 0x3u
+#define A64_FP1_ABS 1u
+#define A64_FP1_NEG 2u
+#define A64_FP1_SQRT 3u
+
+#define A64_AUX_FP2_OP_MASK 0xFu
+#define A64_FP2_MUL 0u
+#define A64_FP2_DIV 1u
+#define A64_FP2_ADD 2u
+#define A64_FP2_SUB 3u
+#define A64_FP2_MAX 4u
+#define A64_FP2_MIN 5u
+#define A64_FP2_MAXNM 6u
+#define A64_FP2_MINNM 7u
+#define A64_FP2_NMUL 8u
+
+#define A64_AUX_FMA_NEGATE_ADDEND_POS 1u
+#define A64_AUX_FP_FMA(negate_product, negate_addend) \
+  ((uint32_t)(negate_product) | ((uint32_t)(negate_addend) << A64_AUX_FMA_NEGATE_ADDEND_POS))
+
+#define A64_AUX_FCMP_WITH_ZERO_POS 1u
+#define A64_AUX_FP_CMP(signal, with_zero) \
+  ((uint32_t)(signal) | ((uint32_t)(with_zero) << A64_AUX_FCMP_WITH_ZERO_POS))
+
+#define A64_AUX_FCCMP_SIGNAL_POS 8u
+#define A64_AUX_FP_CCMP(signal, cond, nzcv) \
+  ((uint32_t)(nzcv) | ((uint32_t)(cond) << A64_AUX_CMP_COND_POS) | \
+   ((uint32_t)(signal) << A64_AUX_FCCMP_SIGNAL_POS))
 
 /* SVC, BRK: aux is the 16-bit immediate. HINT: aux is CRm:op2 (7 bits).
  * BARRIER: aux is CRm. MRS, MSR: imm is the system register's encoding
