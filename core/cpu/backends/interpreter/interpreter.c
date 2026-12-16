@@ -25,8 +25,11 @@
  *     the register. SIMD&FP loads and stores need no alignment; a pair moves
  *     as one access, so a fault changes nothing.
  *
+ * Scalar FP arithmetic and compares (FP-2) run on the soft-float library
+ * (cpu/a64/fp.h); FPSR's cumulative exception bits are never set.
+ *
  * Not implemented yet, so they exit through the undefined-instruction path:
- * FP arithmetic, compares and conversions, vector (SIMD) instructions and the
+ * FP conversions and FRINT* (FP-3), vector (SIMD) instructions and the
  * crypto extensions. Each is a follow-up on the Phase 2 list
  * (docs/DESIGN.md section 25). The ARMv8.1 LSE atomics are undefined on the
  * Cortex-A57 and stay that way.
@@ -40,6 +43,7 @@
 #include "common/virtual_time.h"
 #include "cpu/a64/decode_support.h"
 #include "cpu/a64/decoder.h"
+#include "cpu/a64/fp.h"
 
 #define BITS_32 32u
 #define BITS_64 64u
@@ -885,6 +889,124 @@ static Outcome exec_fp_mov_from_gpr(InterpreterState *s, const A64_Insn *insn, c
   return retire_sequential(s);
 }
 
+/* ---- Scalar FP arithmetic (FP-2) ----
+ * Every operation goes through the soft-float library (cpu/a64/fp.h) with
+ * FPCR's RMode, FZ and DN. The cumulative exception flags it raises are
+ * discarded: neither backend updates FPSR's IOC..IDC (DESIGN.md section 9,
+ * WASM_JIT.md J7.8). Operands are read before Vd is written, so Vd may
+ * alias any source. */
+
+#define FP_DOUBLE_BITS 64u
+
+static inline uint64_t read_fp_scalar(const InterpreterState *s, uint8_t field, uint32_t datasize) {
+  return read_vec_u64(s, field, 0) & width_mask(datasize);
+}
+
+static inline void write_fp_scalar(InterpreterState *s, uint8_t field, uint64_t value, uint32_t datasize) {
+  write_vec_scalar(s, field, &value, datasize / BITS_PER_BYTE);
+}
+
+static inline uint64_t fp_sign_bit(uint32_t datasize) { return (uint64_t)1 << (datasize - 1u); }
+
+static Outcome exec_fp_arith1(InterpreterState *s, const A64_Insn *insn, const A64_Op_Info *info) {
+  const uint32_t datasize = info->datasize;
+  const uint64_t operand = read_fp_scalar(s, insn->rn, datasize);
+  A64_FP_Env env = {s->fpcr, 0};
+  uint64_t result;
+  switch (insn->aux & A64_AUX_FP1_OP_MASK) {
+    case A64_FP1_ABS: result = operand & ~fp_sign_bit(datasize); break;
+    case A64_FP1_NEG: result = operand ^ fp_sign_bit(datasize); break;
+    default:
+      result = datasize == FP_DOUBLE_BITS ? a64_fp64_sqrt(operand, &env)
+                                          : a64_fp32_sqrt((uint32_t)operand, &env);
+      break;
+  }
+  write_fp_scalar(s, insn->rd, result, datasize);
+  return retire_sequential(s);
+}
+
+static uint64_t fp_binary(uint32_t op, bool dbl, uint64_t a, uint64_t b, A64_FP_Env *env) {
+  const uint32_t x = (uint32_t)a, y = (uint32_t)b;
+  switch (op) {
+    case A64_FP2_MUL:
+    case A64_FP2_NMUL: return dbl ? a64_fp64_mul(a, b, env) : a64_fp32_mul(x, y, env);
+    case A64_FP2_DIV: return dbl ? a64_fp64_div(a, b, env) : a64_fp32_div(x, y, env);
+    case A64_FP2_ADD: return dbl ? a64_fp64_add(a, b, env) : a64_fp32_add(x, y, env);
+    case A64_FP2_SUB: return dbl ? a64_fp64_sub(a, b, env) : a64_fp32_sub(x, y, env);
+    case A64_FP2_MAX: return dbl ? a64_fp64_max(a, b, env) : a64_fp32_max(x, y, env);
+    case A64_FP2_MIN: return dbl ? a64_fp64_min(a, b, env) : a64_fp32_min(x, y, env);
+    case A64_FP2_MAXNM: return dbl ? a64_fp64_maxnum(a, b, env) : a64_fp32_maxnum(x, y, env);
+    default: return dbl ? a64_fp64_minnum(a, b, env) : a64_fp32_minnum(x, y, env);
+  }
+}
+
+static Outcome exec_fp_arith2(InterpreterState *s, const A64_Insn *insn, const A64_Op_Info *info) {
+  const uint32_t datasize = info->datasize;
+  const uint32_t op = insn->aux & A64_AUX_FP2_OP_MASK;
+  const uint64_t a = read_fp_scalar(s, insn->rn, datasize);
+  const uint64_t b = read_fp_scalar(s, insn->rm, datasize);
+  A64_FP_Env env = {s->fpcr, 0};
+  uint64_t result = fp_binary(op, datasize == FP_DOUBLE_BITS, a, b, &env);
+  if (op == A64_FP2_NMUL) result ^= fp_sign_bit(datasize); /* FPNeg of the rounded product, NaNs too */
+  write_fp_scalar(s, insn->rd, result, datasize);
+  return retire_sequential(s);
+}
+
+/* The negations are FPNeg on the operands before FPMulAdd, so a NaN operand
+ * propagates with its sign flipped. */
+static Outcome exec_fp_fma(InterpreterState *s, const A64_Insn *insn, const A64_Op_Info *info) {
+  const uint32_t datasize = info->datasize;
+  uint64_t n = read_fp_scalar(s, insn->rn, datasize);
+  const uint64_t m = read_fp_scalar(s, insn->rm, datasize);
+  uint64_t addend = read_fp_scalar(s, insn->ra, datasize);
+  if (insn->aux & A64_AUX_BIT0) n ^= fp_sign_bit(datasize);
+  if (A64_AUX_FIELD(insn->aux, A64_AUX_FMA_NEGATE_ADDEND_POS, A64_AUX_BIT0)) addend ^= fp_sign_bit(datasize);
+  A64_FP_Env env = {s->fpcr, 0};
+  const uint64_t result = datasize == FP_DOUBLE_BITS
+                              ? a64_fp64_muladd(addend, n, m, &env)
+                              : a64_fp32_muladd((uint32_t)addend, (uint32_t)n, (uint32_t)m, &env);
+  write_fp_scalar(s, insn->rd, result, datasize);
+  return retire_sequential(s);
+}
+
+static uint32_t fp_compare_nzcv(const InterpreterState *s, uint64_t a, uint64_t b, bool signal,
+                                uint32_t datasize) {
+  A64_FP_Env env = {s->fpcr, 0};
+  const uint32_t word = datasize == FP_DOUBLE_BITS
+                            ? a64_fp64_compare(a, b, signal, &env)
+                            : a64_fp32_compare((uint32_t)a, (uint32_t)b, signal, &env);
+  return word >> A64_FP_NZCV_SHIFT;
+}
+
+static Outcome exec_fp_cmp(InterpreterState *s, const A64_Insn *insn, const A64_Op_Info *info) {
+  const uint32_t datasize = info->datasize;
+  const bool with_zero = A64_AUX_FIELD(insn->aux, A64_AUX_FCMP_WITH_ZERO_POS, A64_AUX_BIT0) != 0;
+  const uint64_t a = read_fp_scalar(s, insn->rn, datasize);
+  const uint64_t b = with_zero ? 0u : read_fp_scalar(s, insn->rm, datasize);
+  set_nzcv(s, fp_compare_nzcv(s, a, b, (insn->aux & A64_AUX_BIT0) != 0, datasize));
+  return retire_sequential(s);
+}
+
+static Outcome exec_fp_ccmp(InterpreterState *s, const A64_Insn *insn, const A64_Op_Info *info) {
+  const uint32_t datasize = info->datasize;
+  const uint32_t cond = A64_AUX_FIELD(insn->aux, A64_AUX_CMP_COND_POS, A64_AUX_COND_MASK);
+  if (condition_holds(cond, get_nzcv(s))) {
+    const bool signal = A64_AUX_FIELD(insn->aux, A64_AUX_FCCMP_SIGNAL_POS, A64_AUX_BIT0) != 0;
+    set_nzcv(s, fp_compare_nzcv(s, read_fp_scalar(s, insn->rn, datasize),
+                                read_fp_scalar(s, insn->rm, datasize), signal, datasize));
+  } else {
+    set_nzcv(s, insn->aux & A64_AUX_CMP_NZCV_MASK);
+  }
+  return retire_sequential(s);
+}
+
+static Outcome exec_fp_csel(InterpreterState *s, const A64_Insn *insn, const A64_Op_Info *info) {
+  const uint32_t datasize = info->datasize;
+  const bool take_n = condition_holds(insn->aux & A64_AUX_COND_MASK, get_nzcv(s));
+  write_fp_scalar(s, insn->rd, read_fp_scalar(s, take_n ? insn->rn : insn->rm, datasize), datasize);
+  return retire_sequential(s);
+}
+
 /* ---- System ---- */
 
 static bool sysreg_read(const InterpreterState *s, uint32_t encoding, uint64_t *value) {
@@ -907,8 +1029,9 @@ static bool sysreg_write(InterpreterState *s, uint32_t encoding, uint64_t value)
   switch (encoding) {
     case CPU_SYSREG_TPIDR_EL0: s->tpidr_el0 = value; return true;
     case CPU_SYSREG_NZCV: set_nzcv(s, (uint32_t)(value >> CPU_PSTATE_NZCV_SHIFT) & 0xFu); return true;
-    case CPU_SYSREG_FPCR: s->fpcr = (uint32_t)value; return true; /* bits 63:32 are RES0 */
-    case CPU_SYSREG_FPSR: s->fpsr = (uint32_t)value; return true;
+    /* Unimplemented bits, 63:32 included, read as zero (fp.h). */
+    case CPU_SYSREG_FPCR: s->fpcr = (uint32_t)value & A64_FPCR_WRITE_MASK; return true;
+    case CPU_SYSREG_FPSR: s->fpsr = (uint32_t)value & A64_FPSR_WRITE_MASK; return true;
     default: return false; /* read-only at EL0, or not implemented */
   }
 }
@@ -1000,6 +1123,12 @@ static Outcome execute_one(InterpreterState *s) {
     case A64_FAMILY_FP_MOV_IMM: return exec_fp_mov_imm(s, &insn, info);
     case A64_FAMILY_FP_MOV_TO_GPR: return exec_fp_mov_to_gpr(s, &insn, info);
     case A64_FAMILY_FP_MOV_FROM_GPR: return exec_fp_mov_from_gpr(s, &insn, info);
+    case A64_FAMILY_FP_ARITH1: return exec_fp_arith1(s, &insn, info);
+    case A64_FAMILY_FP_ARITH2: return exec_fp_arith2(s, &insn, info);
+    case A64_FAMILY_FP_FMA: return exec_fp_fma(s, &insn, info);
+    case A64_FAMILY_FP_CMP: return exec_fp_cmp(s, &insn, info);
+    case A64_FAMILY_FP_CCMP: return exec_fp_ccmp(s, &insn, info);
+    case A64_FAMILY_FP_CSEL: return exec_fp_csel(s, &insn, info);
 
     case A64_FAMILY_SYSREG_READ: return exec_sysreg_read(s, &insn, word);
     case A64_FAMILY_SYSREG_WRITE: return exec_sysreg_write(s, &insn, word);

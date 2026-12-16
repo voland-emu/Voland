@@ -366,6 +366,52 @@ const A64_Op_Info A64_OP_INFO[A64_OP_COUNT] = {
   [A64_OP_FMOV_FROM_GPR_W_S] = {.family = A64_FAMILY_FP_MOV_FROM_GPR, .kind = A64_KIND_SEQ, .datasize = 32, .gpr_reads = A64_GPR_RN, .gpr_writes = 0, .sp_operands = 0, .implicit_writes = 0, .flags_read = 0, .flags_written = 0, .mem_kind = A64_MEM_NONE, .mem_bytes = 0, .mem_count = 0, .fp_mode_dependent = 0, .jit_tier = 0, .vec_reads = 0, .vec_writes = A64_VEC_RD},
   [A64_OP_FMOV_FROM_GPR_X_D] = {.family = A64_FAMILY_FP_MOV_FROM_GPR, .kind = A64_KIND_SEQ, .datasize = 64, .gpr_reads = A64_GPR_RN, .gpr_writes = 0, .sp_operands = 0, .implicit_writes = 0, .flags_read = 0, .flags_written = 0, .mem_kind = A64_MEM_NONE, .mem_bytes = 0, .mem_count = 0, .fp_mode_dependent = 0, .jit_tier = 0, .vec_reads = 0, .vec_writes = A64_VEC_RD},
   [A64_OP_FMOV_FROM_GPR_X_D1] = {.family = A64_FAMILY_FP_MOV_FROM_GPR, .kind = A64_KIND_SEQ, .datasize = 64, .gpr_reads = A64_GPR_RN, .gpr_writes = 0, .sp_operands = 0, .implicit_writes = 0, .flags_read = 0, .flags_written = 0, .mem_kind = A64_MEM_NONE, .mem_bytes = 0, .mem_count = 0, .fp_mode_dependent = 0, .jit_tier = 0, .vec_reads = A64_VEC_RD, .vec_writes = A64_VEC_RD},
+  [A64_OP_FABS_S] = {.family = A64_FAMILY_FP_ARITH1, .kind = A64_KIND_SEQ, .datasize = 32, .gpr_reads = 0, .gpr_writes = 0, .sp_operands = 0, .implicit_writes = 0, .flags_read = 0, .flags_written = 0, .mem_kind = A64_MEM_NONE, .mem_bytes = 0, .mem_count = 0, .fp_mode_dependent = 0, .jit_tier = 0, .vec_reads = A64_VEC_RN, .vec_writes = A64_VEC_RD},
+  [A64_OP_FABS_D] = {.family = A64_FAMILY_FP_ARITH1, .kind = A64_KIND_SEQ, .datasize = 64, .gpr_reads = 0, .gpr_writes = 0, .sp_operands = 0, .implicit_writes = 0, .flags_read = 0, .flags_written = 0, .mem_kind = A64_MEM_NONE, .mem_bytes = 0, .mem_count = 0, .fp_mode_dependent = 0, .jit_tier = 0, .vec_reads = A64_VEC_RN, .vec_writes = A64_VEC_RD},
+  [A64_OP_FNEG_S] = {.family = A64_FAMILY_FP_ARITH1, .kind = A64_KIND_SEQ, .datasize = 32, .gpr_reads = 0, .gpr_writes = 0, .sp_operands = 0, .implicit_writes = 0, .flags_read = 0, .flags_written = 0, .mem_kind = A64_MEM_NONE, .mem_bytes = 0, .mem_count = 0, .fp_mode_dependent = 0, .jit_tier = 0, .vec_reads = A64_VEC_RN, .vec_writes = A64_VEC_RD},
+  [A64_OP_FNEG_D] = {.family = A64_FAMILY_FP_ARITH1, .kind = A64_KIND_SEQ, .datasize = 64, .gpr_reads = 0, .gpr_writes = 0, .sp_operands = 0, .implicit_writes = 0, .flags_read = 0, .flags_written = 0, .mem_kind = A64_MEM_NONE, .mem_bytes = 0, .mem_count = 0, .fp_mode_dependent = 0, .jit_tier = 0, .vec_reads = A64_VEC_RN, .vec_writes = A64_VEC_RD},
+  [A64_OP_FSQRT_S] = {.family = A64_FAMILY_FP_ARITH1, .kind = A64_KIND_SEQ, .datasize = 32, .gpr_reads = 0, .gpr_writes = 0, .sp_operands = 0, .implicit_writes = 0, .flags_read = 0, .flags_written = 0, .mem_kind = A64_MEM_NONE, .mem_bytes = 0, .mem_count = 0, .fp_mode_dependent = 1, .jit_tier = 0, .vec_reads = A64_VEC_RN, .vec_writes = A64_VEC_RD},
+  [A64_OP_FSQRT_D] = {.family = A64_FAMILY_FP_ARITH1, .kind = A64_KIND_SEQ, .datasize = 64, .gpr_reads = 0, .gpr_writes = 0, .sp_operands = 0, .implicit_writes = 0, .flags_read = 0, .flags_written = 0, .mem_kind = A64_MEM_NONE, .mem_bytes = 0, .mem_count = 0, .fp_mode_dependent = 1, .jit_tier = 0, .vec_reads = A64_VEC_RN, .vec_writes = A64_VEC_RD},
+  [A64_OP_FMUL_S] = {.family = A64_FAMILY_FP_ARITH2, .kind = A64_KIND_SEQ, .datasize = 32, .gpr_reads = 0, .gpr_writes = 0, .sp_operands = 0, .implicit_writes = 0, .flags_read = 0, .flags_written = 0, .mem_kind = A64_MEM_NONE, .mem_bytes = 0, .mem_count = 0, .fp_mode_dependent = 1, .jit_tier = 0, .vec_reads = A64_VEC_RN | A64_VEC_RM, .vec_writes = A64_VEC_RD},
+  [A64_OP_FMUL_D] = {.family = A64_FAMILY_FP_ARITH2, .kind = A64_KIND_SEQ, .datasize = 64, .gpr_reads = 0, .gpr_writes = 0, .sp_operands = 0, .implicit_writes = 0, .flags_read = 0, .flags_written = 0, .mem_kind = A64_MEM_NONE, .mem_bytes = 0, .mem_count = 0, .fp_mode_dependent = 1, .jit_tier = 0, .vec_reads = A64_VEC_RN | A64_VEC_RM, .vec_writes = A64_VEC_RD},
+  [A64_OP_FDIV_S] = {.family = A64_FAMILY_FP_ARITH2, .kind = A64_KIND_SEQ, .datasize = 32, .gpr_reads = 0, .gpr_writes = 0, .sp_operands = 0, .implicit_writes = 0, .flags_read = 0, .flags_written = 0, .mem_kind = A64_MEM_NONE, .mem_bytes = 0, .mem_count = 0, .fp_mode_dependent = 1, .jit_tier = 0, .vec_reads = A64_VEC_RN | A64_VEC_RM, .vec_writes = A64_VEC_RD},
+  [A64_OP_FDIV_D] = {.family = A64_FAMILY_FP_ARITH2, .kind = A64_KIND_SEQ, .datasize = 64, .gpr_reads = 0, .gpr_writes = 0, .sp_operands = 0, .implicit_writes = 0, .flags_read = 0, .flags_written = 0, .mem_kind = A64_MEM_NONE, .mem_bytes = 0, .mem_count = 0, .fp_mode_dependent = 1, .jit_tier = 0, .vec_reads = A64_VEC_RN | A64_VEC_RM, .vec_writes = A64_VEC_RD},
+  [A64_OP_FADD_S] = {.family = A64_FAMILY_FP_ARITH2, .kind = A64_KIND_SEQ, .datasize = 32, .gpr_reads = 0, .gpr_writes = 0, .sp_operands = 0, .implicit_writes = 0, .flags_read = 0, .flags_written = 0, .mem_kind = A64_MEM_NONE, .mem_bytes = 0, .mem_count = 0, .fp_mode_dependent = 1, .jit_tier = 0, .vec_reads = A64_VEC_RN | A64_VEC_RM, .vec_writes = A64_VEC_RD},
+  [A64_OP_FADD_D] = {.family = A64_FAMILY_FP_ARITH2, .kind = A64_KIND_SEQ, .datasize = 64, .gpr_reads = 0, .gpr_writes = 0, .sp_operands = 0, .implicit_writes = 0, .flags_read = 0, .flags_written = 0, .mem_kind = A64_MEM_NONE, .mem_bytes = 0, .mem_count = 0, .fp_mode_dependent = 1, .jit_tier = 0, .vec_reads = A64_VEC_RN | A64_VEC_RM, .vec_writes = A64_VEC_RD},
+  [A64_OP_FSUB_S] = {.family = A64_FAMILY_FP_ARITH2, .kind = A64_KIND_SEQ, .datasize = 32, .gpr_reads = 0, .gpr_writes = 0, .sp_operands = 0, .implicit_writes = 0, .flags_read = 0, .flags_written = 0, .mem_kind = A64_MEM_NONE, .mem_bytes = 0, .mem_count = 0, .fp_mode_dependent = 1, .jit_tier = 0, .vec_reads = A64_VEC_RN | A64_VEC_RM, .vec_writes = A64_VEC_RD},
+  [A64_OP_FSUB_D] = {.family = A64_FAMILY_FP_ARITH2, .kind = A64_KIND_SEQ, .datasize = 64, .gpr_reads = 0, .gpr_writes = 0, .sp_operands = 0, .implicit_writes = 0, .flags_read = 0, .flags_written = 0, .mem_kind = A64_MEM_NONE, .mem_bytes = 0, .mem_count = 0, .fp_mode_dependent = 1, .jit_tier = 0, .vec_reads = A64_VEC_RN | A64_VEC_RM, .vec_writes = A64_VEC_RD},
+  [A64_OP_FMAX_S] = {.family = A64_FAMILY_FP_ARITH2, .kind = A64_KIND_SEQ, .datasize = 32, .gpr_reads = 0, .gpr_writes = 0, .sp_operands = 0, .implicit_writes = 0, .flags_read = 0, .flags_written = 0, .mem_kind = A64_MEM_NONE, .mem_bytes = 0, .mem_count = 0, .fp_mode_dependent = 1, .jit_tier = 0, .vec_reads = A64_VEC_RN | A64_VEC_RM, .vec_writes = A64_VEC_RD},
+  [A64_OP_FMAX_D] = {.family = A64_FAMILY_FP_ARITH2, .kind = A64_KIND_SEQ, .datasize = 64, .gpr_reads = 0, .gpr_writes = 0, .sp_operands = 0, .implicit_writes = 0, .flags_read = 0, .flags_written = 0, .mem_kind = A64_MEM_NONE, .mem_bytes = 0, .mem_count = 0, .fp_mode_dependent = 1, .jit_tier = 0, .vec_reads = A64_VEC_RN | A64_VEC_RM, .vec_writes = A64_VEC_RD},
+  [A64_OP_FMIN_S] = {.family = A64_FAMILY_FP_ARITH2, .kind = A64_KIND_SEQ, .datasize = 32, .gpr_reads = 0, .gpr_writes = 0, .sp_operands = 0, .implicit_writes = 0, .flags_read = 0, .flags_written = 0, .mem_kind = A64_MEM_NONE, .mem_bytes = 0, .mem_count = 0, .fp_mode_dependent = 1, .jit_tier = 0, .vec_reads = A64_VEC_RN | A64_VEC_RM, .vec_writes = A64_VEC_RD},
+  [A64_OP_FMIN_D] = {.family = A64_FAMILY_FP_ARITH2, .kind = A64_KIND_SEQ, .datasize = 64, .gpr_reads = 0, .gpr_writes = 0, .sp_operands = 0, .implicit_writes = 0, .flags_read = 0, .flags_written = 0, .mem_kind = A64_MEM_NONE, .mem_bytes = 0, .mem_count = 0, .fp_mode_dependent = 1, .jit_tier = 0, .vec_reads = A64_VEC_RN | A64_VEC_RM, .vec_writes = A64_VEC_RD},
+  [A64_OP_FMAXNM_S] = {.family = A64_FAMILY_FP_ARITH2, .kind = A64_KIND_SEQ, .datasize = 32, .gpr_reads = 0, .gpr_writes = 0, .sp_operands = 0, .implicit_writes = 0, .flags_read = 0, .flags_written = 0, .mem_kind = A64_MEM_NONE, .mem_bytes = 0, .mem_count = 0, .fp_mode_dependent = 1, .jit_tier = 0, .vec_reads = A64_VEC_RN | A64_VEC_RM, .vec_writes = A64_VEC_RD},
+  [A64_OP_FMAXNM_D] = {.family = A64_FAMILY_FP_ARITH2, .kind = A64_KIND_SEQ, .datasize = 64, .gpr_reads = 0, .gpr_writes = 0, .sp_operands = 0, .implicit_writes = 0, .flags_read = 0, .flags_written = 0, .mem_kind = A64_MEM_NONE, .mem_bytes = 0, .mem_count = 0, .fp_mode_dependent = 1, .jit_tier = 0, .vec_reads = A64_VEC_RN | A64_VEC_RM, .vec_writes = A64_VEC_RD},
+  [A64_OP_FMINNM_S] = {.family = A64_FAMILY_FP_ARITH2, .kind = A64_KIND_SEQ, .datasize = 32, .gpr_reads = 0, .gpr_writes = 0, .sp_operands = 0, .implicit_writes = 0, .flags_read = 0, .flags_written = 0, .mem_kind = A64_MEM_NONE, .mem_bytes = 0, .mem_count = 0, .fp_mode_dependent = 1, .jit_tier = 0, .vec_reads = A64_VEC_RN | A64_VEC_RM, .vec_writes = A64_VEC_RD},
+  [A64_OP_FMINNM_D] = {.family = A64_FAMILY_FP_ARITH2, .kind = A64_KIND_SEQ, .datasize = 64, .gpr_reads = 0, .gpr_writes = 0, .sp_operands = 0, .implicit_writes = 0, .flags_read = 0, .flags_written = 0, .mem_kind = A64_MEM_NONE, .mem_bytes = 0, .mem_count = 0, .fp_mode_dependent = 1, .jit_tier = 0, .vec_reads = A64_VEC_RN | A64_VEC_RM, .vec_writes = A64_VEC_RD},
+  [A64_OP_FNMUL_S] = {.family = A64_FAMILY_FP_ARITH2, .kind = A64_KIND_SEQ, .datasize = 32, .gpr_reads = 0, .gpr_writes = 0, .sp_operands = 0, .implicit_writes = 0, .flags_read = 0, .flags_written = 0, .mem_kind = A64_MEM_NONE, .mem_bytes = 0, .mem_count = 0, .fp_mode_dependent = 1, .jit_tier = 0, .vec_reads = A64_VEC_RN | A64_VEC_RM, .vec_writes = A64_VEC_RD},
+  [A64_OP_FNMUL_D] = {.family = A64_FAMILY_FP_ARITH2, .kind = A64_KIND_SEQ, .datasize = 64, .gpr_reads = 0, .gpr_writes = 0, .sp_operands = 0, .implicit_writes = 0, .flags_read = 0, .flags_written = 0, .mem_kind = A64_MEM_NONE, .mem_bytes = 0, .mem_count = 0, .fp_mode_dependent = 1, .jit_tier = 0, .vec_reads = A64_VEC_RN | A64_VEC_RM, .vec_writes = A64_VEC_RD},
+  [A64_OP_FMADD_S] = {.family = A64_FAMILY_FP_FMA, .kind = A64_KIND_SEQ, .datasize = 32, .gpr_reads = 0, .gpr_writes = 0, .sp_operands = 0, .implicit_writes = 0, .flags_read = 0, .flags_written = 0, .mem_kind = A64_MEM_NONE, .mem_bytes = 0, .mem_count = 0, .fp_mode_dependent = 1, .jit_tier = 0, .vec_reads = A64_VEC_RN | A64_VEC_RM | A64_VEC_RA, .vec_writes = A64_VEC_RD},
+  [A64_OP_FMADD_D] = {.family = A64_FAMILY_FP_FMA, .kind = A64_KIND_SEQ, .datasize = 64, .gpr_reads = 0, .gpr_writes = 0, .sp_operands = 0, .implicit_writes = 0, .flags_read = 0, .flags_written = 0, .mem_kind = A64_MEM_NONE, .mem_bytes = 0, .mem_count = 0, .fp_mode_dependent = 1, .jit_tier = 0, .vec_reads = A64_VEC_RN | A64_VEC_RM | A64_VEC_RA, .vec_writes = A64_VEC_RD},
+  [A64_OP_FMSUB_S] = {.family = A64_FAMILY_FP_FMA, .kind = A64_KIND_SEQ, .datasize = 32, .gpr_reads = 0, .gpr_writes = 0, .sp_operands = 0, .implicit_writes = 0, .flags_read = 0, .flags_written = 0, .mem_kind = A64_MEM_NONE, .mem_bytes = 0, .mem_count = 0, .fp_mode_dependent = 1, .jit_tier = 0, .vec_reads = A64_VEC_RN | A64_VEC_RM | A64_VEC_RA, .vec_writes = A64_VEC_RD},
+  [A64_OP_FMSUB_D] = {.family = A64_FAMILY_FP_FMA, .kind = A64_KIND_SEQ, .datasize = 64, .gpr_reads = 0, .gpr_writes = 0, .sp_operands = 0, .implicit_writes = 0, .flags_read = 0, .flags_written = 0, .mem_kind = A64_MEM_NONE, .mem_bytes = 0, .mem_count = 0, .fp_mode_dependent = 1, .jit_tier = 0, .vec_reads = A64_VEC_RN | A64_VEC_RM | A64_VEC_RA, .vec_writes = A64_VEC_RD},
+  [A64_OP_FNMADD_S] = {.family = A64_FAMILY_FP_FMA, .kind = A64_KIND_SEQ, .datasize = 32, .gpr_reads = 0, .gpr_writes = 0, .sp_operands = 0, .implicit_writes = 0, .flags_read = 0, .flags_written = 0, .mem_kind = A64_MEM_NONE, .mem_bytes = 0, .mem_count = 0, .fp_mode_dependent = 1, .jit_tier = 0, .vec_reads = A64_VEC_RN | A64_VEC_RM | A64_VEC_RA, .vec_writes = A64_VEC_RD},
+  [A64_OP_FNMADD_D] = {.family = A64_FAMILY_FP_FMA, .kind = A64_KIND_SEQ, .datasize = 64, .gpr_reads = 0, .gpr_writes = 0, .sp_operands = 0, .implicit_writes = 0, .flags_read = 0, .flags_written = 0, .mem_kind = A64_MEM_NONE, .mem_bytes = 0, .mem_count = 0, .fp_mode_dependent = 1, .jit_tier = 0, .vec_reads = A64_VEC_RN | A64_VEC_RM | A64_VEC_RA, .vec_writes = A64_VEC_RD},
+  [A64_OP_FNMSUB_S] = {.family = A64_FAMILY_FP_FMA, .kind = A64_KIND_SEQ, .datasize = 32, .gpr_reads = 0, .gpr_writes = 0, .sp_operands = 0, .implicit_writes = 0, .flags_read = 0, .flags_written = 0, .mem_kind = A64_MEM_NONE, .mem_bytes = 0, .mem_count = 0, .fp_mode_dependent = 1, .jit_tier = 0, .vec_reads = A64_VEC_RN | A64_VEC_RM | A64_VEC_RA, .vec_writes = A64_VEC_RD},
+  [A64_OP_FNMSUB_D] = {.family = A64_FAMILY_FP_FMA, .kind = A64_KIND_SEQ, .datasize = 64, .gpr_reads = 0, .gpr_writes = 0, .sp_operands = 0, .implicit_writes = 0, .flags_read = 0, .flags_written = 0, .mem_kind = A64_MEM_NONE, .mem_bytes = 0, .mem_count = 0, .fp_mode_dependent = 1, .jit_tier = 0, .vec_reads = A64_VEC_RN | A64_VEC_RM | A64_VEC_RA, .vec_writes = A64_VEC_RD},
+  [A64_OP_FCMP_S] = {.family = A64_FAMILY_FP_CMP, .kind = A64_KIND_SEQ, .datasize = 32, .gpr_reads = 0, .gpr_writes = 0, .sp_operands = 0, .implicit_writes = 0, .flags_read = 0, .flags_written = A64_FLAG_N | A64_FLAG_Z | A64_FLAG_C | A64_FLAG_V, .mem_kind = A64_MEM_NONE, .mem_bytes = 0, .mem_count = 0, .fp_mode_dependent = 1, .jit_tier = 0, .vec_reads = A64_VEC_RN | A64_VEC_RM, .vec_writes = 0},
+  [A64_OP_FCMP_D] = {.family = A64_FAMILY_FP_CMP, .kind = A64_KIND_SEQ, .datasize = 64, .gpr_reads = 0, .gpr_writes = 0, .sp_operands = 0, .implicit_writes = 0, .flags_read = 0, .flags_written = A64_FLAG_N | A64_FLAG_Z | A64_FLAG_C | A64_FLAG_V, .mem_kind = A64_MEM_NONE, .mem_bytes = 0, .mem_count = 0, .fp_mode_dependent = 1, .jit_tier = 0, .vec_reads = A64_VEC_RN | A64_VEC_RM, .vec_writes = 0},
+  [A64_OP_FCMPE_S] = {.family = A64_FAMILY_FP_CMP, .kind = A64_KIND_SEQ, .datasize = 32, .gpr_reads = 0, .gpr_writes = 0, .sp_operands = 0, .implicit_writes = 0, .flags_read = 0, .flags_written = A64_FLAG_N | A64_FLAG_Z | A64_FLAG_C | A64_FLAG_V, .mem_kind = A64_MEM_NONE, .mem_bytes = 0, .mem_count = 0, .fp_mode_dependent = 1, .jit_tier = 0, .vec_reads = A64_VEC_RN | A64_VEC_RM, .vec_writes = 0},
+  [A64_OP_FCMPE_D] = {.family = A64_FAMILY_FP_CMP, .kind = A64_KIND_SEQ, .datasize = 64, .gpr_reads = 0, .gpr_writes = 0, .sp_operands = 0, .implicit_writes = 0, .flags_read = 0, .flags_written = A64_FLAG_N | A64_FLAG_Z | A64_FLAG_C | A64_FLAG_V, .mem_kind = A64_MEM_NONE, .mem_bytes = 0, .mem_count = 0, .fp_mode_dependent = 1, .jit_tier = 0, .vec_reads = A64_VEC_RN | A64_VEC_RM, .vec_writes = 0},
+  [A64_OP_FCMP_ZERO_S] = {.family = A64_FAMILY_FP_CMP, .kind = A64_KIND_SEQ, .datasize = 32, .gpr_reads = 0, .gpr_writes = 0, .sp_operands = 0, .implicit_writes = 0, .flags_read = 0, .flags_written = A64_FLAG_N | A64_FLAG_Z | A64_FLAG_C | A64_FLAG_V, .mem_kind = A64_MEM_NONE, .mem_bytes = 0, .mem_count = 0, .fp_mode_dependent = 1, .jit_tier = 0, .vec_reads = A64_VEC_RN, .vec_writes = 0},
+  [A64_OP_FCMP_ZERO_D] = {.family = A64_FAMILY_FP_CMP, .kind = A64_KIND_SEQ, .datasize = 64, .gpr_reads = 0, .gpr_writes = 0, .sp_operands = 0, .implicit_writes = 0, .flags_read = 0, .flags_written = A64_FLAG_N | A64_FLAG_Z | A64_FLAG_C | A64_FLAG_V, .mem_kind = A64_MEM_NONE, .mem_bytes = 0, .mem_count = 0, .fp_mode_dependent = 1, .jit_tier = 0, .vec_reads = A64_VEC_RN, .vec_writes = 0},
+  [A64_OP_FCMPE_ZERO_S] = {.family = A64_FAMILY_FP_CMP, .kind = A64_KIND_SEQ, .datasize = 32, .gpr_reads = 0, .gpr_writes = 0, .sp_operands = 0, .implicit_writes = 0, .flags_read = 0, .flags_written = A64_FLAG_N | A64_FLAG_Z | A64_FLAG_C | A64_FLAG_V, .mem_kind = A64_MEM_NONE, .mem_bytes = 0, .mem_count = 0, .fp_mode_dependent = 1, .jit_tier = 0, .vec_reads = A64_VEC_RN, .vec_writes = 0},
+  [A64_OP_FCMPE_ZERO_D] = {.family = A64_FAMILY_FP_CMP, .kind = A64_KIND_SEQ, .datasize = 64, .gpr_reads = 0, .gpr_writes = 0, .sp_operands = 0, .implicit_writes = 0, .flags_read = 0, .flags_written = A64_FLAG_N | A64_FLAG_Z | A64_FLAG_C | A64_FLAG_V, .mem_kind = A64_MEM_NONE, .mem_bytes = 0, .mem_count = 0, .fp_mode_dependent = 1, .jit_tier = 0, .vec_reads = A64_VEC_RN, .vec_writes = 0},
+  [A64_OP_FCCMP_S] = {.family = A64_FAMILY_FP_CCMP, .kind = A64_KIND_SEQ, .datasize = 32, .gpr_reads = 0, .gpr_writes = 0, .sp_operands = 0, .implicit_writes = 0, .flags_read = A64_FLAG_N | A64_FLAG_Z | A64_FLAG_C | A64_FLAG_V, .flags_written = A64_FLAG_N | A64_FLAG_Z | A64_FLAG_C | A64_FLAG_V, .mem_kind = A64_MEM_NONE, .mem_bytes = 0, .mem_count = 0, .fp_mode_dependent = 1, .jit_tier = 0, .vec_reads = A64_VEC_RN | A64_VEC_RM, .vec_writes = 0},
+  [A64_OP_FCCMP_D] = {.family = A64_FAMILY_FP_CCMP, .kind = A64_KIND_SEQ, .datasize = 64, .gpr_reads = 0, .gpr_writes = 0, .sp_operands = 0, .implicit_writes = 0, .flags_read = A64_FLAG_N | A64_FLAG_Z | A64_FLAG_C | A64_FLAG_V, .flags_written = A64_FLAG_N | A64_FLAG_Z | A64_FLAG_C | A64_FLAG_V, .mem_kind = A64_MEM_NONE, .mem_bytes = 0, .mem_count = 0, .fp_mode_dependent = 1, .jit_tier = 0, .vec_reads = A64_VEC_RN | A64_VEC_RM, .vec_writes = 0},
+  [A64_OP_FCCMPE_S] = {.family = A64_FAMILY_FP_CCMP, .kind = A64_KIND_SEQ, .datasize = 32, .gpr_reads = 0, .gpr_writes = 0, .sp_operands = 0, .implicit_writes = 0, .flags_read = A64_FLAG_N | A64_FLAG_Z | A64_FLAG_C | A64_FLAG_V, .flags_written = A64_FLAG_N | A64_FLAG_Z | A64_FLAG_C | A64_FLAG_V, .mem_kind = A64_MEM_NONE, .mem_bytes = 0, .mem_count = 0, .fp_mode_dependent = 1, .jit_tier = 0, .vec_reads = A64_VEC_RN | A64_VEC_RM, .vec_writes = 0},
+  [A64_OP_FCCMPE_D] = {.family = A64_FAMILY_FP_CCMP, .kind = A64_KIND_SEQ, .datasize = 64, .gpr_reads = 0, .gpr_writes = 0, .sp_operands = 0, .implicit_writes = 0, .flags_read = A64_FLAG_N | A64_FLAG_Z | A64_FLAG_C | A64_FLAG_V, .flags_written = A64_FLAG_N | A64_FLAG_Z | A64_FLAG_C | A64_FLAG_V, .mem_kind = A64_MEM_NONE, .mem_bytes = 0, .mem_count = 0, .fp_mode_dependent = 1, .jit_tier = 0, .vec_reads = A64_VEC_RN | A64_VEC_RM, .vec_writes = 0},
+  [A64_OP_FCSEL_S] = {.family = A64_FAMILY_FP_CSEL, .kind = A64_KIND_SEQ, .datasize = 32, .gpr_reads = 0, .gpr_writes = 0, .sp_operands = 0, .implicit_writes = 0, .flags_read = A64_FLAG_N | A64_FLAG_Z | A64_FLAG_C | A64_FLAG_V, .flags_written = 0, .mem_kind = A64_MEM_NONE, .mem_bytes = 0, .mem_count = 0, .fp_mode_dependent = 0, .jit_tier = 0, .vec_reads = A64_VEC_RN | A64_VEC_RM, .vec_writes = A64_VEC_RD},
+  [A64_OP_FCSEL_D] = {.family = A64_FAMILY_FP_CSEL, .kind = A64_KIND_SEQ, .datasize = 64, .gpr_reads = 0, .gpr_writes = 0, .sp_operands = 0, .implicit_writes = 0, .flags_read = A64_FLAG_N | A64_FLAG_Z | A64_FLAG_C | A64_FLAG_V, .flags_written = 0, .mem_kind = A64_MEM_NONE, .mem_bytes = 0, .mem_count = 0, .fp_mode_dependent = 0, .jit_tier = 0, .vec_reads = A64_VEC_RN | A64_VEC_RM, .vec_writes = A64_VEC_RD},
 };
 
 const char *const A64_OP_NAMES[A64_OP_COUNT] = {
@@ -729,32 +775,153 @@ const char *const A64_OP_NAMES[A64_OP_COUNT] = {
   [A64_OP_FMOV_FROM_GPR_W_S] = "FMOV_FROM_GPR_W_S",
   [A64_OP_FMOV_FROM_GPR_X_D] = "FMOV_FROM_GPR_X_D",
   [A64_OP_FMOV_FROM_GPR_X_D1] = "FMOV_FROM_GPR_X_D1",
+  [A64_OP_FABS_S] = "FABS_S",
+  [A64_OP_FABS_D] = "FABS_D",
+  [A64_OP_FNEG_S] = "FNEG_S",
+  [A64_OP_FNEG_D] = "FNEG_D",
+  [A64_OP_FSQRT_S] = "FSQRT_S",
+  [A64_OP_FSQRT_D] = "FSQRT_D",
+  [A64_OP_FMUL_S] = "FMUL_S",
+  [A64_OP_FMUL_D] = "FMUL_D",
+  [A64_OP_FDIV_S] = "FDIV_S",
+  [A64_OP_FDIV_D] = "FDIV_D",
+  [A64_OP_FADD_S] = "FADD_S",
+  [A64_OP_FADD_D] = "FADD_D",
+  [A64_OP_FSUB_S] = "FSUB_S",
+  [A64_OP_FSUB_D] = "FSUB_D",
+  [A64_OP_FMAX_S] = "FMAX_S",
+  [A64_OP_FMAX_D] = "FMAX_D",
+  [A64_OP_FMIN_S] = "FMIN_S",
+  [A64_OP_FMIN_D] = "FMIN_D",
+  [A64_OP_FMAXNM_S] = "FMAXNM_S",
+  [A64_OP_FMAXNM_D] = "FMAXNM_D",
+  [A64_OP_FMINNM_S] = "FMINNM_S",
+  [A64_OP_FMINNM_D] = "FMINNM_D",
+  [A64_OP_FNMUL_S] = "FNMUL_S",
+  [A64_OP_FNMUL_D] = "FNMUL_D",
+  [A64_OP_FMADD_S] = "FMADD_S",
+  [A64_OP_FMADD_D] = "FMADD_D",
+  [A64_OP_FMSUB_S] = "FMSUB_S",
+  [A64_OP_FMSUB_D] = "FMSUB_D",
+  [A64_OP_FNMADD_S] = "FNMADD_S",
+  [A64_OP_FNMADD_D] = "FNMADD_D",
+  [A64_OP_FNMSUB_S] = "FNMSUB_S",
+  [A64_OP_FNMSUB_D] = "FNMSUB_D",
+  [A64_OP_FCMP_S] = "FCMP_S",
+  [A64_OP_FCMP_D] = "FCMP_D",
+  [A64_OP_FCMPE_S] = "FCMPE_S",
+  [A64_OP_FCMPE_D] = "FCMPE_D",
+  [A64_OP_FCMP_ZERO_S] = "FCMP_ZERO_S",
+  [A64_OP_FCMP_ZERO_D] = "FCMP_ZERO_D",
+  [A64_OP_FCMPE_ZERO_S] = "FCMPE_ZERO_S",
+  [A64_OP_FCMPE_ZERO_D] = "FCMPE_ZERO_D",
+  [A64_OP_FCCMP_S] = "FCCMP_S",
+  [A64_OP_FCCMP_D] = "FCCMP_D",
+  [A64_OP_FCCMPE_S] = "FCCMPE_S",
+  [A64_OP_FCCMPE_D] = "FCCMPE_D",
+  [A64_OP_FCSEL_S] = "FCSEL_S",
+  [A64_OP_FCSEL_D] = "FCSEL_D",
 };
 
 bool a64_decode(uint32_t word, A64_Insn *out) {
   if ((word >> 26u) & 1u) {
-    if ((word >> 30u) & 1u) {
-      if ((word >> 24u) & 1u) {
-        if ((word >> 27u) & 1u) {
-          if ((word >> 22u) & 1u) {
-            if ((word >> 28u) & 1u) {
-              if ((word >> 31u) & 1u) {
-                if ((word & 0xFFC00000u) == 0xFD400000u) {
-                  const uint32_t imm12 = (word >> 10u) & 0xFFFu; (void)imm12;
-                  const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                  const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                  (void)word;
-                  const uint64_t imm = (uint64_t)((uint64_t)imm12 << 3); (void)imm;
-                  out->op = A64_OP_LDR_D_UIMM;
-                  out->rd = (uint8_t)(Rt);
-                  out->rn = (uint8_t)(Rn);
-                  out->rm = (uint8_t)(0);
-                  out->ra = (uint8_t)(0);
-                  out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_OFFSET, 0, 0));
-                  out->imm = imm;
-                  return true;
+    if ((word >> 29u) & 1u) {
+      if ((word >> 30u) & 1u) {
+        if ((word >> 22u) & 1u) {
+          if ((word >> 31u) & 1u) {
+            if ((word >> 24u) & 1u) {
+              if ((word & 0xFFC00000u) == 0xFD400000u) {
+                const uint32_t imm12 = (word >> 10u) & 0xFFFu; (void)imm12;
+                const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                (void)word;
+                const uint64_t imm = (uint64_t)((uint64_t)imm12 << 3); (void)imm;
+                out->op = A64_OP_LDR_D_UIMM;
+                out->rd = (uint8_t)(Rt);
+                out->rn = (uint8_t)(Rn);
+                out->rm = (uint8_t)(0);
+                out->ra = (uint8_t)(0);
+                out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_OFFSET, 0, 0));
+                out->imm = imm;
+                return true;
+              }
+            } else {
+              if ((word >> 10u) & 1u) {
+                if ((word >> 11u) & 1u) {
+                  if ((word & 0xFFE00C00u) == 0xFC400C00u) {
+                    const uint32_t imm9 = (word >> 12u) & 0x1FFu; (void)imm9;
+                    const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                    const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                    (void)word;
+                    const uint64_t imm = (uint64_t)(A64_SEXT(imm9, 9)); (void)imm;
+                    out->op = A64_OP_LDR_D_PRE;
+                    out->rd = (uint8_t)(Rt);
+                    out->rn = (uint8_t)(Rn);
+                    out->rm = (uint8_t)(0);
+                    out->ra = (uint8_t)(0);
+                    out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_PRE, 0, 0));
+                    out->imm = imm;
+                    return true;
+                  }
+                } else {
+                  if ((word & 0xFFE00C00u) == 0xFC400400u) {
+                    const uint32_t imm9 = (word >> 12u) & 0x1FFu; (void)imm9;
+                    const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                    const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                    (void)word;
+                    const uint64_t imm = (uint64_t)(A64_SEXT(imm9, 9)); (void)imm;
+                    out->op = A64_OP_LDR_D_POST;
+                    out->rd = (uint8_t)(Rt);
+                    out->rn = (uint8_t)(Rn);
+                    out->rm = (uint8_t)(0);
+                    out->ra = (uint8_t)(0);
+                    out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_POST, 0, 0));
+                    out->imm = imm;
+                    return true;
+                  }
                 }
               } else {
+                if ((word >> 11u) & 1u) {
+                  if ((word & 0xFFE00C00u) == 0xFC600800u) {
+                    const uint32_t Rm = (word >> 16u) & 0x1Fu; (void)Rm;
+                    const uint32_t option = (word >> 13u) & 0x7u; (void)option;
+                    const uint32_t S = (word >> 12u) & 0x1u; (void)S;
+                    const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                    const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                    (void)word;
+                    const uint64_t imm = (uint64_t)(0); (void)imm;
+                    if (!(option & 2u)) return false;
+                    out->op = A64_OP_LDR_D_REG;
+                    out->rd = (uint8_t)(Rt);
+                    out->rn = (uint8_t)(Rn);
+                    out->rm = (uint8_t)(Rm);
+                    out->ra = (uint8_t)(0);
+                    out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_REGISTER, option, S));
+                    out->imm = imm;
+                    return true;
+                  }
+                } else {
+                  if ((word & 0xFFE00C00u) == 0xFC400000u) {
+                    const uint32_t imm9 = (word >> 12u) & 0x1FFu; (void)imm9;
+                    const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                    const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                    (void)word;
+                    const uint64_t imm = (uint64_t)(A64_SEXT(imm9, 9)); (void)imm;
+                    out->op = A64_OP_LDR_D_UNSC;
+                    out->rd = (uint8_t)(Rt);
+                    out->rn = (uint8_t)(Rn);
+                    out->rm = (uint8_t)(0);
+                    out->ra = (uint8_t)(0);
+                    out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_OFFSET, 0, 0));
+                    out->imm = imm;
+                    return true;
+                  }
+                }
+              }
+            }
+          } else {
+            if ((word >> 28u) & 1u) {
+              if ((word >> 24u) & 1u) {
                 if ((word & 0xFFC00000u) == 0x7D400000u) {
                   const uint32_t imm12 = (word >> 10u) & 0xFFFu; (void)imm12;
                   const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
@@ -770,63 +937,251 @@ bool a64_decode(uint32_t word, A64_Insn *out) {
                   out->imm = imm;
                   return true;
                 }
+              } else {
+                if ((word >> 10u) & 1u) {
+                  if ((word >> 11u) & 1u) {
+                    if ((word & 0xFFE00C00u) == 0x7C400C00u) {
+                      const uint32_t imm9 = (word >> 12u) & 0x1FFu; (void)imm9;
+                      const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                      const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                      (void)word;
+                      const uint64_t imm = (uint64_t)(A64_SEXT(imm9, 9)); (void)imm;
+                      out->op = A64_OP_LDR_H_PRE;
+                      out->rd = (uint8_t)(Rt);
+                      out->rn = (uint8_t)(Rn);
+                      out->rm = (uint8_t)(0);
+                      out->ra = (uint8_t)(0);
+                      out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_PRE, 0, 0));
+                      out->imm = imm;
+                      return true;
+                    }
+                  } else {
+                    if ((word & 0xFFE00C00u) == 0x7C400400u) {
+                      const uint32_t imm9 = (word >> 12u) & 0x1FFu; (void)imm9;
+                      const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                      const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                      (void)word;
+                      const uint64_t imm = (uint64_t)(A64_SEXT(imm9, 9)); (void)imm;
+                      out->op = A64_OP_LDR_H_POST;
+                      out->rd = (uint8_t)(Rt);
+                      out->rn = (uint8_t)(Rn);
+                      out->rm = (uint8_t)(0);
+                      out->ra = (uint8_t)(0);
+                      out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_POST, 0, 0));
+                      out->imm = imm;
+                      return true;
+                    }
+                  }
+                } else {
+                  if ((word >> 11u) & 1u) {
+                    if ((word & 0xFFE00C00u) == 0x7C600800u) {
+                      const uint32_t Rm = (word >> 16u) & 0x1Fu; (void)Rm;
+                      const uint32_t option = (word >> 13u) & 0x7u; (void)option;
+                      const uint32_t S = (word >> 12u) & 0x1u; (void)S;
+                      const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                      const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                      (void)word;
+                      const uint64_t imm = (uint64_t)(0); (void)imm;
+                      if (!(option & 2u)) return false;
+                      out->op = A64_OP_LDR_H_REG;
+                      out->rd = (uint8_t)(Rt);
+                      out->rn = (uint8_t)(Rn);
+                      out->rm = (uint8_t)(Rm);
+                      out->ra = (uint8_t)(0);
+                      out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_REGISTER, option, S));
+                      out->imm = imm;
+                      return true;
+                    }
+                  } else {
+                    if ((word & 0xFFE00C00u) == 0x7C400000u) {
+                      const uint32_t imm9 = (word >> 12u) & 0x1FFu; (void)imm9;
+                      const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                      const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                      (void)word;
+                      const uint64_t imm = (uint64_t)(A64_SEXT(imm9, 9)); (void)imm;
+                      out->op = A64_OP_LDR_H_UNSC;
+                      out->rd = (uint8_t)(Rt);
+                      out->rn = (uint8_t)(Rn);
+                      out->rm = (uint8_t)(0);
+                      out->ra = (uint8_t)(0);
+                      out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_OFFSET, 0, 0));
+                      out->imm = imm;
+                      return true;
+                    }
+                  }
+                }
               }
             } else {
               if ((word >> 23u) & 1u) {
-                if ((word & 0xFFC00000u) == 0x6DC00000u) {
-                  const uint32_t imm7 = (word >> 15u) & 0x7Fu; (void)imm7;
-                  const uint32_t Rt2 = (word >> 10u) & 0x1Fu; (void)Rt2;
-                  const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                  const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                  (void)word;
-                  const uint64_t imm = (uint64_t)(A64_SEXT(imm7, 7) << 3); (void)imm;
-                  out->op = A64_OP_LDP_D_PRE;
-                  out->rd = (uint8_t)(Rt);
-                  out->rn = (uint8_t)(Rn);
-                  out->rm = (uint8_t)(0);
-                  out->ra = (uint8_t)(Rt2);
-                  out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_PRE, 0, 0));
-                  out->imm = imm;
-                  return true;
+                if ((word >> 24u) & 1u) {
+                  if ((word & 0xFFC00000u) == 0x6DC00000u) {
+                    const uint32_t imm7 = (word >> 15u) & 0x7Fu; (void)imm7;
+                    const uint32_t Rt2 = (word >> 10u) & 0x1Fu; (void)Rt2;
+                    const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                    const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                    (void)word;
+                    const uint64_t imm = (uint64_t)(A64_SEXT(imm7, 7) << 3); (void)imm;
+                    out->op = A64_OP_LDP_D_PRE;
+                    out->rd = (uint8_t)(Rt);
+                    out->rn = (uint8_t)(Rn);
+                    out->rm = (uint8_t)(0);
+                    out->ra = (uint8_t)(Rt2);
+                    out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_PRE, 0, 0));
+                    out->imm = imm;
+                    return true;
+                  }
+                } else {
+                  if ((word & 0xFFC00000u) == 0x6CC00000u) {
+                    const uint32_t imm7 = (word >> 15u) & 0x7Fu; (void)imm7;
+                    const uint32_t Rt2 = (word >> 10u) & 0x1Fu; (void)Rt2;
+                    const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                    const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                    (void)word;
+                    const uint64_t imm = (uint64_t)(A64_SEXT(imm7, 7) << 3); (void)imm;
+                    out->op = A64_OP_LDP_D_POST;
+                    out->rd = (uint8_t)(Rt);
+                    out->rn = (uint8_t)(Rn);
+                    out->rm = (uint8_t)(0);
+                    out->ra = (uint8_t)(Rt2);
+                    out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_POST, 0, 0));
+                    out->imm = imm;
+                    return true;
+                  }
                 }
               } else {
-                if ((word & 0xFFC00000u) == 0x6D400000u) {
-                  const uint32_t imm7 = (word >> 15u) & 0x7Fu; (void)imm7;
-                  const uint32_t Rt2 = (word >> 10u) & 0x1Fu; (void)Rt2;
-                  const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                  const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                  (void)word;
-                  const uint64_t imm = (uint64_t)(A64_SEXT(imm7, 7) << 3); (void)imm;
-                  out->op = A64_OP_LDP_D_OFF;
-                  out->rd = (uint8_t)(Rt);
-                  out->rn = (uint8_t)(Rn);
-                  out->rm = (uint8_t)(0);
-                  out->ra = (uint8_t)(Rt2);
-                  out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_OFFSET, 0, 0));
-                  out->imm = imm;
-                  return true;
+                if ((word >> 24u) & 1u) {
+                  if ((word & 0xFFC00000u) == 0x6D400000u) {
+                    const uint32_t imm7 = (word >> 15u) & 0x7Fu; (void)imm7;
+                    const uint32_t Rt2 = (word >> 10u) & 0x1Fu; (void)Rt2;
+                    const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                    const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                    (void)word;
+                    const uint64_t imm = (uint64_t)(A64_SEXT(imm7, 7) << 3); (void)imm;
+                    out->op = A64_OP_LDP_D_OFF;
+                    out->rd = (uint8_t)(Rt);
+                    out->rn = (uint8_t)(Rn);
+                    out->rm = (uint8_t)(0);
+                    out->ra = (uint8_t)(Rt2);
+                    out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_OFFSET, 0, 0));
+                    out->imm = imm;
+                    return true;
+                  }
+                } else {
+                  if ((word & 0xFFC00000u) == 0x6C400000u) {
+                    const uint32_t imm7 = (word >> 15u) & 0x7Fu; (void)imm7;
+                    const uint32_t Rt2 = (word >> 10u) & 0x1Fu; (void)Rt2;
+                    const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                    const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                    (void)word;
+                    const uint64_t imm = (uint64_t)(A64_SEXT(imm7, 7) << 3); (void)imm;
+                    out->op = A64_OP_LDNP_D;
+                    out->rd = (uint8_t)(Rt);
+                    out->rn = (uint8_t)(Rn);
+                    out->rm = (uint8_t)(0);
+                    out->ra = (uint8_t)(Rt2);
+                    out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_OFFSET, 0, 0));
+                    out->imm = imm;
+                    return true;
+                  }
+                }
+              }
+            }
+          }
+        } else {
+          if ((word >> 31u) & 1u) {
+            if ((word >> 24u) & 1u) {
+              if ((word & 0xFFC00000u) == 0xFD000000u) {
+                const uint32_t imm12 = (word >> 10u) & 0xFFFu; (void)imm12;
+                const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                (void)word;
+                const uint64_t imm = (uint64_t)((uint64_t)imm12 << 3); (void)imm;
+                out->op = A64_OP_STR_D_UIMM;
+                out->rd = (uint8_t)(Rt);
+                out->rn = (uint8_t)(Rn);
+                out->rm = (uint8_t)(0);
+                out->ra = (uint8_t)(0);
+                out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_OFFSET, 0, 0));
+                out->imm = imm;
+                return true;
+              }
+            } else {
+              if ((word >> 10u) & 1u) {
+                if ((word >> 11u) & 1u) {
+                  if ((word & 0xFFE00C00u) == 0xFC000C00u) {
+                    const uint32_t imm9 = (word >> 12u) & 0x1FFu; (void)imm9;
+                    const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                    const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                    (void)word;
+                    const uint64_t imm = (uint64_t)(A64_SEXT(imm9, 9)); (void)imm;
+                    out->op = A64_OP_STR_D_PRE;
+                    out->rd = (uint8_t)(Rt);
+                    out->rn = (uint8_t)(Rn);
+                    out->rm = (uint8_t)(0);
+                    out->ra = (uint8_t)(0);
+                    out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_PRE, 0, 0));
+                    out->imm = imm;
+                    return true;
+                  }
+                } else {
+                  if ((word & 0xFFE00C00u) == 0xFC000400u) {
+                    const uint32_t imm9 = (word >> 12u) & 0x1FFu; (void)imm9;
+                    const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                    const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                    (void)word;
+                    const uint64_t imm = (uint64_t)(A64_SEXT(imm9, 9)); (void)imm;
+                    out->op = A64_OP_STR_D_POST;
+                    out->rd = (uint8_t)(Rt);
+                    out->rn = (uint8_t)(Rn);
+                    out->rm = (uint8_t)(0);
+                    out->ra = (uint8_t)(0);
+                    out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_POST, 0, 0));
+                    out->imm = imm;
+                    return true;
+                  }
+                }
+              } else {
+                if ((word >> 11u) & 1u) {
+                  if ((word & 0xFFE00C00u) == 0xFC200800u) {
+                    const uint32_t Rm = (word >> 16u) & 0x1Fu; (void)Rm;
+                    const uint32_t option = (word >> 13u) & 0x7u; (void)option;
+                    const uint32_t S = (word >> 12u) & 0x1u; (void)S;
+                    const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                    const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                    (void)word;
+                    const uint64_t imm = (uint64_t)(0); (void)imm;
+                    if (!(option & 2u)) return false;
+                    out->op = A64_OP_STR_D_REG;
+                    out->rd = (uint8_t)(Rt);
+                    out->rn = (uint8_t)(Rn);
+                    out->rm = (uint8_t)(Rm);
+                    out->ra = (uint8_t)(0);
+                    out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_REGISTER, option, S));
+                    out->imm = imm;
+                    return true;
+                  }
+                } else {
+                  if ((word & 0xFFE00C00u) == 0xFC000000u) {
+                    const uint32_t imm9 = (word >> 12u) & 0x1FFu; (void)imm9;
+                    const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                    const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                    (void)word;
+                    const uint64_t imm = (uint64_t)(A64_SEXT(imm9, 9)); (void)imm;
+                    out->op = A64_OP_STR_D_UNSC;
+                    out->rd = (uint8_t)(Rt);
+                    out->rn = (uint8_t)(Rn);
+                    out->rm = (uint8_t)(0);
+                    out->ra = (uint8_t)(0);
+                    out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_OFFSET, 0, 0));
+                    out->imm = imm;
+                    return true;
+                  }
                 }
               }
             }
           } else {
             if ((word >> 28u) & 1u) {
-              if ((word >> 31u) & 1u) {
-                if ((word & 0xFFC00000u) == 0xFD000000u) {
-                  const uint32_t imm12 = (word >> 10u) & 0xFFFu; (void)imm12;
-                  const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                  const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                  (void)word;
-                  const uint64_t imm = (uint64_t)((uint64_t)imm12 << 3); (void)imm;
-                  out->op = A64_OP_STR_D_UIMM;
-                  out->rd = (uint8_t)(Rt);
-                  out->rn = (uint8_t)(Rn);
-                  out->rm = (uint8_t)(0);
-                  out->ra = (uint8_t)(0);
-                  out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_OFFSET, 0, 0));
-                  out->imm = imm;
-                  return true;
-                }
-              } else {
+              if ((word >> 24u) & 1u) {
                 if ((word & 0xFFC00000u) == 0x7D000000u) {
                   const uint32_t imm12 = (word >> 10u) & 0xFFFu; (void)imm12;
                   const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
@@ -842,195 +1197,1276 @@ bool a64_decode(uint32_t word, A64_Insn *out) {
                   out->imm = imm;
                   return true;
                 }
-              }
-            } else {
-              if ((word >> 23u) & 1u) {
-                if ((word & 0xFFC00000u) == 0x6D800000u) {
-                  const uint32_t imm7 = (word >> 15u) & 0x7Fu; (void)imm7;
-                  const uint32_t Rt2 = (word >> 10u) & 0x1Fu; (void)Rt2;
-                  const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                  const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                  (void)word;
-                  const uint64_t imm = (uint64_t)(A64_SEXT(imm7, 7) << 3); (void)imm;
-                  out->op = A64_OP_STP_D_PRE;
-                  out->rd = (uint8_t)(Rt);
-                  out->rn = (uint8_t)(Rn);
-                  out->rm = (uint8_t)(0);
-                  out->ra = (uint8_t)(Rt2);
-                  out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_PRE, 0, 0));
-                  out->imm = imm;
-                  return true;
-                }
               } else {
-                if ((word & 0xFFC00000u) == 0x6D000000u) {
-                  const uint32_t imm7 = (word >> 15u) & 0x7Fu; (void)imm7;
-                  const uint32_t Rt2 = (word >> 10u) & 0x1Fu; (void)Rt2;
-                  const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                  const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                  (void)word;
-                  const uint64_t imm = (uint64_t)(A64_SEXT(imm7, 7) << 3); (void)imm;
-                  out->op = A64_OP_STP_D_OFF;
-                  out->rd = (uint8_t)(Rt);
-                  out->rn = (uint8_t)(Rn);
-                  out->rm = (uint8_t)(0);
-                  out->ra = (uint8_t)(Rt2);
-                  out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_OFFSET, 0, 0));
-                  out->imm = imm;
-                  return true;
-                }
-              }
-            }
-          }
-        } else {
-          if ((word >> 20u) & 1u) {
-            if ((word >> 21u) & 1u) {
-              if ((word & 0xFFF00000u) == 0xD5300000u) {
-                const uint32_t o0 = (word >> 19u) & 0x1u; (void)o0;
-                const uint32_t op1 = (word >> 16u) & 0x7u; (void)op1;
-                const uint32_t CRn = (word >> 12u) & 0xFu; (void)CRn;
-                const uint32_t CRm = (word >> 8u) & 0xFu; (void)CRm;
-                const uint32_t op2 = (word >> 5u) & 0x7u; (void)op2;
-                const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                (void)word;
-                const uint64_t imm = (uint64_t)(A64_SYSREG_ENCODING(word)); (void)imm;
-                out->op = A64_OP_MRS;
-                out->rd = (uint8_t)(Rt);
-                out->rn = (uint8_t)(0);
-                out->rm = (uint8_t)(0);
-                out->ra = (uint8_t)(0);
-                out->aux = (uint16_t)(0);
-                out->imm = imm;
-                return true;
-              }
-            } else {
-              if ((word & 0xFFF00000u) == 0xD5100000u) {
-                const uint32_t o0 = (word >> 19u) & 0x1u; (void)o0;
-                const uint32_t op1 = (word >> 16u) & 0x7u; (void)op1;
-                const uint32_t CRn = (word >> 12u) & 0xFu; (void)CRn;
-                const uint32_t CRm = (word >> 8u) & 0xFu; (void)CRm;
-                const uint32_t op2 = (word >> 5u) & 0x7u; (void)op2;
-                const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                (void)word;
-                const uint64_t imm = (uint64_t)(A64_SYSREG_ENCODING(word)); (void)imm;
-                out->op = A64_OP_MSR;
-                out->rd = (uint8_t)(Rt);
-                out->rn = (uint8_t)(0);
-                out->rm = (uint8_t)(0);
-                out->ra = (uint8_t)(0);
-                out->aux = (uint16_t)(0);
-                out->imm = imm;
-                return true;
-              }
-            }
-          } else {
-            if ((word >> 19u) & 1u) {
-              if ((word & 0xFFF80000u) == 0xD5080000u) {
-                const uint32_t op1 = (word >> 16u) & 0x7u; (void)op1;
-                const uint32_t CRn = (word >> 12u) & 0xFu; (void)CRn;
-                const uint32_t CRm = (word >> 8u) & 0xFu; (void)CRm;
-                const uint32_t op2 = (word >> 5u) & 0x7u; (void)op2;
-                const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                (void)word;
-                const uint64_t imm = (uint64_t)(A64_SYS_OPERAND(word)); (void)imm;
-                out->op = A64_OP_SYS;
-                out->rd = (uint8_t)(Rt);
-                out->rn = (uint8_t)(0);
-                out->rm = (uint8_t)(0);
-                out->ra = (uint8_t)(0);
-                out->aux = (uint16_t)(0);
-                out->imm = imm;
-                return true;
-              }
-            } else {
-              if ((word >> 12u) & 1u) {
-                if ((word >> 6u) & 1u) {
-                  if ((word >> 7u) & 1u) {
-                    if ((word & 0xFFFFF0FFu) == 0xD50330DFu) {
-                      const uint32_t CRm = (word >> 8u) & 0xFu; (void)CRm;
+                if ((word >> 10u) & 1u) {
+                  if ((word >> 11u) & 1u) {
+                    if ((word & 0xFFE00C00u) == 0x7C000C00u) {
+                      const uint32_t imm9 = (word >> 12u) & 0x1FFu; (void)imm9;
+                      const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                      const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
                       (void)word;
-                      const uint64_t imm = (uint64_t)(0); (void)imm;
-                      out->op = A64_OP_ISB;
-                      out->rd = (uint8_t)(0);
-                      out->rn = (uint8_t)(0);
+                      const uint64_t imm = (uint64_t)(A64_SEXT(imm9, 9)); (void)imm;
+                      out->op = A64_OP_STR_H_PRE;
+                      out->rd = (uint8_t)(Rt);
+                      out->rn = (uint8_t)(Rn);
                       out->rm = (uint8_t)(0);
                       out->ra = (uint8_t)(0);
-                      out->aux = (uint16_t)(CRm);
+                      out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_PRE, 0, 0));
                       out->imm = imm;
                       return true;
                     }
                   } else {
-                    if ((word & 0xFFFFF0FFu) == 0xD503305Fu) {
-                      const uint32_t CRm = (word >> 8u) & 0xFu; (void)CRm;
+                    if ((word & 0xFFE00C00u) == 0x7C000400u) {
+                      const uint32_t imm9 = (word >> 12u) & 0x1FFu; (void)imm9;
+                      const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                      const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
                       (void)word;
-                      const uint64_t imm = (uint64_t)(0); (void)imm;
-                      out->op = A64_OP_CLREX;
-                      out->rd = (uint8_t)(0);
-                      out->rn = (uint8_t)(0);
+                      const uint64_t imm = (uint64_t)(A64_SEXT(imm9, 9)); (void)imm;
+                      out->op = A64_OP_STR_H_POST;
+                      out->rd = (uint8_t)(Rt);
+                      out->rn = (uint8_t)(Rn);
                       out->rm = (uint8_t)(0);
                       out->ra = (uint8_t)(0);
-                      out->aux = (uint16_t)(0);
+                      out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_POST, 0, 0));
                       out->imm = imm;
                       return true;
                     }
                   }
                 } else {
-                  if ((word >> 5u) & 1u) {
-                    if ((word & 0xFFFFF0FFu) == 0xD50330BFu) {
-                      const uint32_t CRm = (word >> 8u) & 0xFu; (void)CRm;
+                  if ((word >> 11u) & 1u) {
+                    if ((word & 0xFFE00C00u) == 0x7C200800u) {
+                      const uint32_t Rm = (word >> 16u) & 0x1Fu; (void)Rm;
+                      const uint32_t option = (word >> 13u) & 0x7u; (void)option;
+                      const uint32_t S = (word >> 12u) & 0x1u; (void)S;
+                      const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                      const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
                       (void)word;
                       const uint64_t imm = (uint64_t)(0); (void)imm;
-                      out->op = A64_OP_DMB;
-                      out->rd = (uint8_t)(0);
-                      out->rn = (uint8_t)(0);
-                      out->rm = (uint8_t)(0);
+                      if (!(option & 2u)) return false;
+                      out->op = A64_OP_STR_H_REG;
+                      out->rd = (uint8_t)(Rt);
+                      out->rn = (uint8_t)(Rn);
+                      out->rm = (uint8_t)(Rm);
                       out->ra = (uint8_t)(0);
-                      out->aux = (uint16_t)(CRm);
+                      out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_REGISTER, option, S));
                       out->imm = imm;
                       return true;
                     }
                   } else {
-                    if ((word & 0xFFFFF0FFu) == 0xD503309Fu) {
-                      const uint32_t CRm = (word >> 8u) & 0xFu; (void)CRm;
+                    if ((word & 0xFFE00C00u) == 0x7C000000u) {
+                      const uint32_t imm9 = (word >> 12u) & 0x1FFu; (void)imm9;
+                      const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                      const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
                       (void)word;
-                      const uint64_t imm = (uint64_t)(0); (void)imm;
-                      out->op = A64_OP_DSB;
-                      out->rd = (uint8_t)(0);
-                      out->rn = (uint8_t)(0);
+                      const uint64_t imm = (uint64_t)(A64_SEXT(imm9, 9)); (void)imm;
+                      out->op = A64_OP_STR_H_UNSC;
+                      out->rd = (uint8_t)(Rt);
+                      out->rn = (uint8_t)(Rn);
                       out->rm = (uint8_t)(0);
                       out->ra = (uint8_t)(0);
-                      out->aux = (uint16_t)(CRm);
+                      out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_OFFSET, 0, 0));
+                      out->imm = imm;
+                      return true;
+                    }
+                  }
+                }
+              }
+            } else {
+              if ((word >> 23u) & 1u) {
+                if ((word >> 24u) & 1u) {
+                  if ((word & 0xFFC00000u) == 0x6D800000u) {
+                    const uint32_t imm7 = (word >> 15u) & 0x7Fu; (void)imm7;
+                    const uint32_t Rt2 = (word >> 10u) & 0x1Fu; (void)Rt2;
+                    const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                    const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                    (void)word;
+                    const uint64_t imm = (uint64_t)(A64_SEXT(imm7, 7) << 3); (void)imm;
+                    out->op = A64_OP_STP_D_PRE;
+                    out->rd = (uint8_t)(Rt);
+                    out->rn = (uint8_t)(Rn);
+                    out->rm = (uint8_t)(0);
+                    out->ra = (uint8_t)(Rt2);
+                    out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_PRE, 0, 0));
+                    out->imm = imm;
+                    return true;
+                  }
+                } else {
+                  if ((word & 0xFFC00000u) == 0x6C800000u) {
+                    const uint32_t imm7 = (word >> 15u) & 0x7Fu; (void)imm7;
+                    const uint32_t Rt2 = (word >> 10u) & 0x1Fu; (void)Rt2;
+                    const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                    const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                    (void)word;
+                    const uint64_t imm = (uint64_t)(A64_SEXT(imm7, 7) << 3); (void)imm;
+                    out->op = A64_OP_STP_D_POST;
+                    out->rd = (uint8_t)(Rt);
+                    out->rn = (uint8_t)(Rn);
+                    out->rm = (uint8_t)(0);
+                    out->ra = (uint8_t)(Rt2);
+                    out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_POST, 0, 0));
+                    out->imm = imm;
+                    return true;
+                  }
+                }
+              } else {
+                if ((word >> 24u) & 1u) {
+                  if ((word & 0xFFC00000u) == 0x6D000000u) {
+                    const uint32_t imm7 = (word >> 15u) & 0x7Fu; (void)imm7;
+                    const uint32_t Rt2 = (word >> 10u) & 0x1Fu; (void)Rt2;
+                    const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                    const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                    (void)word;
+                    const uint64_t imm = (uint64_t)(A64_SEXT(imm7, 7) << 3); (void)imm;
+                    out->op = A64_OP_STP_D_OFF;
+                    out->rd = (uint8_t)(Rt);
+                    out->rn = (uint8_t)(Rn);
+                    out->rm = (uint8_t)(0);
+                    out->ra = (uint8_t)(Rt2);
+                    out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_OFFSET, 0, 0));
+                    out->imm = imm;
+                    return true;
+                  }
+                } else {
+                  if ((word & 0xFFC00000u) == 0x6C000000u) {
+                    const uint32_t imm7 = (word >> 15u) & 0x7Fu; (void)imm7;
+                    const uint32_t Rt2 = (word >> 10u) & 0x1Fu; (void)Rt2;
+                    const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                    const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                    (void)word;
+                    const uint64_t imm = (uint64_t)(A64_SEXT(imm7, 7) << 3); (void)imm;
+                    out->op = A64_OP_STNP_D;
+                    out->rd = (uint8_t)(Rt);
+                    out->rn = (uint8_t)(Rn);
+                    out->rm = (uint8_t)(0);
+                    out->ra = (uint8_t)(Rt2);
+                    out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_OFFSET, 0, 0));
+                    out->imm = imm;
+                    return true;
+                  }
+                }
+              }
+            }
+          }
+        }
+      } else {
+        if ((word >> 24u) & 1u) {
+          if ((word >> 28u) & 1u) {
+            if ((word >> 27u) & 1u) {
+              if ((word >> 22u) & 1u) {
+                if ((word >> 23u) & 1u) {
+                  if ((word & 0xFFC00000u) == 0x3DC00000u) {
+                    const uint32_t imm12 = (word >> 10u) & 0xFFFu; (void)imm12;
+                    const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                    const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                    (void)word;
+                    const uint64_t imm = (uint64_t)((uint64_t)imm12 << 4); (void)imm;
+                    out->op = A64_OP_LDR_Q_UIMM;
+                    out->rd = (uint8_t)(Rt);
+                    out->rn = (uint8_t)(Rn);
+                    out->rm = (uint8_t)(0);
+                    out->ra = (uint8_t)(0);
+                    out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_OFFSET, 0, 0));
+                    out->imm = imm;
+                    return true;
+                  }
+                } else {
+                  if ((word >> 31u) & 1u) {
+                    if ((word & 0xFFC00000u) == 0xBD400000u) {
+                      const uint32_t imm12 = (word >> 10u) & 0xFFFu; (void)imm12;
+                      const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                      const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                      (void)word;
+                      const uint64_t imm = (uint64_t)((uint64_t)imm12 << 2); (void)imm;
+                      out->op = A64_OP_LDR_S_UIMM;
+                      out->rd = (uint8_t)(Rt);
+                      out->rn = (uint8_t)(Rn);
+                      out->rm = (uint8_t)(0);
+                      out->ra = (uint8_t)(0);
+                      out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_OFFSET, 0, 0));
+                      out->imm = imm;
+                      return true;
+                    }
+                  } else {
+                    if ((word & 0xFFC00000u) == 0x3D400000u) {
+                      const uint32_t imm12 = (word >> 10u) & 0xFFFu; (void)imm12;
+                      const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                      const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                      (void)word;
+                      const uint64_t imm = (uint64_t)((uint64_t)imm12 << 0); (void)imm;
+                      out->op = A64_OP_LDR_B_UIMM;
+                      out->rd = (uint8_t)(Rt);
+                      out->rn = (uint8_t)(Rn);
+                      out->rm = (uint8_t)(0);
+                      out->ra = (uint8_t)(0);
+                      out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_OFFSET, 0, 0));
                       out->imm = imm;
                       return true;
                     }
                   }
                 }
               } else {
-                if ((word >> 0u) & 1u) {
-                  if ((word >> 1u) & 1u) {
-                    if ((word >> 2u) & 1u) {
-                      if ((word >> 3u) & 1u) {
-                        if ((word >> 4u) & 1u) {
-                          if ((word >> 13u) & 1u) {
-                            if ((word >> 14u) & 1u) {
-                            } else {
-                              if ((word >> 15u) & 1u) {
+                if ((word >> 23u) & 1u) {
+                  if ((word & 0xFFC00000u) == 0x3D800000u) {
+                    const uint32_t imm12 = (word >> 10u) & 0xFFFu; (void)imm12;
+                    const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                    const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                    (void)word;
+                    const uint64_t imm = (uint64_t)((uint64_t)imm12 << 4); (void)imm;
+                    out->op = A64_OP_STR_Q_UIMM;
+                    out->rd = (uint8_t)(Rt);
+                    out->rn = (uint8_t)(Rn);
+                    out->rm = (uint8_t)(0);
+                    out->ra = (uint8_t)(0);
+                    out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_OFFSET, 0, 0));
+                    out->imm = imm;
+                    return true;
+                  }
+                } else {
+                  if ((word >> 31u) & 1u) {
+                    if ((word & 0xFFC00000u) == 0xBD000000u) {
+                      const uint32_t imm12 = (word >> 10u) & 0xFFFu; (void)imm12;
+                      const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                      const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                      (void)word;
+                      const uint64_t imm = (uint64_t)((uint64_t)imm12 << 2); (void)imm;
+                      out->op = A64_OP_STR_S_UIMM;
+                      out->rd = (uint8_t)(Rt);
+                      out->rn = (uint8_t)(Rn);
+                      out->rm = (uint8_t)(0);
+                      out->ra = (uint8_t)(0);
+                      out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_OFFSET, 0, 0));
+                      out->imm = imm;
+                      return true;
+                    }
+                  } else {
+                    if ((word & 0xFFC00000u) == 0x3D000000u) {
+                      const uint32_t imm12 = (word >> 10u) & 0xFFFu; (void)imm12;
+                      const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                      const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                      (void)word;
+                      const uint64_t imm = (uint64_t)((uint64_t)imm12 << 0); (void)imm;
+                      out->op = A64_OP_STR_B_UIMM;
+                      out->rd = (uint8_t)(Rt);
+                      out->rn = (uint8_t)(Rn);
+                      out->rm = (uint8_t)(0);
+                      out->ra = (uint8_t)(0);
+                      out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_OFFSET, 0, 0));
+                      out->imm = imm;
+                      return true;
+                    }
+                  }
+                }
+              }
+            } else {
+              if ((word >> 25u) & 1u) {
+                if ((word & 0x7F000000u) == 0x37000000u) {
+                  const uint32_t b5 = (word >> 31u) & 0x1u; (void)b5;
+                  const uint32_t b40 = (word >> 19u) & 0x1Fu; (void)b40;
+                  const uint32_t imm14 = (word >> 5u) & 0x3FFFu; (void)imm14;
+                  const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                  (void)word;
+                  const uint64_t imm = (uint64_t)(A64_SEXT(imm14, 14) << 2); (void)imm;
+                  out->op = A64_OP_TBNZ;
+                  out->rd = (uint8_t)(Rt);
+                  out->rn = (uint8_t)(0);
+                  out->rm = (uint8_t)(0);
+                  out->ra = (uint8_t)(0);
+                  out->aux = (uint16_t)(A64_AUX_TEST_BRANCH(1, (b5 << 5) | b40));
+                  out->imm = imm;
+                  return true;
+                }
+              } else {
+                if ((word >> 31u) & 1u) {
+                  if ((word & 0xFF000000u) == 0xB5000000u) {
+                    const uint32_t imm19 = (word >> 5u) & 0x7FFFFu; (void)imm19;
+                    const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                    (void)word;
+                    const uint64_t imm = (uint64_t)(A64_SEXT(imm19, 19) << 2); (void)imm;
+                    out->op = A64_OP_CBNZ_X;
+                    out->rd = (uint8_t)(Rt);
+                    out->rn = (uint8_t)(0);
+                    out->rm = (uint8_t)(0);
+                    out->ra = (uint8_t)(0);
+                    out->aux = (uint16_t)(1);
+                    out->imm = imm;
+                    return true;
+                  }
+                } else {
+                  if ((word & 0xFF000000u) == 0x35000000u) {
+                    const uint32_t imm19 = (word >> 5u) & 0x7FFFFu; (void)imm19;
+                    const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                    (void)word;
+                    const uint64_t imm = (uint64_t)(A64_SEXT(imm19, 19) << 2); (void)imm;
+                    out->op = A64_OP_CBNZ_W;
+                    out->rd = (uint8_t)(Rt);
+                    out->rn = (uint8_t)(0);
+                    out->rm = (uint8_t)(0);
+                    out->ra = (uint8_t)(0);
+                    out->aux = (uint16_t)(1);
+                    out->imm = imm;
+                    return true;
+                  }
+                }
+              }
+            }
+          } else {
+            if ((word >> 22u) & 1u) {
+              if ((word >> 23u) & 1u) {
+                if ((word >> 31u) & 1u) {
+                  if ((word & 0xFFC00000u) == 0xADC00000u) {
+                    const uint32_t imm7 = (word >> 15u) & 0x7Fu; (void)imm7;
+                    const uint32_t Rt2 = (word >> 10u) & 0x1Fu; (void)Rt2;
+                    const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                    const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                    (void)word;
+                    const uint64_t imm = (uint64_t)(A64_SEXT(imm7, 7) << 4); (void)imm;
+                    out->op = A64_OP_LDP_Q_PRE;
+                    out->rd = (uint8_t)(Rt);
+                    out->rn = (uint8_t)(Rn);
+                    out->rm = (uint8_t)(0);
+                    out->ra = (uint8_t)(Rt2);
+                    out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_PRE, 0, 0));
+                    out->imm = imm;
+                    return true;
+                  }
+                } else {
+                  if ((word & 0xFFC00000u) == 0x2DC00000u) {
+                    const uint32_t imm7 = (word >> 15u) & 0x7Fu; (void)imm7;
+                    const uint32_t Rt2 = (word >> 10u) & 0x1Fu; (void)Rt2;
+                    const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                    const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                    (void)word;
+                    const uint64_t imm = (uint64_t)(A64_SEXT(imm7, 7) << 2); (void)imm;
+                    out->op = A64_OP_LDP_S_PRE;
+                    out->rd = (uint8_t)(Rt);
+                    out->rn = (uint8_t)(Rn);
+                    out->rm = (uint8_t)(0);
+                    out->ra = (uint8_t)(Rt2);
+                    out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_PRE, 0, 0));
+                    out->imm = imm;
+                    return true;
+                  }
+                }
+              } else {
+                if ((word >> 31u) & 1u) {
+                  if ((word & 0xFFC00000u) == 0xAD400000u) {
+                    const uint32_t imm7 = (word >> 15u) & 0x7Fu; (void)imm7;
+                    const uint32_t Rt2 = (word >> 10u) & 0x1Fu; (void)Rt2;
+                    const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                    const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                    (void)word;
+                    const uint64_t imm = (uint64_t)(A64_SEXT(imm7, 7) << 4); (void)imm;
+                    out->op = A64_OP_LDP_Q_OFF;
+                    out->rd = (uint8_t)(Rt);
+                    out->rn = (uint8_t)(Rn);
+                    out->rm = (uint8_t)(0);
+                    out->ra = (uint8_t)(Rt2);
+                    out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_OFFSET, 0, 0));
+                    out->imm = imm;
+                    return true;
+                  }
+                } else {
+                  if ((word & 0xFFC00000u) == 0x2D400000u) {
+                    const uint32_t imm7 = (word >> 15u) & 0x7Fu; (void)imm7;
+                    const uint32_t Rt2 = (word >> 10u) & 0x1Fu; (void)Rt2;
+                    const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                    const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                    (void)word;
+                    const uint64_t imm = (uint64_t)(A64_SEXT(imm7, 7) << 2); (void)imm;
+                    out->op = A64_OP_LDP_S_OFF;
+                    out->rd = (uint8_t)(Rt);
+                    out->rn = (uint8_t)(Rn);
+                    out->rm = (uint8_t)(0);
+                    out->ra = (uint8_t)(Rt2);
+                    out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_OFFSET, 0, 0));
+                    out->imm = imm;
+                    return true;
+                  }
+                }
+              }
+            } else {
+              if ((word >> 23u) & 1u) {
+                if ((word >> 31u) & 1u) {
+                  if ((word & 0xFFC00000u) == 0xAD800000u) {
+                    const uint32_t imm7 = (word >> 15u) & 0x7Fu; (void)imm7;
+                    const uint32_t Rt2 = (word >> 10u) & 0x1Fu; (void)Rt2;
+                    const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                    const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                    (void)word;
+                    const uint64_t imm = (uint64_t)(A64_SEXT(imm7, 7) << 4); (void)imm;
+                    out->op = A64_OP_STP_Q_PRE;
+                    out->rd = (uint8_t)(Rt);
+                    out->rn = (uint8_t)(Rn);
+                    out->rm = (uint8_t)(0);
+                    out->ra = (uint8_t)(Rt2);
+                    out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_PRE, 0, 0));
+                    out->imm = imm;
+                    return true;
+                  }
+                } else {
+                  if ((word & 0xFFC00000u) == 0x2D800000u) {
+                    const uint32_t imm7 = (word >> 15u) & 0x7Fu; (void)imm7;
+                    const uint32_t Rt2 = (word >> 10u) & 0x1Fu; (void)Rt2;
+                    const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                    const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                    (void)word;
+                    const uint64_t imm = (uint64_t)(A64_SEXT(imm7, 7) << 2); (void)imm;
+                    out->op = A64_OP_STP_S_PRE;
+                    out->rd = (uint8_t)(Rt);
+                    out->rn = (uint8_t)(Rn);
+                    out->rm = (uint8_t)(0);
+                    out->ra = (uint8_t)(Rt2);
+                    out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_PRE, 0, 0));
+                    out->imm = imm;
+                    return true;
+                  }
+                }
+              } else {
+                if ((word >> 31u) & 1u) {
+                  if ((word & 0xFFC00000u) == 0xAD000000u) {
+                    const uint32_t imm7 = (word >> 15u) & 0x7Fu; (void)imm7;
+                    const uint32_t Rt2 = (word >> 10u) & 0x1Fu; (void)Rt2;
+                    const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                    const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                    (void)word;
+                    const uint64_t imm = (uint64_t)(A64_SEXT(imm7, 7) << 4); (void)imm;
+                    out->op = A64_OP_STP_Q_OFF;
+                    out->rd = (uint8_t)(Rt);
+                    out->rn = (uint8_t)(Rn);
+                    out->rm = (uint8_t)(0);
+                    out->ra = (uint8_t)(Rt2);
+                    out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_OFFSET, 0, 0));
+                    out->imm = imm;
+                    return true;
+                  }
+                } else {
+                  if ((word & 0xFFC00000u) == 0x2D000000u) {
+                    const uint32_t imm7 = (word >> 15u) & 0x7Fu; (void)imm7;
+                    const uint32_t Rt2 = (word >> 10u) & 0x1Fu; (void)Rt2;
+                    const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                    const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                    (void)word;
+                    const uint64_t imm = (uint64_t)(A64_SEXT(imm7, 7) << 2); (void)imm;
+                    out->op = A64_OP_STP_S_OFF;
+                    out->rd = (uint8_t)(Rt);
+                    out->rn = (uint8_t)(Rn);
+                    out->rm = (uint8_t)(0);
+                    out->ra = (uint8_t)(Rt2);
+                    out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_OFFSET, 0, 0));
+                    out->imm = imm;
+                    return true;
+                  }
+                }
+              }
+            }
+          }
+        } else {
+          if ((word >> 28u) & 1u) {
+            if ((word >> 27u) & 1u) {
+              if ((word >> 10u) & 1u) {
+                if ((word >> 11u) & 1u) {
+                  if ((word >> 22u) & 1u) {
+                    if ((word >> 23u) & 1u) {
+                      if ((word & 0xFFE00C00u) == 0x3CC00C00u) {
+                        const uint32_t imm9 = (word >> 12u) & 0x1FFu; (void)imm9;
+                        const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                        const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                        (void)word;
+                        const uint64_t imm = (uint64_t)(A64_SEXT(imm9, 9)); (void)imm;
+                        out->op = A64_OP_LDR_Q_PRE;
+                        out->rd = (uint8_t)(Rt);
+                        out->rn = (uint8_t)(Rn);
+                        out->rm = (uint8_t)(0);
+                        out->ra = (uint8_t)(0);
+                        out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_PRE, 0, 0));
+                        out->imm = imm;
+                        return true;
+                      }
+                    } else {
+                      if ((word >> 31u) & 1u) {
+                        if ((word & 0xFFE00C00u) == 0xBC400C00u) {
+                          const uint32_t imm9 = (word >> 12u) & 0x1FFu; (void)imm9;
+                          const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                          const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                          (void)word;
+                          const uint64_t imm = (uint64_t)(A64_SEXT(imm9, 9)); (void)imm;
+                          out->op = A64_OP_LDR_S_PRE;
+                          out->rd = (uint8_t)(Rt);
+                          out->rn = (uint8_t)(Rn);
+                          out->rm = (uint8_t)(0);
+                          out->ra = (uint8_t)(0);
+                          out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_PRE, 0, 0));
+                          out->imm = imm;
+                          return true;
+                        }
+                      } else {
+                        if ((word & 0xFFE00C00u) == 0x3C400C00u) {
+                          const uint32_t imm9 = (word >> 12u) & 0x1FFu; (void)imm9;
+                          const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                          const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                          (void)word;
+                          const uint64_t imm = (uint64_t)(A64_SEXT(imm9, 9)); (void)imm;
+                          out->op = A64_OP_LDR_B_PRE;
+                          out->rd = (uint8_t)(Rt);
+                          out->rn = (uint8_t)(Rn);
+                          out->rm = (uint8_t)(0);
+                          out->ra = (uint8_t)(0);
+                          out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_PRE, 0, 0));
+                          out->imm = imm;
+                          return true;
+                        }
+                      }
+                    }
+                  } else {
+                    if ((word >> 23u) & 1u) {
+                      if ((word & 0xFFE00C00u) == 0x3C800C00u) {
+                        const uint32_t imm9 = (word >> 12u) & 0x1FFu; (void)imm9;
+                        const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                        const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                        (void)word;
+                        const uint64_t imm = (uint64_t)(A64_SEXT(imm9, 9)); (void)imm;
+                        out->op = A64_OP_STR_Q_PRE;
+                        out->rd = (uint8_t)(Rt);
+                        out->rn = (uint8_t)(Rn);
+                        out->rm = (uint8_t)(0);
+                        out->ra = (uint8_t)(0);
+                        out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_PRE, 0, 0));
+                        out->imm = imm;
+                        return true;
+                      }
+                    } else {
+                      if ((word >> 31u) & 1u) {
+                        if ((word & 0xFFE00C00u) == 0xBC000C00u) {
+                          const uint32_t imm9 = (word >> 12u) & 0x1FFu; (void)imm9;
+                          const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                          const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                          (void)word;
+                          const uint64_t imm = (uint64_t)(A64_SEXT(imm9, 9)); (void)imm;
+                          out->op = A64_OP_STR_S_PRE;
+                          out->rd = (uint8_t)(Rt);
+                          out->rn = (uint8_t)(Rn);
+                          out->rm = (uint8_t)(0);
+                          out->ra = (uint8_t)(0);
+                          out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_PRE, 0, 0));
+                          out->imm = imm;
+                          return true;
+                        }
+                      } else {
+                        if ((word & 0xFFE00C00u) == 0x3C000C00u) {
+                          const uint32_t imm9 = (word >> 12u) & 0x1FFu; (void)imm9;
+                          const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                          const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                          (void)word;
+                          const uint64_t imm = (uint64_t)(A64_SEXT(imm9, 9)); (void)imm;
+                          out->op = A64_OP_STR_B_PRE;
+                          out->rd = (uint8_t)(Rt);
+                          out->rn = (uint8_t)(Rn);
+                          out->rm = (uint8_t)(0);
+                          out->ra = (uint8_t)(0);
+                          out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_PRE, 0, 0));
+                          out->imm = imm;
+                          return true;
+                        }
+                      }
+                    }
+                  }
+                } else {
+                  if ((word >> 22u) & 1u) {
+                    if ((word >> 23u) & 1u) {
+                      if ((word & 0xFFE00C00u) == 0x3CC00400u) {
+                        const uint32_t imm9 = (word >> 12u) & 0x1FFu; (void)imm9;
+                        const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                        const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                        (void)word;
+                        const uint64_t imm = (uint64_t)(A64_SEXT(imm9, 9)); (void)imm;
+                        out->op = A64_OP_LDR_Q_POST;
+                        out->rd = (uint8_t)(Rt);
+                        out->rn = (uint8_t)(Rn);
+                        out->rm = (uint8_t)(0);
+                        out->ra = (uint8_t)(0);
+                        out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_POST, 0, 0));
+                        out->imm = imm;
+                        return true;
+                      }
+                    } else {
+                      if ((word >> 31u) & 1u) {
+                        if ((word & 0xFFE00C00u) == 0xBC400400u) {
+                          const uint32_t imm9 = (word >> 12u) & 0x1FFu; (void)imm9;
+                          const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                          const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                          (void)word;
+                          const uint64_t imm = (uint64_t)(A64_SEXT(imm9, 9)); (void)imm;
+                          out->op = A64_OP_LDR_S_POST;
+                          out->rd = (uint8_t)(Rt);
+                          out->rn = (uint8_t)(Rn);
+                          out->rm = (uint8_t)(0);
+                          out->ra = (uint8_t)(0);
+                          out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_POST, 0, 0));
+                          out->imm = imm;
+                          return true;
+                        }
+                      } else {
+                        if ((word & 0xFFE00C00u) == 0x3C400400u) {
+                          const uint32_t imm9 = (word >> 12u) & 0x1FFu; (void)imm9;
+                          const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                          const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                          (void)word;
+                          const uint64_t imm = (uint64_t)(A64_SEXT(imm9, 9)); (void)imm;
+                          out->op = A64_OP_LDR_B_POST;
+                          out->rd = (uint8_t)(Rt);
+                          out->rn = (uint8_t)(Rn);
+                          out->rm = (uint8_t)(0);
+                          out->ra = (uint8_t)(0);
+                          out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_POST, 0, 0));
+                          out->imm = imm;
+                          return true;
+                        }
+                      }
+                    }
+                  } else {
+                    if ((word >> 23u) & 1u) {
+                      if ((word & 0xFFE00C00u) == 0x3C800400u) {
+                        const uint32_t imm9 = (word >> 12u) & 0x1FFu; (void)imm9;
+                        const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                        const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                        (void)word;
+                        const uint64_t imm = (uint64_t)(A64_SEXT(imm9, 9)); (void)imm;
+                        out->op = A64_OP_STR_Q_POST;
+                        out->rd = (uint8_t)(Rt);
+                        out->rn = (uint8_t)(Rn);
+                        out->rm = (uint8_t)(0);
+                        out->ra = (uint8_t)(0);
+                        out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_POST, 0, 0));
+                        out->imm = imm;
+                        return true;
+                      }
+                    } else {
+                      if ((word >> 31u) & 1u) {
+                        if ((word & 0xFFE00C00u) == 0xBC000400u) {
+                          const uint32_t imm9 = (word >> 12u) & 0x1FFu; (void)imm9;
+                          const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                          const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                          (void)word;
+                          const uint64_t imm = (uint64_t)(A64_SEXT(imm9, 9)); (void)imm;
+                          out->op = A64_OP_STR_S_POST;
+                          out->rd = (uint8_t)(Rt);
+                          out->rn = (uint8_t)(Rn);
+                          out->rm = (uint8_t)(0);
+                          out->ra = (uint8_t)(0);
+                          out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_POST, 0, 0));
+                          out->imm = imm;
+                          return true;
+                        }
+                      } else {
+                        if ((word & 0xFFE00C00u) == 0x3C000400u) {
+                          const uint32_t imm9 = (word >> 12u) & 0x1FFu; (void)imm9;
+                          const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                          const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                          (void)word;
+                          const uint64_t imm = (uint64_t)(A64_SEXT(imm9, 9)); (void)imm;
+                          out->op = A64_OP_STR_B_POST;
+                          out->rd = (uint8_t)(Rt);
+                          out->rn = (uint8_t)(Rn);
+                          out->rm = (uint8_t)(0);
+                          out->ra = (uint8_t)(0);
+                          out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_POST, 0, 0));
+                          out->imm = imm;
+                          return true;
+                        }
+                      }
+                    }
+                  }
+                }
+              } else {
+                if ((word >> 11u) & 1u) {
+                  if ((word >> 22u) & 1u) {
+                    if ((word >> 23u) & 1u) {
+                      if ((word & 0xFFE00C00u) == 0x3CE00800u) {
+                        const uint32_t Rm = (word >> 16u) & 0x1Fu; (void)Rm;
+                        const uint32_t option = (word >> 13u) & 0x7u; (void)option;
+                        const uint32_t S = (word >> 12u) & 0x1u; (void)S;
+                        const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                        const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                        (void)word;
+                        const uint64_t imm = (uint64_t)(0); (void)imm;
+                        if (!(option & 2u)) return false;
+                        out->op = A64_OP_LDR_Q_REG;
+                        out->rd = (uint8_t)(Rt);
+                        out->rn = (uint8_t)(Rn);
+                        out->rm = (uint8_t)(Rm);
+                        out->ra = (uint8_t)(0);
+                        out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_REGISTER, option, S));
+                        out->imm = imm;
+                        return true;
+                      }
+                    } else {
+                      if ((word >> 31u) & 1u) {
+                        if ((word & 0xFFE00C00u) == 0xBC600800u) {
+                          const uint32_t Rm = (word >> 16u) & 0x1Fu; (void)Rm;
+                          const uint32_t option = (word >> 13u) & 0x7u; (void)option;
+                          const uint32_t S = (word >> 12u) & 0x1u; (void)S;
+                          const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                          const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                          (void)word;
+                          const uint64_t imm = (uint64_t)(0); (void)imm;
+                          if (!(option & 2u)) return false;
+                          out->op = A64_OP_LDR_S_REG;
+                          out->rd = (uint8_t)(Rt);
+                          out->rn = (uint8_t)(Rn);
+                          out->rm = (uint8_t)(Rm);
+                          out->ra = (uint8_t)(0);
+                          out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_REGISTER, option, S));
+                          out->imm = imm;
+                          return true;
+                        }
+                      } else {
+                        if ((word & 0xFFE00C00u) == 0x3C600800u) {
+                          const uint32_t Rm = (word >> 16u) & 0x1Fu; (void)Rm;
+                          const uint32_t option = (word >> 13u) & 0x7u; (void)option;
+                          const uint32_t S = (word >> 12u) & 0x1u; (void)S;
+                          const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                          const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                          (void)word;
+                          const uint64_t imm = (uint64_t)(0); (void)imm;
+                          if (!(option & 2u)) return false;
+                          out->op = A64_OP_LDR_B_REG;
+                          out->rd = (uint8_t)(Rt);
+                          out->rn = (uint8_t)(Rn);
+                          out->rm = (uint8_t)(Rm);
+                          out->ra = (uint8_t)(0);
+                          out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_REGISTER, option, S));
+                          out->imm = imm;
+                          return true;
+                        }
+                      }
+                    }
+                  } else {
+                    if ((word >> 23u) & 1u) {
+                      if ((word & 0xFFE00C00u) == 0x3CA00800u) {
+                        const uint32_t Rm = (word >> 16u) & 0x1Fu; (void)Rm;
+                        const uint32_t option = (word >> 13u) & 0x7u; (void)option;
+                        const uint32_t S = (word >> 12u) & 0x1u; (void)S;
+                        const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                        const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                        (void)word;
+                        const uint64_t imm = (uint64_t)(0); (void)imm;
+                        if (!(option & 2u)) return false;
+                        out->op = A64_OP_STR_Q_REG;
+                        out->rd = (uint8_t)(Rt);
+                        out->rn = (uint8_t)(Rn);
+                        out->rm = (uint8_t)(Rm);
+                        out->ra = (uint8_t)(0);
+                        out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_REGISTER, option, S));
+                        out->imm = imm;
+                        return true;
+                      }
+                    } else {
+                      if ((word >> 31u) & 1u) {
+                        if ((word & 0xFFE00C00u) == 0xBC200800u) {
+                          const uint32_t Rm = (word >> 16u) & 0x1Fu; (void)Rm;
+                          const uint32_t option = (word >> 13u) & 0x7u; (void)option;
+                          const uint32_t S = (word >> 12u) & 0x1u; (void)S;
+                          const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                          const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                          (void)word;
+                          const uint64_t imm = (uint64_t)(0); (void)imm;
+                          if (!(option & 2u)) return false;
+                          out->op = A64_OP_STR_S_REG;
+                          out->rd = (uint8_t)(Rt);
+                          out->rn = (uint8_t)(Rn);
+                          out->rm = (uint8_t)(Rm);
+                          out->ra = (uint8_t)(0);
+                          out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_REGISTER, option, S));
+                          out->imm = imm;
+                          return true;
+                        }
+                      } else {
+                        if ((word & 0xFFE00C00u) == 0x3C200800u) {
+                          const uint32_t Rm = (word >> 16u) & 0x1Fu; (void)Rm;
+                          const uint32_t option = (word >> 13u) & 0x7u; (void)option;
+                          const uint32_t S = (word >> 12u) & 0x1u; (void)S;
+                          const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                          const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                          (void)word;
+                          const uint64_t imm = (uint64_t)(0); (void)imm;
+                          if (!(option & 2u)) return false;
+                          out->op = A64_OP_STR_B_REG;
+                          out->rd = (uint8_t)(Rt);
+                          out->rn = (uint8_t)(Rn);
+                          out->rm = (uint8_t)(Rm);
+                          out->ra = (uint8_t)(0);
+                          out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_REGISTER, option, S));
+                          out->imm = imm;
+                          return true;
+                        }
+                      }
+                    }
+                  }
+                } else {
+                  if ((word >> 22u) & 1u) {
+                    if ((word >> 23u) & 1u) {
+                      if ((word & 0xFFE00C00u) == 0x3CC00000u) {
+                        const uint32_t imm9 = (word >> 12u) & 0x1FFu; (void)imm9;
+                        const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                        const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                        (void)word;
+                        const uint64_t imm = (uint64_t)(A64_SEXT(imm9, 9)); (void)imm;
+                        out->op = A64_OP_LDR_Q_UNSC;
+                        out->rd = (uint8_t)(Rt);
+                        out->rn = (uint8_t)(Rn);
+                        out->rm = (uint8_t)(0);
+                        out->ra = (uint8_t)(0);
+                        out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_OFFSET, 0, 0));
+                        out->imm = imm;
+                        return true;
+                      }
+                    } else {
+                      if ((word >> 31u) & 1u) {
+                        if ((word & 0xFFE00C00u) == 0xBC400000u) {
+                          const uint32_t imm9 = (word >> 12u) & 0x1FFu; (void)imm9;
+                          const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                          const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                          (void)word;
+                          const uint64_t imm = (uint64_t)(A64_SEXT(imm9, 9)); (void)imm;
+                          out->op = A64_OP_LDR_S_UNSC;
+                          out->rd = (uint8_t)(Rt);
+                          out->rn = (uint8_t)(Rn);
+                          out->rm = (uint8_t)(0);
+                          out->ra = (uint8_t)(0);
+                          out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_OFFSET, 0, 0));
+                          out->imm = imm;
+                          return true;
+                        }
+                      } else {
+                        if ((word & 0xFFE00C00u) == 0x3C400000u) {
+                          const uint32_t imm9 = (word >> 12u) & 0x1FFu; (void)imm9;
+                          const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                          const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                          (void)word;
+                          const uint64_t imm = (uint64_t)(A64_SEXT(imm9, 9)); (void)imm;
+                          out->op = A64_OP_LDR_B_UNSC;
+                          out->rd = (uint8_t)(Rt);
+                          out->rn = (uint8_t)(Rn);
+                          out->rm = (uint8_t)(0);
+                          out->ra = (uint8_t)(0);
+                          out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_OFFSET, 0, 0));
+                          out->imm = imm;
+                          return true;
+                        }
+                      }
+                    }
+                  } else {
+                    if ((word >> 23u) & 1u) {
+                      if ((word & 0xFFE00C00u) == 0x3C800000u) {
+                        const uint32_t imm9 = (word >> 12u) & 0x1FFu; (void)imm9;
+                        const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                        const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                        (void)word;
+                        const uint64_t imm = (uint64_t)(A64_SEXT(imm9, 9)); (void)imm;
+                        out->op = A64_OP_STR_Q_UNSC;
+                        out->rd = (uint8_t)(Rt);
+                        out->rn = (uint8_t)(Rn);
+                        out->rm = (uint8_t)(0);
+                        out->ra = (uint8_t)(0);
+                        out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_OFFSET, 0, 0));
+                        out->imm = imm;
+                        return true;
+                      }
+                    } else {
+                      if ((word >> 31u) & 1u) {
+                        if ((word & 0xFFE00C00u) == 0xBC000000u) {
+                          const uint32_t imm9 = (word >> 12u) & 0x1FFu; (void)imm9;
+                          const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                          const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                          (void)word;
+                          const uint64_t imm = (uint64_t)(A64_SEXT(imm9, 9)); (void)imm;
+                          out->op = A64_OP_STR_S_UNSC;
+                          out->rd = (uint8_t)(Rt);
+                          out->rn = (uint8_t)(Rn);
+                          out->rm = (uint8_t)(0);
+                          out->ra = (uint8_t)(0);
+                          out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_OFFSET, 0, 0));
+                          out->imm = imm;
+                          return true;
+                        }
+                      } else {
+                        if ((word & 0xFFE00C00u) == 0x3C000000u) {
+                          const uint32_t imm9 = (word >> 12u) & 0x1FFu; (void)imm9;
+                          const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                          const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                          (void)word;
+                          const uint64_t imm = (uint64_t)(A64_SEXT(imm9, 9)); (void)imm;
+                          out->op = A64_OP_STR_B_UNSC;
+                          out->rd = (uint8_t)(Rt);
+                          out->rn = (uint8_t)(Rn);
+                          out->rm = (uint8_t)(0);
+                          out->ra = (uint8_t)(0);
+                          out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_OFFSET, 0, 0));
+                          out->imm = imm;
+                          return true;
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            } else {
+              if ((word >> 25u) & 1u) {
+                if ((word & 0x7F000000u) == 0x36000000u) {
+                  const uint32_t b5 = (word >> 31u) & 0x1u; (void)b5;
+                  const uint32_t b40 = (word >> 19u) & 0x1Fu; (void)b40;
+                  const uint32_t imm14 = (word >> 5u) & 0x3FFFu; (void)imm14;
+                  const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                  (void)word;
+                  const uint64_t imm = (uint64_t)(A64_SEXT(imm14, 14) << 2); (void)imm;
+                  out->op = A64_OP_TBZ;
+                  out->rd = (uint8_t)(Rt);
+                  out->rn = (uint8_t)(0);
+                  out->rm = (uint8_t)(0);
+                  out->ra = (uint8_t)(0);
+                  out->aux = (uint16_t)(A64_AUX_TEST_BRANCH(0, (b5 << 5) | b40));
+                  out->imm = imm;
+                  return true;
+                }
+              } else {
+                if ((word >> 31u) & 1u) {
+                  if ((word & 0xFF000000u) == 0xB4000000u) {
+                    const uint32_t imm19 = (word >> 5u) & 0x7FFFFu; (void)imm19;
+                    const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                    (void)word;
+                    const uint64_t imm = (uint64_t)(A64_SEXT(imm19, 19) << 2); (void)imm;
+                    out->op = A64_OP_CBZ_X;
+                    out->rd = (uint8_t)(Rt);
+                    out->rn = (uint8_t)(0);
+                    out->rm = (uint8_t)(0);
+                    out->ra = (uint8_t)(0);
+                    out->aux = (uint16_t)(0);
+                    out->imm = imm;
+                    return true;
+                  }
+                } else {
+                  if ((word & 0xFF000000u) == 0x34000000u) {
+                    const uint32_t imm19 = (word >> 5u) & 0x7FFFFu; (void)imm19;
+                    const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                    (void)word;
+                    const uint64_t imm = (uint64_t)(A64_SEXT(imm19, 19) << 2); (void)imm;
+                    out->op = A64_OP_CBZ_W;
+                    out->rd = (uint8_t)(Rt);
+                    out->rn = (uint8_t)(0);
+                    out->rm = (uint8_t)(0);
+                    out->ra = (uint8_t)(0);
+                    out->aux = (uint16_t)(0);
+                    out->imm = imm;
+                    return true;
+                  }
+                }
+              }
+            }
+          } else {
+            if ((word >> 22u) & 1u) {
+              if ((word >> 23u) & 1u) {
+                if ((word >> 31u) & 1u) {
+                  if ((word & 0xFFC00000u) == 0xACC00000u) {
+                    const uint32_t imm7 = (word >> 15u) & 0x7Fu; (void)imm7;
+                    const uint32_t Rt2 = (word >> 10u) & 0x1Fu; (void)Rt2;
+                    const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                    const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                    (void)word;
+                    const uint64_t imm = (uint64_t)(A64_SEXT(imm7, 7) << 4); (void)imm;
+                    out->op = A64_OP_LDP_Q_POST;
+                    out->rd = (uint8_t)(Rt);
+                    out->rn = (uint8_t)(Rn);
+                    out->rm = (uint8_t)(0);
+                    out->ra = (uint8_t)(Rt2);
+                    out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_POST, 0, 0));
+                    out->imm = imm;
+                    return true;
+                  }
+                } else {
+                  if ((word & 0xFFC00000u) == 0x2CC00000u) {
+                    const uint32_t imm7 = (word >> 15u) & 0x7Fu; (void)imm7;
+                    const uint32_t Rt2 = (word >> 10u) & 0x1Fu; (void)Rt2;
+                    const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                    const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                    (void)word;
+                    const uint64_t imm = (uint64_t)(A64_SEXT(imm7, 7) << 2); (void)imm;
+                    out->op = A64_OP_LDP_S_POST;
+                    out->rd = (uint8_t)(Rt);
+                    out->rn = (uint8_t)(Rn);
+                    out->rm = (uint8_t)(0);
+                    out->ra = (uint8_t)(Rt2);
+                    out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_POST, 0, 0));
+                    out->imm = imm;
+                    return true;
+                  }
+                }
+              } else {
+                if ((word >> 31u) & 1u) {
+                  if ((word & 0xFFC00000u) == 0xAC400000u) {
+                    const uint32_t imm7 = (word >> 15u) & 0x7Fu; (void)imm7;
+                    const uint32_t Rt2 = (word >> 10u) & 0x1Fu; (void)Rt2;
+                    const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                    const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                    (void)word;
+                    const uint64_t imm = (uint64_t)(A64_SEXT(imm7, 7) << 4); (void)imm;
+                    out->op = A64_OP_LDNP_Q;
+                    out->rd = (uint8_t)(Rt);
+                    out->rn = (uint8_t)(Rn);
+                    out->rm = (uint8_t)(0);
+                    out->ra = (uint8_t)(Rt2);
+                    out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_OFFSET, 0, 0));
+                    out->imm = imm;
+                    return true;
+                  }
+                } else {
+                  if ((word & 0xFFC00000u) == 0x2C400000u) {
+                    const uint32_t imm7 = (word >> 15u) & 0x7Fu; (void)imm7;
+                    const uint32_t Rt2 = (word >> 10u) & 0x1Fu; (void)Rt2;
+                    const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                    const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                    (void)word;
+                    const uint64_t imm = (uint64_t)(A64_SEXT(imm7, 7) << 2); (void)imm;
+                    out->op = A64_OP_LDNP_S;
+                    out->rd = (uint8_t)(Rt);
+                    out->rn = (uint8_t)(Rn);
+                    out->rm = (uint8_t)(0);
+                    out->ra = (uint8_t)(Rt2);
+                    out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_OFFSET, 0, 0));
+                    out->imm = imm;
+                    return true;
+                  }
+                }
+              }
+            } else {
+              if ((word >> 23u) & 1u) {
+                if ((word >> 31u) & 1u) {
+                  if ((word & 0xFFC00000u) == 0xAC800000u) {
+                    const uint32_t imm7 = (word >> 15u) & 0x7Fu; (void)imm7;
+                    const uint32_t Rt2 = (word >> 10u) & 0x1Fu; (void)Rt2;
+                    const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                    const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                    (void)word;
+                    const uint64_t imm = (uint64_t)(A64_SEXT(imm7, 7) << 4); (void)imm;
+                    out->op = A64_OP_STP_Q_POST;
+                    out->rd = (uint8_t)(Rt);
+                    out->rn = (uint8_t)(Rn);
+                    out->rm = (uint8_t)(0);
+                    out->ra = (uint8_t)(Rt2);
+                    out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_POST, 0, 0));
+                    out->imm = imm;
+                    return true;
+                  }
+                } else {
+                  if ((word & 0xFFC00000u) == 0x2C800000u) {
+                    const uint32_t imm7 = (word >> 15u) & 0x7Fu; (void)imm7;
+                    const uint32_t Rt2 = (word >> 10u) & 0x1Fu; (void)Rt2;
+                    const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                    const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                    (void)word;
+                    const uint64_t imm = (uint64_t)(A64_SEXT(imm7, 7) << 2); (void)imm;
+                    out->op = A64_OP_STP_S_POST;
+                    out->rd = (uint8_t)(Rt);
+                    out->rn = (uint8_t)(Rn);
+                    out->rm = (uint8_t)(0);
+                    out->ra = (uint8_t)(Rt2);
+                    out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_POST, 0, 0));
+                    out->imm = imm;
+                    return true;
+                  }
+                }
+              } else {
+                if ((word >> 31u) & 1u) {
+                  if ((word & 0xFFC00000u) == 0xAC000000u) {
+                    const uint32_t imm7 = (word >> 15u) & 0x7Fu; (void)imm7;
+                    const uint32_t Rt2 = (word >> 10u) & 0x1Fu; (void)Rt2;
+                    const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                    const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                    (void)word;
+                    const uint64_t imm = (uint64_t)(A64_SEXT(imm7, 7) << 4); (void)imm;
+                    out->op = A64_OP_STNP_Q;
+                    out->rd = (uint8_t)(Rt);
+                    out->rn = (uint8_t)(Rn);
+                    out->rm = (uint8_t)(0);
+                    out->ra = (uint8_t)(Rt2);
+                    out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_OFFSET, 0, 0));
+                    out->imm = imm;
+                    return true;
+                  }
+                } else {
+                  if ((word & 0xFFC00000u) == 0x2C000000u) {
+                    const uint32_t imm7 = (word >> 15u) & 0x7Fu; (void)imm7;
+                    const uint32_t Rt2 = (word >> 10u) & 0x1Fu; (void)Rt2;
+                    const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                    const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                    (void)word;
+                    const uint64_t imm = (uint64_t)(A64_SEXT(imm7, 7) << 2); (void)imm;
+                    out->op = A64_OP_STNP_S;
+                    out->rd = (uint8_t)(Rt);
+                    out->rn = (uint8_t)(Rn);
+                    out->rm = (uint8_t)(0);
+                    out->ra = (uint8_t)(Rt2);
+                    out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_OFFSET, 0, 0));
+                    out->imm = imm;
+                    return true;
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    } else {
+      if ((word >> 31u) & 1u) {
+        if ((word >> 30u) & 1u) {
+          if ((word >> 24u) & 1u) {
+            if ((word >> 20u) & 1u) {
+              if ((word >> 21u) & 1u) {
+                if ((word & 0xFFF00000u) == 0xD5300000u) {
+                  const uint32_t o0 = (word >> 19u) & 0x1u; (void)o0;
+                  const uint32_t op1 = (word >> 16u) & 0x7u; (void)op1;
+                  const uint32_t CRn = (word >> 12u) & 0xFu; (void)CRn;
+                  const uint32_t CRm = (word >> 8u) & 0xFu; (void)CRm;
+                  const uint32_t op2 = (word >> 5u) & 0x7u; (void)op2;
+                  const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                  (void)word;
+                  const uint64_t imm = (uint64_t)(A64_SYSREG_ENCODING(word)); (void)imm;
+                  out->op = A64_OP_MRS;
+                  out->rd = (uint8_t)(Rt);
+                  out->rn = (uint8_t)(0);
+                  out->rm = (uint8_t)(0);
+                  out->ra = (uint8_t)(0);
+                  out->aux = (uint16_t)(0);
+                  out->imm = imm;
+                  return true;
+                }
+              } else {
+                if ((word & 0xFFF00000u) == 0xD5100000u) {
+                  const uint32_t o0 = (word >> 19u) & 0x1u; (void)o0;
+                  const uint32_t op1 = (word >> 16u) & 0x7u; (void)op1;
+                  const uint32_t CRn = (word >> 12u) & 0xFu; (void)CRn;
+                  const uint32_t CRm = (word >> 8u) & 0xFu; (void)CRm;
+                  const uint32_t op2 = (word >> 5u) & 0x7u; (void)op2;
+                  const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                  (void)word;
+                  const uint64_t imm = (uint64_t)(A64_SYSREG_ENCODING(word)); (void)imm;
+                  out->op = A64_OP_MSR;
+                  out->rd = (uint8_t)(Rt);
+                  out->rn = (uint8_t)(0);
+                  out->rm = (uint8_t)(0);
+                  out->ra = (uint8_t)(0);
+                  out->aux = (uint16_t)(0);
+                  out->imm = imm;
+                  return true;
+                }
+              }
+            } else {
+              if ((word >> 19u) & 1u) {
+                if ((word & 0xFFF80000u) == 0xD5080000u) {
+                  const uint32_t op1 = (word >> 16u) & 0x7u; (void)op1;
+                  const uint32_t CRn = (word >> 12u) & 0xFu; (void)CRn;
+                  const uint32_t CRm = (word >> 8u) & 0xFu; (void)CRm;
+                  const uint32_t op2 = (word >> 5u) & 0x7u; (void)op2;
+                  const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                  (void)word;
+                  const uint64_t imm = (uint64_t)(A64_SYS_OPERAND(word)); (void)imm;
+                  out->op = A64_OP_SYS;
+                  out->rd = (uint8_t)(Rt);
+                  out->rn = (uint8_t)(0);
+                  out->rm = (uint8_t)(0);
+                  out->ra = (uint8_t)(0);
+                  out->aux = (uint16_t)(0);
+                  out->imm = imm;
+                  return true;
+                }
+              } else {
+                if ((word >> 12u) & 1u) {
+                  if ((word >> 6u) & 1u) {
+                    if ((word >> 7u) & 1u) {
+                      if ((word & 0xFFFFF0FFu) == 0xD50330DFu) {
+                        const uint32_t CRm = (word >> 8u) & 0xFu; (void)CRm;
+                        (void)word;
+                        const uint64_t imm = (uint64_t)(0); (void)imm;
+                        out->op = A64_OP_ISB;
+                        out->rd = (uint8_t)(0);
+                        out->rn = (uint8_t)(0);
+                        out->rm = (uint8_t)(0);
+                        out->ra = (uint8_t)(0);
+                        out->aux = (uint16_t)(CRm);
+                        out->imm = imm;
+                        return true;
+                      }
+                    } else {
+                      if ((word & 0xFFFFF0FFu) == 0xD503305Fu) {
+                        const uint32_t CRm = (word >> 8u) & 0xFu; (void)CRm;
+                        (void)word;
+                        const uint64_t imm = (uint64_t)(0); (void)imm;
+                        out->op = A64_OP_CLREX;
+                        out->rd = (uint8_t)(0);
+                        out->rn = (uint8_t)(0);
+                        out->rm = (uint8_t)(0);
+                        out->ra = (uint8_t)(0);
+                        out->aux = (uint16_t)(0);
+                        out->imm = imm;
+                        return true;
+                      }
+                    }
+                  } else {
+                    if ((word >> 5u) & 1u) {
+                      if ((word & 0xFFFFF0FFu) == 0xD50330BFu) {
+                        const uint32_t CRm = (word >> 8u) & 0xFu; (void)CRm;
+                        (void)word;
+                        const uint64_t imm = (uint64_t)(0); (void)imm;
+                        out->op = A64_OP_DMB;
+                        out->rd = (uint8_t)(0);
+                        out->rn = (uint8_t)(0);
+                        out->rm = (uint8_t)(0);
+                        out->ra = (uint8_t)(0);
+                        out->aux = (uint16_t)(CRm);
+                        out->imm = imm;
+                        return true;
+                      }
+                    } else {
+                      if ((word & 0xFFFFF0FFu) == 0xD503309Fu) {
+                        const uint32_t CRm = (word >> 8u) & 0xFu; (void)CRm;
+                        (void)word;
+                        const uint64_t imm = (uint64_t)(0); (void)imm;
+                        out->op = A64_OP_DSB;
+                        out->rd = (uint8_t)(0);
+                        out->rn = (uint8_t)(0);
+                        out->rm = (uint8_t)(0);
+                        out->ra = (uint8_t)(0);
+                        out->aux = (uint16_t)(CRm);
+                        out->imm = imm;
+                        return true;
+                      }
+                    }
+                  }
+                } else {
+                  if ((word >> 0u) & 1u) {
+                    if ((word >> 1u) & 1u) {
+                      if ((word >> 2u) & 1u) {
+                        if ((word >> 3u) & 1u) {
+                          if ((word >> 4u) & 1u) {
+                            if ((word >> 13u) & 1u) {
+                              if ((word >> 14u) & 1u) {
                               } else {
-                                if ((word >> 16u) & 1u) {
-                                  if ((word >> 17u) & 1u) {
-                                    if ((word >> 18u) & 1u) {
-                                    } else {
-                                      if ((word >> 21u) & 1u) {
+                                if ((word >> 15u) & 1u) {
+                                } else {
+                                  if ((word >> 16u) & 1u) {
+                                    if ((word >> 17u) & 1u) {
+                                      if ((word >> 18u) & 1u) {
                                       } else {
-                                        if ((word >> 22u) & 1u) {
+                                        if ((word >> 21u) & 1u) {
                                         } else {
-                                          if ((word >> 23u) & 1u) {
+                                          if ((word >> 22u) & 1u) {
                                           } else {
-                                            if ((word >> 25u) & 1u) {
+                                            if ((word >> 23u) & 1u) {
                                             } else {
-                                              if ((word >> 28u) & 1u) {
-                                                if ((word >> 29u) & 1u) {
+                                              if ((word >> 25u) & 1u) {
+                                              } else {
+                                                if ((word >> 27u) & 1u) {
                                                 } else {
-                                                  if ((word >> 31u) & 1u) {
+                                                  if ((word >> 28u) & 1u) {
                                                     if ((word >> 5u) & 1u) {
                                                       if ((word >> 6u) & 1u) {
                                                         if ((word >> 7u) & 1u) {
@@ -1647,18 +3083,18 @@ bool a64_decode(uint32_t word, A64_Insn *out) {
                                                   } else {
                                                   }
                                                 }
-                                              } else {
                                               }
                                             }
                                           }
                                         }
                                       }
+                                    } else {
                                     }
                                   } else {
                                   }
-                                } else {
                                 }
                               }
+                            } else {
                             }
                           } else {
                           }
@@ -1670,71 +3106,57 @@ bool a64_decode(uint32_t word, A64_Insn *out) {
                     }
                   } else {
                   }
-                } else {
                 }
               }
             }
-          }
-        }
-      } else {
-        if ((word >> 31u) & 1u) {
-          if ((word >> 22u) & 1u) {
-            if ((word >> 10u) & 1u) {
-              if ((word >> 11u) & 1u) {
-                if ((word & 0xFFE00C00u) == 0xFC400C00u) {
-                  const uint32_t imm9 = (word >> 12u) & 0x1FFu; (void)imm9;
+          } else {
+            if ((word >> 21u) & 1u) {
+              if ((word >> 25u) & 1u) {
+                if ((word & 0xFFFFFC1Fu) == 0xD63F0000u) {
                   const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                  const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
                   (void)word;
-                  const uint64_t imm = (uint64_t)(A64_SEXT(imm9, 9)); (void)imm;
-                  out->op = A64_OP_LDR_D_PRE;
-                  out->rd = (uint8_t)(Rt);
+                  const uint64_t imm = (uint64_t)(0); (void)imm;
+                  out->op = A64_OP_BLR;
+                  out->rd = (uint8_t)(0);
                   out->rn = (uint8_t)(Rn);
                   out->rm = (uint8_t)(0);
                   out->ra = (uint8_t)(0);
-                  out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_PRE, 0, 0));
+                  out->aux = (uint16_t)(1);
                   out->imm = imm;
                   return true;
                 }
               } else {
-                if ((word & 0xFFE00C00u) == 0xFC400400u) {
-                  const uint32_t imm9 = (word >> 12u) & 0x1FFu; (void)imm9;
-                  const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                  const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                if ((word & 0xFFE0001Fu) == 0xD4200000u) {
+                  const uint32_t imm16 = (word >> 5u) & 0xFFFFu; (void)imm16;
                   (void)word;
-                  const uint64_t imm = (uint64_t)(A64_SEXT(imm9, 9)); (void)imm;
-                  out->op = A64_OP_LDR_D_POST;
-                  out->rd = (uint8_t)(Rt);
-                  out->rn = (uint8_t)(Rn);
+                  const uint64_t imm = (uint64_t)(imm16); (void)imm;
+                  out->op = A64_OP_BRK;
+                  out->rd = (uint8_t)(0);
+                  out->rn = (uint8_t)(0);
                   out->rm = (uint8_t)(0);
                   out->ra = (uint8_t)(0);
-                  out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_POST, 0, 0));
+                  out->aux = (uint16_t)(imm16);
                   out->imm = imm;
                   return true;
                 }
               }
             } else {
-              if ((word >> 11u) & 1u) {
-                if ((word & 0xFFE00C00u) == 0xFC600800u) {
-                  const uint32_t Rm = (word >> 16u) & 0x1Fu; (void)Rm;
-                  const uint32_t option = (word >> 13u) & 0x7u; (void)option;
-                  const uint32_t S = (word >> 12u) & 0x1u; (void)S;
-                  const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                  const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+              if ((word >> 0u) & 1u) {
+                if ((word & 0xFFE0001Fu) == 0xD4000001u) {
+                  const uint32_t imm16 = (word >> 5u) & 0xFFFFu; (void)imm16;
                   (void)word;
-                  const uint64_t imm = (uint64_t)(0); (void)imm;
-                  if (!(option & 2u)) return false;
-                  out->op = A64_OP_LDR_D_REG;
-                  out->rd = (uint8_t)(Rt);
-                  out->rn = (uint8_t)(Rn);
-                  out->rm = (uint8_t)(Rm);
+                  const uint64_t imm = (uint64_t)(imm16); (void)imm;
+                  out->op = A64_OP_SVC;
+                  out->rd = (uint8_t)(0);
+                  out->rn = (uint8_t)(0);
+                  out->rm = (uint8_t)(0);
                   out->ra = (uint8_t)(0);
-                  out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_REGISTER, option, S));
+                  out->aux = (uint16_t)(imm16);
                   out->imm = imm;
                   return true;
                 }
               } else {
-                if ((word >> 25u) & 1u) {
+                if ((word >> 22u) & 1u) {
                   if ((word & 0xFFFFFC1Fu) == 0xD65F0000u) {
                     const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
                     (void)word;
@@ -1745,145 +3167,6 @@ bool a64_decode(uint32_t word, A64_Insn *out) {
                     out->rm = (uint8_t)(0);
                     out->ra = (uint8_t)(0);
                     out->aux = (uint16_t)(0);
-                    out->imm = imm;
-                    return true;
-                  }
-                } else {
-                  if ((word & 0xFFE00C00u) == 0xFC400000u) {
-                    const uint32_t imm9 = (word >> 12u) & 0x1FFu; (void)imm9;
-                    const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                    const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                    (void)word;
-                    const uint64_t imm = (uint64_t)(A64_SEXT(imm9, 9)); (void)imm;
-                    out->op = A64_OP_LDR_D_UNSC;
-                    out->rd = (uint8_t)(Rt);
-                    out->rn = (uint8_t)(Rn);
-                    out->rm = (uint8_t)(0);
-                    out->ra = (uint8_t)(0);
-                    out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_OFFSET, 0, 0));
-                    out->imm = imm;
-                    return true;
-                  }
-                }
-              }
-            }
-          } else {
-            if ((word >> 27u) & 1u) {
-              if ((word >> 10u) & 1u) {
-                if ((word >> 11u) & 1u) {
-                  if ((word & 0xFFE00C00u) == 0xFC000C00u) {
-                    const uint32_t imm9 = (word >> 12u) & 0x1FFu; (void)imm9;
-                    const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                    const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                    (void)word;
-                    const uint64_t imm = (uint64_t)(A64_SEXT(imm9, 9)); (void)imm;
-                    out->op = A64_OP_STR_D_PRE;
-                    out->rd = (uint8_t)(Rt);
-                    out->rn = (uint8_t)(Rn);
-                    out->rm = (uint8_t)(0);
-                    out->ra = (uint8_t)(0);
-                    out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_PRE, 0, 0));
-                    out->imm = imm;
-                    return true;
-                  }
-                } else {
-                  if ((word & 0xFFE00C00u) == 0xFC000400u) {
-                    const uint32_t imm9 = (word >> 12u) & 0x1FFu; (void)imm9;
-                    const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                    const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                    (void)word;
-                    const uint64_t imm = (uint64_t)(A64_SEXT(imm9, 9)); (void)imm;
-                    out->op = A64_OP_STR_D_POST;
-                    out->rd = (uint8_t)(Rt);
-                    out->rn = (uint8_t)(Rn);
-                    out->rm = (uint8_t)(0);
-                    out->ra = (uint8_t)(0);
-                    out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_POST, 0, 0));
-                    out->imm = imm;
-                    return true;
-                  }
-                }
-              } else {
-                if ((word >> 11u) & 1u) {
-                  if ((word & 0xFFE00C00u) == 0xFC200800u) {
-                    const uint32_t Rm = (word >> 16u) & 0x1Fu; (void)Rm;
-                    const uint32_t option = (word >> 13u) & 0x7u; (void)option;
-                    const uint32_t S = (word >> 12u) & 0x1u; (void)S;
-                    const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                    const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                    (void)word;
-                    const uint64_t imm = (uint64_t)(0); (void)imm;
-                    if (!(option & 2u)) return false;
-                    out->op = A64_OP_STR_D_REG;
-                    out->rd = (uint8_t)(Rt);
-                    out->rn = (uint8_t)(Rn);
-                    out->rm = (uint8_t)(Rm);
-                    out->ra = (uint8_t)(0);
-                    out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_REGISTER, option, S));
-                    out->imm = imm;
-                    return true;
-                  }
-                } else {
-                  if ((word & 0xFFE00C00u) == 0xFC000000u) {
-                    const uint32_t imm9 = (word >> 12u) & 0x1FFu; (void)imm9;
-                    const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                    const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                    (void)word;
-                    const uint64_t imm = (uint64_t)(A64_SEXT(imm9, 9)); (void)imm;
-                    out->op = A64_OP_STR_D_UNSC;
-                    out->rd = (uint8_t)(Rt);
-                    out->rn = (uint8_t)(Rn);
-                    out->rm = (uint8_t)(0);
-                    out->ra = (uint8_t)(0);
-                    out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_OFFSET, 0, 0));
-                    out->imm = imm;
-                    return true;
-                  }
-                }
-              }
-            } else {
-              if ((word >> 21u) & 1u) {
-                if ((word >> 25u) & 1u) {
-                  if ((word & 0xFFFFFC1Fu) == 0xD63F0000u) {
-                    const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                    (void)word;
-                    const uint64_t imm = (uint64_t)(0); (void)imm;
-                    out->op = A64_OP_BLR;
-                    out->rd = (uint8_t)(0);
-                    out->rn = (uint8_t)(Rn);
-                    out->rm = (uint8_t)(0);
-                    out->ra = (uint8_t)(0);
-                    out->aux = (uint16_t)(1);
-                    out->imm = imm;
-                    return true;
-                  }
-                } else {
-                  if ((word & 0xFFE0001Fu) == 0xD4200000u) {
-                    const uint32_t imm16 = (word >> 5u) & 0xFFFFu; (void)imm16;
-                    (void)word;
-                    const uint64_t imm = (uint64_t)(imm16); (void)imm;
-                    out->op = A64_OP_BRK;
-                    out->rd = (uint8_t)(0);
-                    out->rn = (uint8_t)(0);
-                    out->rm = (uint8_t)(0);
-                    out->ra = (uint8_t)(0);
-                    out->aux = (uint16_t)(imm16);
-                    out->imm = imm;
-                    return true;
-                  }
-                }
-              } else {
-                if ((word >> 0u) & 1u) {
-                  if ((word & 0xFFE0001Fu) == 0xD4000001u) {
-                    const uint32_t imm16 = (word >> 5u) & 0xFFFFu; (void)imm16;
-                    (void)word;
-                    const uint64_t imm = (uint64_t)(imm16); (void)imm;
-                    out->op = A64_OP_SVC;
-                    out->rd = (uint8_t)(0);
-                    out->rn = (uint8_t)(0);
-                    out->rm = (uint8_t)(0);
-                    out->ra = (uint8_t)(0);
-                    out->aux = (uint16_t)(imm16);
                     out->imm = imm;
                     return true;
                   }
@@ -1906,157 +3189,1032 @@ bool a64_decode(uint32_t word, A64_Insn *out) {
             }
           }
         } else {
-          if ((word >> 28u) & 1u) {
-            if ((word >> 29u) & 1u) {
-              if ((word >> 10u) & 1u) {
+          if ((word >> 27u) & 1u) {
+            if ((word >> 25u) & 1u) {
+              if ((word >> 16u) & 1u) {
+                if ((word >> 19u) & 1u) {
+                  if ((word & 0xFFFFFC00u) == 0x9EAF0000u) {
+                    const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                    const uint32_t Rd = (word) & 0x1Fu; (void)Rd;
+                    (void)word;
+                    const uint64_t imm = (uint64_t)(0); (void)imm;
+                    out->op = A64_OP_FMOV_FROM_GPR_X_D1;
+                    out->rd = (uint8_t)(Rd);
+                    out->rn = (uint8_t)(Rn);
+                    out->rm = (uint8_t)(0);
+                    out->ra = (uint8_t)(0);
+                    out->aux = (uint16_t)(1);
+                    out->imm = imm;
+                    return true;
+                  }
+                } else {
+                  if ((word & 0xFFFFFC00u) == 0x9E670000u) {
+                    const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                    const uint32_t Rd = (word) & 0x1Fu; (void)Rd;
+                    (void)word;
+                    const uint64_t imm = (uint64_t)(0); (void)imm;
+                    out->op = A64_OP_FMOV_FROM_GPR_X_D;
+                    out->rd = (uint8_t)(Rd);
+                    out->rn = (uint8_t)(Rn);
+                    out->rm = (uint8_t)(0);
+                    out->ra = (uint8_t)(0);
+                    out->aux = (uint16_t)(0);
+                    out->imm = imm;
+                    return true;
+                  }
+                }
+              } else {
+                if ((word >> 19u) & 1u) {
+                  if ((word & 0xFFFFFC00u) == 0x9EAE0000u) {
+                    const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                    const uint32_t Rd = (word) & 0x1Fu; (void)Rd;
+                    (void)word;
+                    const uint64_t imm = (uint64_t)(0); (void)imm;
+                    out->op = A64_OP_FMOV_TO_GPR_X_D1;
+                    out->rd = (uint8_t)(Rd);
+                    out->rn = (uint8_t)(Rn);
+                    out->rm = (uint8_t)(0);
+                    out->ra = (uint8_t)(0);
+                    out->aux = (uint16_t)(1);
+                    out->imm = imm;
+                    return true;
+                  }
+                } else {
+                  if ((word & 0xFFFFFC00u) == 0x9E660000u) {
+                    const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                    const uint32_t Rd = (word) & 0x1Fu; (void)Rd;
+                    (void)word;
+                    const uint64_t imm = (uint64_t)(0); (void)imm;
+                    out->op = A64_OP_FMOV_TO_GPR_X_D;
+                    out->rd = (uint8_t)(Rd);
+                    out->rn = (uint8_t)(Rn);
+                    out->rm = (uint8_t)(0);
+                    out->ra = (uint8_t)(0);
+                    out->aux = (uint16_t)(0);
+                    out->imm = imm;
+                    return true;
+                  }
+                }
+              }
+            } else {
+              if ((word & 0xFF000000u) == 0x9C000000u) {
+                const uint32_t imm19 = (word >> 5u) & 0x7FFFFu; (void)imm19;
+                const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                (void)word;
+                const uint64_t imm = (uint64_t)(A64_SEXT(imm19, 19) << 2); (void)imm;
+                out->op = A64_OP_LDR_LIT_Q;
+                out->rd = (uint8_t)(Rt);
+                out->rn = (uint8_t)(0);
+                out->rm = (uint8_t)(0);
+                out->ra = (uint8_t)(0);
+                out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_OFFSET, 0, 0));
+                out->imm = imm;
+                return true;
+              }
+            }
+          } else {
+            if ((word & 0xFC000000u) == 0x94000000u) {
+              const uint32_t imm26 = (word) & 0x3FFFFFFu; (void)imm26;
+              (void)word;
+              const uint64_t imm = (uint64_t)(A64_SEXT(imm26, 26) << 2); (void)imm;
+              out->op = A64_OP_BL;
+              out->rd = (uint8_t)(0);
+              out->rn = (uint8_t)(0);
+              out->rm = (uint8_t)(0);
+              out->ra = (uint8_t)(0);
+              out->aux = (uint16_t)(1);
+              out->imm = imm;
+              return true;
+            }
+          }
+        }
+      } else {
+        if ((word >> 27u) & 1u) {
+          if ((word >> 24u) & 1u) {
+            if ((word >> 15u) & 1u) {
+              if ((word >> 21u) & 1u) {
+                if ((word >> 22u) & 1u) {
+                  if ((word & 0xFFE08000u) == 0x1F608000u) {
+                    const uint32_t Rm = (word >> 16u) & 0x1Fu; (void)Rm;
+                    const uint32_t Ra = (word >> 10u) & 0x1Fu; (void)Ra;
+                    const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                    const uint32_t Rd = (word) & 0x1Fu; (void)Rd;
+                    (void)word;
+                    const uint64_t imm = (uint64_t)(0); (void)imm;
+                    out->op = A64_OP_FNMSUB_D;
+                    out->rd = (uint8_t)(Rd);
+                    out->rn = (uint8_t)(Rn);
+                    out->rm = (uint8_t)(Rm);
+                    out->ra = (uint8_t)(Ra);
+                    out->aux = (uint16_t)(A64_AUX_FP_FMA(0, 1));
+                    out->imm = imm;
+                    return true;
+                  }
+                } else {
+                  if ((word & 0xFFE08000u) == 0x1F208000u) {
+                    const uint32_t Rm = (word >> 16u) & 0x1Fu; (void)Rm;
+                    const uint32_t Ra = (word >> 10u) & 0x1Fu; (void)Ra;
+                    const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                    const uint32_t Rd = (word) & 0x1Fu; (void)Rd;
+                    (void)word;
+                    const uint64_t imm = (uint64_t)(0); (void)imm;
+                    out->op = A64_OP_FNMSUB_S;
+                    out->rd = (uint8_t)(Rd);
+                    out->rn = (uint8_t)(Rn);
+                    out->rm = (uint8_t)(Rm);
+                    out->ra = (uint8_t)(Ra);
+                    out->aux = (uint16_t)(A64_AUX_FP_FMA(0, 1));
+                    out->imm = imm;
+                    return true;
+                  }
+                }
+              } else {
+                if ((word >> 22u) & 1u) {
+                  if ((word & 0xFFE08000u) == 0x1F408000u) {
+                    const uint32_t Rm = (word >> 16u) & 0x1Fu; (void)Rm;
+                    const uint32_t Ra = (word >> 10u) & 0x1Fu; (void)Ra;
+                    const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                    const uint32_t Rd = (word) & 0x1Fu; (void)Rd;
+                    (void)word;
+                    const uint64_t imm = (uint64_t)(0); (void)imm;
+                    out->op = A64_OP_FMSUB_D;
+                    out->rd = (uint8_t)(Rd);
+                    out->rn = (uint8_t)(Rn);
+                    out->rm = (uint8_t)(Rm);
+                    out->ra = (uint8_t)(Ra);
+                    out->aux = (uint16_t)(A64_AUX_FP_FMA(1, 0));
+                    out->imm = imm;
+                    return true;
+                  }
+                } else {
+                  if ((word & 0xFFE08000u) == 0x1F008000u) {
+                    const uint32_t Rm = (word >> 16u) & 0x1Fu; (void)Rm;
+                    const uint32_t Ra = (word >> 10u) & 0x1Fu; (void)Ra;
+                    const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                    const uint32_t Rd = (word) & 0x1Fu; (void)Rd;
+                    (void)word;
+                    const uint64_t imm = (uint64_t)(0); (void)imm;
+                    out->op = A64_OP_FMSUB_S;
+                    out->rd = (uint8_t)(Rd);
+                    out->rn = (uint8_t)(Rn);
+                    out->rm = (uint8_t)(Rm);
+                    out->ra = (uint8_t)(Ra);
+                    out->aux = (uint16_t)(A64_AUX_FP_FMA(1, 0));
+                    out->imm = imm;
+                    return true;
+                  }
+                }
+              }
+            } else {
+              if ((word >> 21u) & 1u) {
+                if ((word >> 22u) & 1u) {
+                  if ((word & 0xFFE08000u) == 0x1F600000u) {
+                    const uint32_t Rm = (word >> 16u) & 0x1Fu; (void)Rm;
+                    const uint32_t Ra = (word >> 10u) & 0x1Fu; (void)Ra;
+                    const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                    const uint32_t Rd = (word) & 0x1Fu; (void)Rd;
+                    (void)word;
+                    const uint64_t imm = (uint64_t)(0); (void)imm;
+                    out->op = A64_OP_FNMADD_D;
+                    out->rd = (uint8_t)(Rd);
+                    out->rn = (uint8_t)(Rn);
+                    out->rm = (uint8_t)(Rm);
+                    out->ra = (uint8_t)(Ra);
+                    out->aux = (uint16_t)(A64_AUX_FP_FMA(1, 1));
+                    out->imm = imm;
+                    return true;
+                  }
+                } else {
+                  if ((word & 0xFFE08000u) == 0x1F200000u) {
+                    const uint32_t Rm = (word >> 16u) & 0x1Fu; (void)Rm;
+                    const uint32_t Ra = (word >> 10u) & 0x1Fu; (void)Ra;
+                    const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                    const uint32_t Rd = (word) & 0x1Fu; (void)Rd;
+                    (void)word;
+                    const uint64_t imm = (uint64_t)(0); (void)imm;
+                    out->op = A64_OP_FNMADD_S;
+                    out->rd = (uint8_t)(Rd);
+                    out->rn = (uint8_t)(Rn);
+                    out->rm = (uint8_t)(Rm);
+                    out->ra = (uint8_t)(Ra);
+                    out->aux = (uint16_t)(A64_AUX_FP_FMA(1, 1));
+                    out->imm = imm;
+                    return true;
+                  }
+                }
+              } else {
+                if ((word >> 22u) & 1u) {
+                  if ((word & 0xFFE08000u) == 0x1F400000u) {
+                    const uint32_t Rm = (word >> 16u) & 0x1Fu; (void)Rm;
+                    const uint32_t Ra = (word >> 10u) & 0x1Fu; (void)Ra;
+                    const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                    const uint32_t Rd = (word) & 0x1Fu; (void)Rd;
+                    (void)word;
+                    const uint64_t imm = (uint64_t)(0); (void)imm;
+                    out->op = A64_OP_FMADD_D;
+                    out->rd = (uint8_t)(Rd);
+                    out->rn = (uint8_t)(Rn);
+                    out->rm = (uint8_t)(Rm);
+                    out->ra = (uint8_t)(Ra);
+                    out->aux = (uint16_t)(A64_AUX_FP_FMA(0, 0));
+                    out->imm = imm;
+                    return true;
+                  }
+                } else {
+                  if ((word & 0xFFE08000u) == 0x1F000000u) {
+                    const uint32_t Rm = (word >> 16u) & 0x1Fu; (void)Rm;
+                    const uint32_t Ra = (word >> 10u) & 0x1Fu; (void)Ra;
+                    const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                    const uint32_t Rd = (word) & 0x1Fu; (void)Rd;
+                    (void)word;
+                    const uint64_t imm = (uint64_t)(0); (void)imm;
+                    out->op = A64_OP_FMADD_S;
+                    out->rd = (uint8_t)(Rd);
+                    out->rn = (uint8_t)(Rn);
+                    out->rm = (uint8_t)(Rm);
+                    out->ra = (uint8_t)(Ra);
+                    out->aux = (uint16_t)(A64_AUX_FP_FMA(0, 0));
+                    out->imm = imm;
+                    return true;
+                  }
+                }
+              }
+            }
+          } else {
+            if ((word >> 25u) & 1u) {
+              if ((word >> 22u) & 1u) {
                 if ((word >> 11u) & 1u) {
-                  if ((word >> 22u) & 1u) {
-                    if ((word & 0xFFE00C00u) == 0x7C400C00u) {
-                      const uint32_t imm9 = (word >> 12u) & 0x1FFu; (void)imm9;
+                  if ((word >> 10u) & 1u) {
+                    if ((word & 0xFFE00C00u) == 0x1E600C00u) {
+                      const uint32_t Rm = (word >> 16u) & 0x1Fu; (void)Rm;
+                      const uint32_t cond = (word >> 12u) & 0xFu; (void)cond;
                       const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                      const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                      const uint32_t Rd = (word) & 0x1Fu; (void)Rd;
                       (void)word;
-                      const uint64_t imm = (uint64_t)(A64_SEXT(imm9, 9)); (void)imm;
-                      out->op = A64_OP_LDR_H_PRE;
-                      out->rd = (uint8_t)(Rt);
+                      const uint64_t imm = (uint64_t)(0); (void)imm;
+                      out->op = A64_OP_FCSEL_D;
+                      out->rd = (uint8_t)(Rd);
                       out->rn = (uint8_t)(Rn);
-                      out->rm = (uint8_t)(0);
+                      out->rm = (uint8_t)(Rm);
                       out->ra = (uint8_t)(0);
-                      out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_PRE, 0, 0));
+                      out->aux = (uint16_t)(cond);
                       out->imm = imm;
                       return true;
                     }
                   } else {
-                    if ((word & 0xFFE00C00u) == 0x7C000C00u) {
-                      const uint32_t imm9 = (word >> 12u) & 0x1FFu; (void)imm9;
-                      const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                      const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                      (void)word;
-                      const uint64_t imm = (uint64_t)(A64_SEXT(imm9, 9)); (void)imm;
-                      out->op = A64_OP_STR_H_PRE;
-                      out->rd = (uint8_t)(Rt);
-                      out->rn = (uint8_t)(Rn);
-                      out->rm = (uint8_t)(0);
-                      out->ra = (uint8_t)(0);
-                      out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_PRE, 0, 0));
-                      out->imm = imm;
-                      return true;
+                    if ((word >> 12u) & 1u) {
+                      if ((word >> 13u) & 1u) {
+                        if ((word >> 14u) & 1u) {
+                          if ((word & 0xFFE0FC00u) == 0x1E607800u) {
+                            const uint32_t Rm = (word >> 16u) & 0x1Fu; (void)Rm;
+                            const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                            const uint32_t Rd = (word) & 0x1Fu; (void)Rd;
+                            (void)word;
+                            const uint64_t imm = (uint64_t)(0); (void)imm;
+                            out->op = A64_OP_FMINNM_D;
+                            out->rd = (uint8_t)(Rd);
+                            out->rn = (uint8_t)(Rn);
+                            out->rm = (uint8_t)(Rm);
+                            out->ra = (uint8_t)(0);
+                            out->aux = (uint16_t)(7);
+                            out->imm = imm;
+                            return true;
+                          }
+                        } else {
+                          if ((word & 0xFFE0FC00u) == 0x1E603800u) {
+                            const uint32_t Rm = (word >> 16u) & 0x1Fu; (void)Rm;
+                            const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                            const uint32_t Rd = (word) & 0x1Fu; (void)Rd;
+                            (void)word;
+                            const uint64_t imm = (uint64_t)(0); (void)imm;
+                            out->op = A64_OP_FSUB_D;
+                            out->rd = (uint8_t)(Rd);
+                            out->rn = (uint8_t)(Rn);
+                            out->rm = (uint8_t)(Rm);
+                            out->ra = (uint8_t)(0);
+                            out->aux = (uint16_t)(3);
+                            out->imm = imm;
+                            return true;
+                          }
+                        }
+                      } else {
+                        if ((word >> 14u) & 1u) {
+                          if ((word & 0xFFE0FC00u) == 0x1E605800u) {
+                            const uint32_t Rm = (word >> 16u) & 0x1Fu; (void)Rm;
+                            const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                            const uint32_t Rd = (word) & 0x1Fu; (void)Rd;
+                            (void)word;
+                            const uint64_t imm = (uint64_t)(0); (void)imm;
+                            out->op = A64_OP_FMIN_D;
+                            out->rd = (uint8_t)(Rd);
+                            out->rn = (uint8_t)(Rn);
+                            out->rm = (uint8_t)(Rm);
+                            out->ra = (uint8_t)(0);
+                            out->aux = (uint16_t)(5);
+                            out->imm = imm;
+                            return true;
+                          }
+                        } else {
+                          if ((word & 0xFFE0FC00u) == 0x1E601800u) {
+                            const uint32_t Rm = (word >> 16u) & 0x1Fu; (void)Rm;
+                            const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                            const uint32_t Rd = (word) & 0x1Fu; (void)Rd;
+                            (void)word;
+                            const uint64_t imm = (uint64_t)(0); (void)imm;
+                            out->op = A64_OP_FDIV_D;
+                            out->rd = (uint8_t)(Rd);
+                            out->rn = (uint8_t)(Rn);
+                            out->rm = (uint8_t)(Rm);
+                            out->ra = (uint8_t)(0);
+                            out->aux = (uint16_t)(1);
+                            out->imm = imm;
+                            return true;
+                          }
+                        }
+                      }
+                    } else {
+                      if ((word >> 13u) & 1u) {
+                        if ((word >> 14u) & 1u) {
+                          if ((word & 0xFFE0FC00u) == 0x1E606800u) {
+                            const uint32_t Rm = (word >> 16u) & 0x1Fu; (void)Rm;
+                            const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                            const uint32_t Rd = (word) & 0x1Fu; (void)Rd;
+                            (void)word;
+                            const uint64_t imm = (uint64_t)(0); (void)imm;
+                            out->op = A64_OP_FMAXNM_D;
+                            out->rd = (uint8_t)(Rd);
+                            out->rn = (uint8_t)(Rn);
+                            out->rm = (uint8_t)(Rm);
+                            out->ra = (uint8_t)(0);
+                            out->aux = (uint16_t)(6);
+                            out->imm = imm;
+                            return true;
+                          }
+                        } else {
+                          if ((word & 0xFFE0FC00u) == 0x1E602800u) {
+                            const uint32_t Rm = (word >> 16u) & 0x1Fu; (void)Rm;
+                            const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                            const uint32_t Rd = (word) & 0x1Fu; (void)Rd;
+                            (void)word;
+                            const uint64_t imm = (uint64_t)(0); (void)imm;
+                            out->op = A64_OP_FADD_D;
+                            out->rd = (uint8_t)(Rd);
+                            out->rn = (uint8_t)(Rn);
+                            out->rm = (uint8_t)(Rm);
+                            out->ra = (uint8_t)(0);
+                            out->aux = (uint16_t)(2);
+                            out->imm = imm;
+                            return true;
+                          }
+                        }
+                      } else {
+                        if ((word >> 14u) & 1u) {
+                          if ((word & 0xFFE0FC00u) == 0x1E604800u) {
+                            const uint32_t Rm = (word >> 16u) & 0x1Fu; (void)Rm;
+                            const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                            const uint32_t Rd = (word) & 0x1Fu; (void)Rd;
+                            (void)word;
+                            const uint64_t imm = (uint64_t)(0); (void)imm;
+                            out->op = A64_OP_FMAX_D;
+                            out->rd = (uint8_t)(Rd);
+                            out->rn = (uint8_t)(Rn);
+                            out->rm = (uint8_t)(Rm);
+                            out->ra = (uint8_t)(0);
+                            out->aux = (uint16_t)(4);
+                            out->imm = imm;
+                            return true;
+                          }
+                        } else {
+                          if ((word >> 15u) & 1u) {
+                            if ((word & 0xFFE0FC00u) == 0x1E608800u) {
+                              const uint32_t Rm = (word >> 16u) & 0x1Fu; (void)Rm;
+                              const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                              const uint32_t Rd = (word) & 0x1Fu; (void)Rd;
+                              (void)word;
+                              const uint64_t imm = (uint64_t)(0); (void)imm;
+                              out->op = A64_OP_FNMUL_D;
+                              out->rd = (uint8_t)(Rd);
+                              out->rn = (uint8_t)(Rn);
+                              out->rm = (uint8_t)(Rm);
+                              out->ra = (uint8_t)(0);
+                              out->aux = (uint16_t)(8);
+                              out->imm = imm;
+                              return true;
+                            }
+                          } else {
+                            if ((word & 0xFFE0FC00u) == 0x1E600800u) {
+                              const uint32_t Rm = (word >> 16u) & 0x1Fu; (void)Rm;
+                              const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                              const uint32_t Rd = (word) & 0x1Fu; (void)Rd;
+                              (void)word;
+                              const uint64_t imm = (uint64_t)(0); (void)imm;
+                              out->op = A64_OP_FMUL_D;
+                              out->rd = (uint8_t)(Rd);
+                              out->rn = (uint8_t)(Rn);
+                              out->rm = (uint8_t)(Rm);
+                              out->ra = (uint8_t)(0);
+                              out->aux = (uint16_t)(0);
+                              out->imm = imm;
+                              return true;
+                            }
+                          }
+                        }
+                      }
                     }
                   }
                 } else {
-                  if ((word >> 22u) & 1u) {
-                    if ((word & 0xFFE00C00u) == 0x7C400400u) {
-                      const uint32_t imm9 = (word >> 12u) & 0x1FFu; (void)imm9;
-                      const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                      const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                      (void)word;
-                      const uint64_t imm = (uint64_t)(A64_SEXT(imm9, 9)); (void)imm;
-                      out->op = A64_OP_LDR_H_POST;
-                      out->rd = (uint8_t)(Rt);
-                      out->rn = (uint8_t)(Rn);
-                      out->rm = (uint8_t)(0);
-                      out->ra = (uint8_t)(0);
-                      out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_POST, 0, 0));
-                      out->imm = imm;
-                      return true;
+                  if ((word >> 10u) & 1u) {
+                    if ((word >> 4u) & 1u) {
+                      if ((word & 0xFFE00C10u) == 0x1E600410u) {
+                        const uint32_t Rm = (word >> 16u) & 0x1Fu; (void)Rm;
+                        const uint32_t cond = (word >> 12u) & 0xFu; (void)cond;
+                        const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                        const uint32_t nzcv = (word) & 0xFu; (void)nzcv;
+                        (void)word;
+                        const uint64_t imm = (uint64_t)(0); (void)imm;
+                        out->op = A64_OP_FCCMPE_D;
+                        out->rd = (uint8_t)(0);
+                        out->rn = (uint8_t)(Rn);
+                        out->rm = (uint8_t)(Rm);
+                        out->ra = (uint8_t)(0);
+                        out->aux = (uint16_t)(A64_AUX_FP_CCMP(1, cond, nzcv));
+                        out->imm = imm;
+                        return true;
+                      }
+                    } else {
+                      if ((word & 0xFFE00C10u) == 0x1E600400u) {
+                        const uint32_t Rm = (word >> 16u) & 0x1Fu; (void)Rm;
+                        const uint32_t cond = (word >> 12u) & 0xFu; (void)cond;
+                        const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                        const uint32_t nzcv = (word) & 0xFu; (void)nzcv;
+                        (void)word;
+                        const uint64_t imm = (uint64_t)(0); (void)imm;
+                        out->op = A64_OP_FCCMP_D;
+                        out->rd = (uint8_t)(0);
+                        out->rn = (uint8_t)(Rn);
+                        out->rm = (uint8_t)(Rm);
+                        out->ra = (uint8_t)(0);
+                        out->aux = (uint16_t)(A64_AUX_FP_CCMP(0, cond, nzcv));
+                        out->imm = imm;
+                        return true;
+                      }
                     }
                   } else {
-                    if ((word & 0xFFE00C00u) == 0x7C000400u) {
-                      const uint32_t imm9 = (word >> 12u) & 0x1FFu; (void)imm9;
-                      const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                      const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                      (void)word;
-                      const uint64_t imm = (uint64_t)(A64_SEXT(imm9, 9)); (void)imm;
-                      out->op = A64_OP_STR_H_POST;
-                      out->rd = (uint8_t)(Rt);
-                      out->rn = (uint8_t)(Rn);
-                      out->rm = (uint8_t)(0);
-                      out->ra = (uint8_t)(0);
-                      out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_POST, 0, 0));
-                      out->imm = imm;
-                      return true;
+                    if ((word >> 12u) & 1u) {
+                      if ((word & 0xFFE01FE0u) == 0x1E601000u) {
+                        const uint32_t imm8 = (word >> 13u) & 0xFFu; (void)imm8;
+                        const uint32_t Rd = (word) & 0x1Fu; (void)Rd;
+                        (void)word;
+                        const uint64_t imm = (uint64_t)(a64_vfp_expand_imm(imm8, 64)); (void)imm;
+                        out->op = A64_OP_FMOV_IMM_D;
+                        out->rd = (uint8_t)(Rd);
+                        out->rn = (uint8_t)(0);
+                        out->rm = (uint8_t)(0);
+                        out->ra = (uint8_t)(0);
+                        out->aux = (uint16_t)(0);
+                        out->imm = imm;
+                        return true;
+                      }
+                    } else {
+                      if ((word >> 13u) & 1u) {
+                        if ((word >> 3u) & 1u) {
+                          if ((word >> 4u) & 1u) {
+                            if ((word & 0xFFFFFC1Fu) == 0x1E602018u) {
+                              const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                              (void)word;
+                              const uint64_t imm = (uint64_t)(0); (void)imm;
+                              out->op = A64_OP_FCMPE_ZERO_D;
+                              out->rd = (uint8_t)(0);
+                              out->rn = (uint8_t)(Rn);
+                              out->rm = (uint8_t)(0);
+                              out->ra = (uint8_t)(0);
+                              out->aux = (uint16_t)(A64_AUX_FP_CMP(1, 1));
+                              out->imm = imm;
+                              return true;
+                            }
+                          } else {
+                            if ((word & 0xFFFFFC1Fu) == 0x1E602008u) {
+                              const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                              (void)word;
+                              const uint64_t imm = (uint64_t)(0); (void)imm;
+                              out->op = A64_OP_FCMP_ZERO_D;
+                              out->rd = (uint8_t)(0);
+                              out->rn = (uint8_t)(Rn);
+                              out->rm = (uint8_t)(0);
+                              out->ra = (uint8_t)(0);
+                              out->aux = (uint16_t)(A64_AUX_FP_CMP(0, 1));
+                              out->imm = imm;
+                              return true;
+                            }
+                          }
+                        } else {
+                          if ((word >> 4u) & 1u) {
+                            if ((word & 0xFFE0FC1Fu) == 0x1E602010u) {
+                              const uint32_t Rm = (word >> 16u) & 0x1Fu; (void)Rm;
+                              const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                              (void)word;
+                              const uint64_t imm = (uint64_t)(0); (void)imm;
+                              out->op = A64_OP_FCMPE_D;
+                              out->rd = (uint8_t)(0);
+                              out->rn = (uint8_t)(Rn);
+                              out->rm = (uint8_t)(Rm);
+                              out->ra = (uint8_t)(0);
+                              out->aux = (uint16_t)(A64_AUX_FP_CMP(1, 0));
+                              out->imm = imm;
+                              return true;
+                            }
+                          } else {
+                            if ((word & 0xFFE0FC1Fu) == 0x1E602000u) {
+                              const uint32_t Rm = (word >> 16u) & 0x1Fu; (void)Rm;
+                              const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                              (void)word;
+                              const uint64_t imm = (uint64_t)(0); (void)imm;
+                              out->op = A64_OP_FCMP_D;
+                              out->rd = (uint8_t)(0);
+                              out->rn = (uint8_t)(Rn);
+                              out->rm = (uint8_t)(Rm);
+                              out->ra = (uint8_t)(0);
+                              out->aux = (uint16_t)(A64_AUX_FP_CMP(0, 0));
+                              out->imm = imm;
+                              return true;
+                            }
+                          }
+                        }
+                      } else {
+                        if ((word >> 15u) & 1u) {
+                          if ((word >> 16u) & 1u) {
+                            if ((word & 0xFFFFFC00u) == 0x1E61C000u) {
+                              const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                              const uint32_t Rd = (word) & 0x1Fu; (void)Rd;
+                              (void)word;
+                              const uint64_t imm = (uint64_t)(0); (void)imm;
+                              out->op = A64_OP_FSQRT_D;
+                              out->rd = (uint8_t)(Rd);
+                              out->rn = (uint8_t)(Rn);
+                              out->rm = (uint8_t)(0);
+                              out->ra = (uint8_t)(0);
+                              out->aux = (uint16_t)(3);
+                              out->imm = imm;
+                              return true;
+                            }
+                          } else {
+                            if ((word & 0xFFFFFC00u) == 0x1E60C000u) {
+                              const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                              const uint32_t Rd = (word) & 0x1Fu; (void)Rd;
+                              (void)word;
+                              const uint64_t imm = (uint64_t)(0); (void)imm;
+                              out->op = A64_OP_FABS_D;
+                              out->rd = (uint8_t)(Rd);
+                              out->rn = (uint8_t)(Rn);
+                              out->rm = (uint8_t)(0);
+                              out->ra = (uint8_t)(0);
+                              out->aux = (uint16_t)(1);
+                              out->imm = imm;
+                              return true;
+                            }
+                          }
+                        } else {
+                          if ((word >> 16u) & 1u) {
+                            if ((word & 0xFFFFFC00u) == 0x1E614000u) {
+                              const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                              const uint32_t Rd = (word) & 0x1Fu; (void)Rd;
+                              (void)word;
+                              const uint64_t imm = (uint64_t)(0); (void)imm;
+                              out->op = A64_OP_FNEG_D;
+                              out->rd = (uint8_t)(Rd);
+                              out->rn = (uint8_t)(Rn);
+                              out->rm = (uint8_t)(0);
+                              out->ra = (uint8_t)(0);
+                              out->aux = (uint16_t)(2);
+                              out->imm = imm;
+                              return true;
+                            }
+                          } else {
+                            if ((word & 0xFFFFFC00u) == 0x1E604000u) {
+                              const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                              const uint32_t Rd = (word) & 0x1Fu; (void)Rd;
+                              (void)word;
+                              const uint64_t imm = (uint64_t)(0); (void)imm;
+                              out->op = A64_OP_FMOV_REG_D;
+                              out->rd = (uint8_t)(Rd);
+                              out->rn = (uint8_t)(Rn);
+                              out->rm = (uint8_t)(0);
+                              out->ra = (uint8_t)(0);
+                              out->aux = (uint16_t)(0);
+                              out->imm = imm;
+                              return true;
+                            }
+                          }
+                        }
+                      }
                     }
                   }
                 }
               } else {
                 if ((word >> 11u) & 1u) {
-                  if ((word >> 22u) & 1u) {
-                    if ((word & 0xFFE00C00u) == 0x7C600800u) {
+                  if ((word >> 10u) & 1u) {
+                    if ((word & 0xFFE00C00u) == 0x1E200C00u) {
                       const uint32_t Rm = (word >> 16u) & 0x1Fu; (void)Rm;
-                      const uint32_t option = (word >> 13u) & 0x7u; (void)option;
-                      const uint32_t S = (word >> 12u) & 0x1u; (void)S;
+                      const uint32_t cond = (word >> 12u) & 0xFu; (void)cond;
                       const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                      const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
+                      const uint32_t Rd = (word) & 0x1Fu; (void)Rd;
                       (void)word;
                       const uint64_t imm = (uint64_t)(0); (void)imm;
-                      if (!(option & 2u)) return false;
-                      out->op = A64_OP_LDR_H_REG;
-                      out->rd = (uint8_t)(Rt);
+                      out->op = A64_OP_FCSEL_S;
+                      out->rd = (uint8_t)(Rd);
                       out->rn = (uint8_t)(Rn);
                       out->rm = (uint8_t)(Rm);
                       out->ra = (uint8_t)(0);
-                      out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_REGISTER, option, S));
+                      out->aux = (uint16_t)(cond);
                       out->imm = imm;
                       return true;
                     }
                   } else {
-                    if ((word & 0xFFE00C00u) == 0x7C200800u) {
-                      const uint32_t Rm = (word >> 16u) & 0x1Fu; (void)Rm;
-                      const uint32_t option = (word >> 13u) & 0x7u; (void)option;
-                      const uint32_t S = (word >> 12u) & 0x1u; (void)S;
-                      const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                      const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                      (void)word;
-                      const uint64_t imm = (uint64_t)(0); (void)imm;
-                      if (!(option & 2u)) return false;
-                      out->op = A64_OP_STR_H_REG;
-                      out->rd = (uint8_t)(Rt);
-                      out->rn = (uint8_t)(Rn);
-                      out->rm = (uint8_t)(Rm);
-                      out->ra = (uint8_t)(0);
-                      out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_REGISTER, option, S));
-                      out->imm = imm;
-                      return true;
+                    if ((word >> 12u) & 1u) {
+                      if ((word >> 13u) & 1u) {
+                        if ((word >> 14u) & 1u) {
+                          if ((word & 0xFFE0FC00u) == 0x1E207800u) {
+                            const uint32_t Rm = (word >> 16u) & 0x1Fu; (void)Rm;
+                            const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                            const uint32_t Rd = (word) & 0x1Fu; (void)Rd;
+                            (void)word;
+                            const uint64_t imm = (uint64_t)(0); (void)imm;
+                            out->op = A64_OP_FMINNM_S;
+                            out->rd = (uint8_t)(Rd);
+                            out->rn = (uint8_t)(Rn);
+                            out->rm = (uint8_t)(Rm);
+                            out->ra = (uint8_t)(0);
+                            out->aux = (uint16_t)(7);
+                            out->imm = imm;
+                            return true;
+                          }
+                        } else {
+                          if ((word & 0xFFE0FC00u) == 0x1E203800u) {
+                            const uint32_t Rm = (word >> 16u) & 0x1Fu; (void)Rm;
+                            const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                            const uint32_t Rd = (word) & 0x1Fu; (void)Rd;
+                            (void)word;
+                            const uint64_t imm = (uint64_t)(0); (void)imm;
+                            out->op = A64_OP_FSUB_S;
+                            out->rd = (uint8_t)(Rd);
+                            out->rn = (uint8_t)(Rn);
+                            out->rm = (uint8_t)(Rm);
+                            out->ra = (uint8_t)(0);
+                            out->aux = (uint16_t)(3);
+                            out->imm = imm;
+                            return true;
+                          }
+                        }
+                      } else {
+                        if ((word >> 14u) & 1u) {
+                          if ((word & 0xFFE0FC00u) == 0x1E205800u) {
+                            const uint32_t Rm = (word >> 16u) & 0x1Fu; (void)Rm;
+                            const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                            const uint32_t Rd = (word) & 0x1Fu; (void)Rd;
+                            (void)word;
+                            const uint64_t imm = (uint64_t)(0); (void)imm;
+                            out->op = A64_OP_FMIN_S;
+                            out->rd = (uint8_t)(Rd);
+                            out->rn = (uint8_t)(Rn);
+                            out->rm = (uint8_t)(Rm);
+                            out->ra = (uint8_t)(0);
+                            out->aux = (uint16_t)(5);
+                            out->imm = imm;
+                            return true;
+                          }
+                        } else {
+                          if ((word & 0xFFE0FC00u) == 0x1E201800u) {
+                            const uint32_t Rm = (word >> 16u) & 0x1Fu; (void)Rm;
+                            const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                            const uint32_t Rd = (word) & 0x1Fu; (void)Rd;
+                            (void)word;
+                            const uint64_t imm = (uint64_t)(0); (void)imm;
+                            out->op = A64_OP_FDIV_S;
+                            out->rd = (uint8_t)(Rd);
+                            out->rn = (uint8_t)(Rn);
+                            out->rm = (uint8_t)(Rm);
+                            out->ra = (uint8_t)(0);
+                            out->aux = (uint16_t)(1);
+                            out->imm = imm;
+                            return true;
+                          }
+                        }
+                      }
+                    } else {
+                      if ((word >> 13u) & 1u) {
+                        if ((word >> 14u) & 1u) {
+                          if ((word & 0xFFE0FC00u) == 0x1E206800u) {
+                            const uint32_t Rm = (word >> 16u) & 0x1Fu; (void)Rm;
+                            const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                            const uint32_t Rd = (word) & 0x1Fu; (void)Rd;
+                            (void)word;
+                            const uint64_t imm = (uint64_t)(0); (void)imm;
+                            out->op = A64_OP_FMAXNM_S;
+                            out->rd = (uint8_t)(Rd);
+                            out->rn = (uint8_t)(Rn);
+                            out->rm = (uint8_t)(Rm);
+                            out->ra = (uint8_t)(0);
+                            out->aux = (uint16_t)(6);
+                            out->imm = imm;
+                            return true;
+                          }
+                        } else {
+                          if ((word & 0xFFE0FC00u) == 0x1E202800u) {
+                            const uint32_t Rm = (word >> 16u) & 0x1Fu; (void)Rm;
+                            const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                            const uint32_t Rd = (word) & 0x1Fu; (void)Rd;
+                            (void)word;
+                            const uint64_t imm = (uint64_t)(0); (void)imm;
+                            out->op = A64_OP_FADD_S;
+                            out->rd = (uint8_t)(Rd);
+                            out->rn = (uint8_t)(Rn);
+                            out->rm = (uint8_t)(Rm);
+                            out->ra = (uint8_t)(0);
+                            out->aux = (uint16_t)(2);
+                            out->imm = imm;
+                            return true;
+                          }
+                        }
+                      } else {
+                        if ((word >> 14u) & 1u) {
+                          if ((word & 0xFFE0FC00u) == 0x1E204800u) {
+                            const uint32_t Rm = (word >> 16u) & 0x1Fu; (void)Rm;
+                            const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                            const uint32_t Rd = (word) & 0x1Fu; (void)Rd;
+                            (void)word;
+                            const uint64_t imm = (uint64_t)(0); (void)imm;
+                            out->op = A64_OP_FMAX_S;
+                            out->rd = (uint8_t)(Rd);
+                            out->rn = (uint8_t)(Rn);
+                            out->rm = (uint8_t)(Rm);
+                            out->ra = (uint8_t)(0);
+                            out->aux = (uint16_t)(4);
+                            out->imm = imm;
+                            return true;
+                          }
+                        } else {
+                          if ((word >> 15u) & 1u) {
+                            if ((word & 0xFFE0FC00u) == 0x1E208800u) {
+                              const uint32_t Rm = (word >> 16u) & 0x1Fu; (void)Rm;
+                              const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                              const uint32_t Rd = (word) & 0x1Fu; (void)Rd;
+                              (void)word;
+                              const uint64_t imm = (uint64_t)(0); (void)imm;
+                              out->op = A64_OP_FNMUL_S;
+                              out->rd = (uint8_t)(Rd);
+                              out->rn = (uint8_t)(Rn);
+                              out->rm = (uint8_t)(Rm);
+                              out->ra = (uint8_t)(0);
+                              out->aux = (uint16_t)(8);
+                              out->imm = imm;
+                              return true;
+                            }
+                          } else {
+                            if ((word & 0xFFE0FC00u) == 0x1E200800u) {
+                              const uint32_t Rm = (word >> 16u) & 0x1Fu; (void)Rm;
+                              const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                              const uint32_t Rd = (word) & 0x1Fu; (void)Rd;
+                              (void)word;
+                              const uint64_t imm = (uint64_t)(0); (void)imm;
+                              out->op = A64_OP_FMUL_S;
+                              out->rd = (uint8_t)(Rd);
+                              out->rn = (uint8_t)(Rn);
+                              out->rm = (uint8_t)(Rm);
+                              out->ra = (uint8_t)(0);
+                              out->aux = (uint16_t)(0);
+                              out->imm = imm;
+                              return true;
+                            }
+                          }
+                        }
+                      }
                     }
                   }
                 } else {
-                  if ((word >> 22u) & 1u) {
-                    if ((word & 0xFFE00C00u) == 0x7C400000u) {
-                      const uint32_t imm9 = (word >> 12u) & 0x1FFu; (void)imm9;
-                      const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                      const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                      (void)word;
-                      const uint64_t imm = (uint64_t)(A64_SEXT(imm9, 9)); (void)imm;
-                      out->op = A64_OP_LDR_H_UNSC;
-                      out->rd = (uint8_t)(Rt);
-                      out->rn = (uint8_t)(Rn);
-                      out->rm = (uint8_t)(0);
-                      out->ra = (uint8_t)(0);
-                      out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_OFFSET, 0, 0));
-                      out->imm = imm;
-                      return true;
+                  if ((word >> 10u) & 1u) {
+                    if ((word >> 4u) & 1u) {
+                      if ((word & 0xFFE00C10u) == 0x1E200410u) {
+                        const uint32_t Rm = (word >> 16u) & 0x1Fu; (void)Rm;
+                        const uint32_t cond = (word >> 12u) & 0xFu; (void)cond;
+                        const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                        const uint32_t nzcv = (word) & 0xFu; (void)nzcv;
+                        (void)word;
+                        const uint64_t imm = (uint64_t)(0); (void)imm;
+                        out->op = A64_OP_FCCMPE_S;
+                        out->rd = (uint8_t)(0);
+                        out->rn = (uint8_t)(Rn);
+                        out->rm = (uint8_t)(Rm);
+                        out->ra = (uint8_t)(0);
+                        out->aux = (uint16_t)(A64_AUX_FP_CCMP(1, cond, nzcv));
+                        out->imm = imm;
+                        return true;
+                      }
+                    } else {
+                      if ((word & 0xFFE00C10u) == 0x1E200400u) {
+                        const uint32_t Rm = (word >> 16u) & 0x1Fu; (void)Rm;
+                        const uint32_t cond = (word >> 12u) & 0xFu; (void)cond;
+                        const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                        const uint32_t nzcv = (word) & 0xFu; (void)nzcv;
+                        (void)word;
+                        const uint64_t imm = (uint64_t)(0); (void)imm;
+                        out->op = A64_OP_FCCMP_S;
+                        out->rd = (uint8_t)(0);
+                        out->rn = (uint8_t)(Rn);
+                        out->rm = (uint8_t)(Rm);
+                        out->ra = (uint8_t)(0);
+                        out->aux = (uint16_t)(A64_AUX_FP_CCMP(0, cond, nzcv));
+                        out->imm = imm;
+                        return true;
+                      }
                     }
                   } else {
-                    if ((word & 0xFFE00C00u) == 0x7C000000u) {
-                      const uint32_t imm9 = (word >> 12u) & 0x1FFu; (void)imm9;
-                      const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                      const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                      (void)word;
-                      const uint64_t imm = (uint64_t)(A64_SEXT(imm9, 9)); (void)imm;
-                      out->op = A64_OP_STR_H_UNSC;
-                      out->rd = (uint8_t)(Rt);
-                      out->rn = (uint8_t)(Rn);
-                      out->rm = (uint8_t)(0);
-                      out->ra = (uint8_t)(0);
-                      out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_OFFSET, 0, 0));
-                      out->imm = imm;
-                      return true;
+                    if ((word >> 12u) & 1u) {
+                      if ((word & 0xFFE01FE0u) == 0x1E201000u) {
+                        const uint32_t imm8 = (word >> 13u) & 0xFFu; (void)imm8;
+                        const uint32_t Rd = (word) & 0x1Fu; (void)Rd;
+                        (void)word;
+                        const uint64_t imm = (uint64_t)(a64_vfp_expand_imm(imm8, 32)); (void)imm;
+                        out->op = A64_OP_FMOV_IMM_S;
+                        out->rd = (uint8_t)(Rd);
+                        out->rn = (uint8_t)(0);
+                        out->rm = (uint8_t)(0);
+                        out->ra = (uint8_t)(0);
+                        out->aux = (uint16_t)(0);
+                        out->imm = imm;
+                        return true;
+                      }
+                    } else {
+                      if ((word >> 13u) & 1u) {
+                        if ((word >> 3u) & 1u) {
+                          if ((word >> 4u) & 1u) {
+                            if ((word & 0xFFFFFC1Fu) == 0x1E202018u) {
+                              const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                              (void)word;
+                              const uint64_t imm = (uint64_t)(0); (void)imm;
+                              out->op = A64_OP_FCMPE_ZERO_S;
+                              out->rd = (uint8_t)(0);
+                              out->rn = (uint8_t)(Rn);
+                              out->rm = (uint8_t)(0);
+                              out->ra = (uint8_t)(0);
+                              out->aux = (uint16_t)(A64_AUX_FP_CMP(1, 1));
+                              out->imm = imm;
+                              return true;
+                            }
+                          } else {
+                            if ((word & 0xFFFFFC1Fu) == 0x1E202008u) {
+                              const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                              (void)word;
+                              const uint64_t imm = (uint64_t)(0); (void)imm;
+                              out->op = A64_OP_FCMP_ZERO_S;
+                              out->rd = (uint8_t)(0);
+                              out->rn = (uint8_t)(Rn);
+                              out->rm = (uint8_t)(0);
+                              out->ra = (uint8_t)(0);
+                              out->aux = (uint16_t)(A64_AUX_FP_CMP(0, 1));
+                              out->imm = imm;
+                              return true;
+                            }
+                          }
+                        } else {
+                          if ((word >> 4u) & 1u) {
+                            if ((word & 0xFFE0FC1Fu) == 0x1E202010u) {
+                              const uint32_t Rm = (word >> 16u) & 0x1Fu; (void)Rm;
+                              const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                              (void)word;
+                              const uint64_t imm = (uint64_t)(0); (void)imm;
+                              out->op = A64_OP_FCMPE_S;
+                              out->rd = (uint8_t)(0);
+                              out->rn = (uint8_t)(Rn);
+                              out->rm = (uint8_t)(Rm);
+                              out->ra = (uint8_t)(0);
+                              out->aux = (uint16_t)(A64_AUX_FP_CMP(1, 0));
+                              out->imm = imm;
+                              return true;
+                            }
+                          } else {
+                            if ((word & 0xFFE0FC1Fu) == 0x1E202000u) {
+                              const uint32_t Rm = (word >> 16u) & 0x1Fu; (void)Rm;
+                              const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                              (void)word;
+                              const uint64_t imm = (uint64_t)(0); (void)imm;
+                              out->op = A64_OP_FCMP_S;
+                              out->rd = (uint8_t)(0);
+                              out->rn = (uint8_t)(Rn);
+                              out->rm = (uint8_t)(Rm);
+                              out->ra = (uint8_t)(0);
+                              out->aux = (uint16_t)(A64_AUX_FP_CMP(0, 0));
+                              out->imm = imm;
+                              return true;
+                            }
+                          }
+                        }
+                      } else {
+                        if ((word >> 16u) & 1u) {
+                          if ((word >> 14u) & 1u) {
+                            if ((word >> 15u) & 1u) {
+                              if ((word & 0xFFFFFC00u) == 0x1E21C000u) {
+                                const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                                const uint32_t Rd = (word) & 0x1Fu; (void)Rd;
+                                (void)word;
+                                const uint64_t imm = (uint64_t)(0); (void)imm;
+                                out->op = A64_OP_FSQRT_S;
+                                out->rd = (uint8_t)(Rd);
+                                out->rn = (uint8_t)(Rn);
+                                out->rm = (uint8_t)(0);
+                                out->ra = (uint8_t)(0);
+                                out->aux = (uint16_t)(3);
+                                out->imm = imm;
+                                return true;
+                              }
+                            } else {
+                              if ((word & 0xFFFFFC00u) == 0x1E214000u) {
+                                const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                                const uint32_t Rd = (word) & 0x1Fu; (void)Rd;
+                                (void)word;
+                                const uint64_t imm = (uint64_t)(0); (void)imm;
+                                out->op = A64_OP_FNEG_S;
+                                out->rd = (uint8_t)(Rd);
+                                out->rn = (uint8_t)(Rn);
+                                out->rm = (uint8_t)(0);
+                                out->ra = (uint8_t)(0);
+                                out->aux = (uint16_t)(2);
+                                out->imm = imm;
+                                return true;
+                              }
+                            }
+                          } else {
+                            if ((word & 0xFFFFFC00u) == 0x1E270000u) {
+                              const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                              const uint32_t Rd = (word) & 0x1Fu; (void)Rd;
+                              (void)word;
+                              const uint64_t imm = (uint64_t)(0); (void)imm;
+                              out->op = A64_OP_FMOV_FROM_GPR_W_S;
+                              out->rd = (uint8_t)(Rd);
+                              out->rn = (uint8_t)(Rn);
+                              out->rm = (uint8_t)(0);
+                              out->ra = (uint8_t)(0);
+                              out->aux = (uint16_t)(0);
+                              out->imm = imm;
+                              return true;
+                            }
+                          }
+                        } else {
+                          if ((word >> 14u) & 1u) {
+                            if ((word >> 15u) & 1u) {
+                              if ((word & 0xFFFFFC00u) == 0x1E20C000u) {
+                                const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                                const uint32_t Rd = (word) & 0x1Fu; (void)Rd;
+                                (void)word;
+                                const uint64_t imm = (uint64_t)(0); (void)imm;
+                                out->op = A64_OP_FABS_S;
+                                out->rd = (uint8_t)(Rd);
+                                out->rn = (uint8_t)(Rn);
+                                out->rm = (uint8_t)(0);
+                                out->ra = (uint8_t)(0);
+                                out->aux = (uint16_t)(1);
+                                out->imm = imm;
+                                return true;
+                              }
+                            } else {
+                              if ((word & 0xFFFFFC00u) == 0x1E204000u) {
+                                const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                                const uint32_t Rd = (word) & 0x1Fu; (void)Rd;
+                                (void)word;
+                                const uint64_t imm = (uint64_t)(0); (void)imm;
+                                out->op = A64_OP_FMOV_REG_S;
+                                out->rd = (uint8_t)(Rd);
+                                out->rn = (uint8_t)(Rn);
+                                out->rm = (uint8_t)(0);
+                                out->ra = (uint8_t)(0);
+                                out->aux = (uint16_t)(0);
+                                out->imm = imm;
+                                return true;
+                              }
+                            }
+                          } else {
+                            if ((word & 0xFFFFFC00u) == 0x1E260000u) {
+                              const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
+                              const uint32_t Rd = (word) & 0x1Fu; (void)Rd;
+                              (void)word;
+                              const uint64_t imm = (uint64_t)(0); (void)imm;
+                              out->op = A64_OP_FMOV_TO_GPR_W_S;
+                              out->rd = (uint8_t)(Rd);
+                              out->rn = (uint8_t)(Rn);
+                              out->rm = (uint8_t)(0);
+                              out->ra = (uint8_t)(0);
+                              out->aux = (uint16_t)(0);
+                              out->imm = imm;
+                              return true;
+                            }
+                          }
+                        }
+                      }
                     }
                   }
                 }
               }
             } else {
-              if ((word >> 27u) & 1u) {
+              if ((word >> 30u) & 1u) {
                 if ((word & 0xFF000000u) == 0x5C000000u) {
                   const uint32_t imm19 = (word >> 5u) & 0x7FFFFu; (void)imm19;
                   const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
@@ -2070,966 +4228,6 @@ bool a64_decode(uint32_t word, A64_Insn *out) {
                   out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_OFFSET, 0, 0));
                   out->imm = imm;
                   return true;
-                }
-              } else {
-                if ((word & 0xFF000010u) == 0x54000000u) {
-                  const uint32_t imm19 = (word >> 5u) & 0x7FFFFu; (void)imm19;
-                  const uint32_t cond = (word) & 0xFu; (void)cond;
-                  (void)word;
-                  const uint64_t imm = (uint64_t)(A64_SEXT(imm19, 19) << 2); (void)imm;
-                  out->op = A64_OP_B_COND;
-                  out->rd = (uint8_t)(0);
-                  out->rn = (uint8_t)(0);
-                  out->rm = (uint8_t)(0);
-                  out->ra = (uint8_t)(0);
-                  out->aux = (uint16_t)(cond);
-                  out->imm = imm;
-                  return true;
-                }
-              }
-            }
-          } else {
-            if ((word >> 22u) & 1u) {
-              if ((word >> 23u) & 1u) {
-                if ((word & 0xFFC00000u) == 0x6CC00000u) {
-                  const uint32_t imm7 = (word >> 15u) & 0x7Fu; (void)imm7;
-                  const uint32_t Rt2 = (word >> 10u) & 0x1Fu; (void)Rt2;
-                  const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                  const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                  (void)word;
-                  const uint64_t imm = (uint64_t)(A64_SEXT(imm7, 7) << 3); (void)imm;
-                  out->op = A64_OP_LDP_D_POST;
-                  out->rd = (uint8_t)(Rt);
-                  out->rn = (uint8_t)(Rn);
-                  out->rm = (uint8_t)(0);
-                  out->ra = (uint8_t)(Rt2);
-                  out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_POST, 0, 0));
-                  out->imm = imm;
-                  return true;
-                }
-              } else {
-                if ((word & 0xFFC00000u) == 0x6C400000u) {
-                  const uint32_t imm7 = (word >> 15u) & 0x7Fu; (void)imm7;
-                  const uint32_t Rt2 = (word >> 10u) & 0x1Fu; (void)Rt2;
-                  const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                  const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                  (void)word;
-                  const uint64_t imm = (uint64_t)(A64_SEXT(imm7, 7) << 3); (void)imm;
-                  out->op = A64_OP_LDNP_D;
-                  out->rd = (uint8_t)(Rt);
-                  out->rn = (uint8_t)(Rn);
-                  out->rm = (uint8_t)(0);
-                  out->ra = (uint8_t)(Rt2);
-                  out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_OFFSET, 0, 0));
-                  out->imm = imm;
-                  return true;
-                }
-              }
-            } else {
-              if ((word >> 23u) & 1u) {
-                if ((word & 0xFFC00000u) == 0x6C800000u) {
-                  const uint32_t imm7 = (word >> 15u) & 0x7Fu; (void)imm7;
-                  const uint32_t Rt2 = (word >> 10u) & 0x1Fu; (void)Rt2;
-                  const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                  const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                  (void)word;
-                  const uint64_t imm = (uint64_t)(A64_SEXT(imm7, 7) << 3); (void)imm;
-                  out->op = A64_OP_STP_D_POST;
-                  out->rd = (uint8_t)(Rt);
-                  out->rn = (uint8_t)(Rn);
-                  out->rm = (uint8_t)(0);
-                  out->ra = (uint8_t)(Rt2);
-                  out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_POST, 0, 0));
-                  out->imm = imm;
-                  return true;
-                }
-              } else {
-                if ((word & 0xFFC00000u) == 0x6C000000u) {
-                  const uint32_t imm7 = (word >> 15u) & 0x7Fu; (void)imm7;
-                  const uint32_t Rt2 = (word >> 10u) & 0x1Fu; (void)Rt2;
-                  const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                  const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                  (void)word;
-                  const uint64_t imm = (uint64_t)(A64_SEXT(imm7, 7) << 3); (void)imm;
-                  out->op = A64_OP_STNP_D;
-                  out->rd = (uint8_t)(Rt);
-                  out->rn = (uint8_t)(Rn);
-                  out->rm = (uint8_t)(0);
-                  out->ra = (uint8_t)(Rt2);
-                  out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_OFFSET, 0, 0));
-                  out->imm = imm;
-                  return true;
-                }
-              }
-            }
-          }
-        }
-      }
-    } else {
-      if ((word >> 28u) & 1u) {
-        if ((word >> 29u) & 1u) {
-          if ((word >> 24u) & 1u) {
-            if ((word >> 27u) & 1u) {
-              if ((word >> 22u) & 1u) {
-                if ((word >> 23u) & 1u) {
-                  if ((word & 0xFFC00000u) == 0x3DC00000u) {
-                    const uint32_t imm12 = (word >> 10u) & 0xFFFu; (void)imm12;
-                    const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                    const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                    (void)word;
-                    const uint64_t imm = (uint64_t)((uint64_t)imm12 << 4); (void)imm;
-                    out->op = A64_OP_LDR_Q_UIMM;
-                    out->rd = (uint8_t)(Rt);
-                    out->rn = (uint8_t)(Rn);
-                    out->rm = (uint8_t)(0);
-                    out->ra = (uint8_t)(0);
-                    out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_OFFSET, 0, 0));
-                    out->imm = imm;
-                    return true;
-                  }
-                } else {
-                  if ((word >> 31u) & 1u) {
-                    if ((word & 0xFFC00000u) == 0xBD400000u) {
-                      const uint32_t imm12 = (word >> 10u) & 0xFFFu; (void)imm12;
-                      const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                      const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                      (void)word;
-                      const uint64_t imm = (uint64_t)((uint64_t)imm12 << 2); (void)imm;
-                      out->op = A64_OP_LDR_S_UIMM;
-                      out->rd = (uint8_t)(Rt);
-                      out->rn = (uint8_t)(Rn);
-                      out->rm = (uint8_t)(0);
-                      out->ra = (uint8_t)(0);
-                      out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_OFFSET, 0, 0));
-                      out->imm = imm;
-                      return true;
-                    }
-                  } else {
-                    if ((word & 0xFFC00000u) == 0x3D400000u) {
-                      const uint32_t imm12 = (word >> 10u) & 0xFFFu; (void)imm12;
-                      const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                      const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                      (void)word;
-                      const uint64_t imm = (uint64_t)((uint64_t)imm12 << 0); (void)imm;
-                      out->op = A64_OP_LDR_B_UIMM;
-                      out->rd = (uint8_t)(Rt);
-                      out->rn = (uint8_t)(Rn);
-                      out->rm = (uint8_t)(0);
-                      out->ra = (uint8_t)(0);
-                      out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_OFFSET, 0, 0));
-                      out->imm = imm;
-                      return true;
-                    }
-                  }
-                }
-              } else {
-                if ((word >> 23u) & 1u) {
-                  if ((word & 0xFFC00000u) == 0x3D800000u) {
-                    const uint32_t imm12 = (word >> 10u) & 0xFFFu; (void)imm12;
-                    const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                    const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                    (void)word;
-                    const uint64_t imm = (uint64_t)((uint64_t)imm12 << 4); (void)imm;
-                    out->op = A64_OP_STR_Q_UIMM;
-                    out->rd = (uint8_t)(Rt);
-                    out->rn = (uint8_t)(Rn);
-                    out->rm = (uint8_t)(0);
-                    out->ra = (uint8_t)(0);
-                    out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_OFFSET, 0, 0));
-                    out->imm = imm;
-                    return true;
-                  }
-                } else {
-                  if ((word >> 31u) & 1u) {
-                    if ((word & 0xFFC00000u) == 0xBD000000u) {
-                      const uint32_t imm12 = (word >> 10u) & 0xFFFu; (void)imm12;
-                      const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                      const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                      (void)word;
-                      const uint64_t imm = (uint64_t)((uint64_t)imm12 << 2); (void)imm;
-                      out->op = A64_OP_STR_S_UIMM;
-                      out->rd = (uint8_t)(Rt);
-                      out->rn = (uint8_t)(Rn);
-                      out->rm = (uint8_t)(0);
-                      out->ra = (uint8_t)(0);
-                      out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_OFFSET, 0, 0));
-                      out->imm = imm;
-                      return true;
-                    }
-                  } else {
-                    if ((word & 0xFFC00000u) == 0x3D000000u) {
-                      const uint32_t imm12 = (word >> 10u) & 0xFFFu; (void)imm12;
-                      const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                      const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                      (void)word;
-                      const uint64_t imm = (uint64_t)((uint64_t)imm12 << 0); (void)imm;
-                      out->op = A64_OP_STR_B_UIMM;
-                      out->rd = (uint8_t)(Rt);
-                      out->rn = (uint8_t)(Rn);
-                      out->rm = (uint8_t)(0);
-                      out->ra = (uint8_t)(0);
-                      out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_OFFSET, 0, 0));
-                      out->imm = imm;
-                      return true;
-                    }
-                  }
-                }
-              }
-            } else {
-              if ((word >> 25u) & 1u) {
-                if ((word & 0x7F000000u) == 0x37000000u) {
-                  const uint32_t b5 = (word >> 31u) & 0x1u; (void)b5;
-                  const uint32_t b40 = (word >> 19u) & 0x1Fu; (void)b40;
-                  const uint32_t imm14 = (word >> 5u) & 0x3FFFu; (void)imm14;
-                  const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                  (void)word;
-                  const uint64_t imm = (uint64_t)(A64_SEXT(imm14, 14) << 2); (void)imm;
-                  out->op = A64_OP_TBNZ;
-                  out->rd = (uint8_t)(Rt);
-                  out->rn = (uint8_t)(0);
-                  out->rm = (uint8_t)(0);
-                  out->ra = (uint8_t)(0);
-                  out->aux = (uint16_t)(A64_AUX_TEST_BRANCH(1, (b5 << 5) | b40));
-                  out->imm = imm;
-                  return true;
-                }
-              } else {
-                if ((word >> 31u) & 1u) {
-                  if ((word & 0xFF000000u) == 0xB5000000u) {
-                    const uint32_t imm19 = (word >> 5u) & 0x7FFFFu; (void)imm19;
-                    const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                    (void)word;
-                    const uint64_t imm = (uint64_t)(A64_SEXT(imm19, 19) << 2); (void)imm;
-                    out->op = A64_OP_CBNZ_X;
-                    out->rd = (uint8_t)(Rt);
-                    out->rn = (uint8_t)(0);
-                    out->rm = (uint8_t)(0);
-                    out->ra = (uint8_t)(0);
-                    out->aux = (uint16_t)(1);
-                    out->imm = imm;
-                    return true;
-                  }
-                } else {
-                  if ((word & 0xFF000000u) == 0x35000000u) {
-                    const uint32_t imm19 = (word >> 5u) & 0x7FFFFu; (void)imm19;
-                    const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                    (void)word;
-                    const uint64_t imm = (uint64_t)(A64_SEXT(imm19, 19) << 2); (void)imm;
-                    out->op = A64_OP_CBNZ_W;
-                    out->rd = (uint8_t)(Rt);
-                    out->rn = (uint8_t)(0);
-                    out->rm = (uint8_t)(0);
-                    out->ra = (uint8_t)(0);
-                    out->aux = (uint16_t)(1);
-                    out->imm = imm;
-                    return true;
-                  }
-                }
-              }
-            }
-          } else {
-            if ((word >> 27u) & 1u) {
-              if ((word >> 10u) & 1u) {
-                if ((word >> 11u) & 1u) {
-                  if ((word >> 22u) & 1u) {
-                    if ((word >> 23u) & 1u) {
-                      if ((word & 0xFFE00C00u) == 0x3CC00C00u) {
-                        const uint32_t imm9 = (word >> 12u) & 0x1FFu; (void)imm9;
-                        const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                        const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                        (void)word;
-                        const uint64_t imm = (uint64_t)(A64_SEXT(imm9, 9)); (void)imm;
-                        out->op = A64_OP_LDR_Q_PRE;
-                        out->rd = (uint8_t)(Rt);
-                        out->rn = (uint8_t)(Rn);
-                        out->rm = (uint8_t)(0);
-                        out->ra = (uint8_t)(0);
-                        out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_PRE, 0, 0));
-                        out->imm = imm;
-                        return true;
-                      }
-                    } else {
-                      if ((word >> 31u) & 1u) {
-                        if ((word & 0xFFE00C00u) == 0xBC400C00u) {
-                          const uint32_t imm9 = (word >> 12u) & 0x1FFu; (void)imm9;
-                          const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                          const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                          (void)word;
-                          const uint64_t imm = (uint64_t)(A64_SEXT(imm9, 9)); (void)imm;
-                          out->op = A64_OP_LDR_S_PRE;
-                          out->rd = (uint8_t)(Rt);
-                          out->rn = (uint8_t)(Rn);
-                          out->rm = (uint8_t)(0);
-                          out->ra = (uint8_t)(0);
-                          out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_PRE, 0, 0));
-                          out->imm = imm;
-                          return true;
-                        }
-                      } else {
-                        if ((word & 0xFFE00C00u) == 0x3C400C00u) {
-                          const uint32_t imm9 = (word >> 12u) & 0x1FFu; (void)imm9;
-                          const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                          const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                          (void)word;
-                          const uint64_t imm = (uint64_t)(A64_SEXT(imm9, 9)); (void)imm;
-                          out->op = A64_OP_LDR_B_PRE;
-                          out->rd = (uint8_t)(Rt);
-                          out->rn = (uint8_t)(Rn);
-                          out->rm = (uint8_t)(0);
-                          out->ra = (uint8_t)(0);
-                          out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_PRE, 0, 0));
-                          out->imm = imm;
-                          return true;
-                        }
-                      }
-                    }
-                  } else {
-                    if ((word >> 23u) & 1u) {
-                      if ((word & 0xFFE00C00u) == 0x3C800C00u) {
-                        const uint32_t imm9 = (word >> 12u) & 0x1FFu; (void)imm9;
-                        const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                        const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                        (void)word;
-                        const uint64_t imm = (uint64_t)(A64_SEXT(imm9, 9)); (void)imm;
-                        out->op = A64_OP_STR_Q_PRE;
-                        out->rd = (uint8_t)(Rt);
-                        out->rn = (uint8_t)(Rn);
-                        out->rm = (uint8_t)(0);
-                        out->ra = (uint8_t)(0);
-                        out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_PRE, 0, 0));
-                        out->imm = imm;
-                        return true;
-                      }
-                    } else {
-                      if ((word >> 31u) & 1u) {
-                        if ((word & 0xFFE00C00u) == 0xBC000C00u) {
-                          const uint32_t imm9 = (word >> 12u) & 0x1FFu; (void)imm9;
-                          const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                          const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                          (void)word;
-                          const uint64_t imm = (uint64_t)(A64_SEXT(imm9, 9)); (void)imm;
-                          out->op = A64_OP_STR_S_PRE;
-                          out->rd = (uint8_t)(Rt);
-                          out->rn = (uint8_t)(Rn);
-                          out->rm = (uint8_t)(0);
-                          out->ra = (uint8_t)(0);
-                          out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_PRE, 0, 0));
-                          out->imm = imm;
-                          return true;
-                        }
-                      } else {
-                        if ((word & 0xFFE00C00u) == 0x3C000C00u) {
-                          const uint32_t imm9 = (word >> 12u) & 0x1FFu; (void)imm9;
-                          const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                          const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                          (void)word;
-                          const uint64_t imm = (uint64_t)(A64_SEXT(imm9, 9)); (void)imm;
-                          out->op = A64_OP_STR_B_PRE;
-                          out->rd = (uint8_t)(Rt);
-                          out->rn = (uint8_t)(Rn);
-                          out->rm = (uint8_t)(0);
-                          out->ra = (uint8_t)(0);
-                          out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_PRE, 0, 0));
-                          out->imm = imm;
-                          return true;
-                        }
-                      }
-                    }
-                  }
-                } else {
-                  if ((word >> 22u) & 1u) {
-                    if ((word >> 23u) & 1u) {
-                      if ((word & 0xFFE00C00u) == 0x3CC00400u) {
-                        const uint32_t imm9 = (word >> 12u) & 0x1FFu; (void)imm9;
-                        const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                        const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                        (void)word;
-                        const uint64_t imm = (uint64_t)(A64_SEXT(imm9, 9)); (void)imm;
-                        out->op = A64_OP_LDR_Q_POST;
-                        out->rd = (uint8_t)(Rt);
-                        out->rn = (uint8_t)(Rn);
-                        out->rm = (uint8_t)(0);
-                        out->ra = (uint8_t)(0);
-                        out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_POST, 0, 0));
-                        out->imm = imm;
-                        return true;
-                      }
-                    } else {
-                      if ((word >> 31u) & 1u) {
-                        if ((word & 0xFFE00C00u) == 0xBC400400u) {
-                          const uint32_t imm9 = (word >> 12u) & 0x1FFu; (void)imm9;
-                          const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                          const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                          (void)word;
-                          const uint64_t imm = (uint64_t)(A64_SEXT(imm9, 9)); (void)imm;
-                          out->op = A64_OP_LDR_S_POST;
-                          out->rd = (uint8_t)(Rt);
-                          out->rn = (uint8_t)(Rn);
-                          out->rm = (uint8_t)(0);
-                          out->ra = (uint8_t)(0);
-                          out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_POST, 0, 0));
-                          out->imm = imm;
-                          return true;
-                        }
-                      } else {
-                        if ((word & 0xFFE00C00u) == 0x3C400400u) {
-                          const uint32_t imm9 = (word >> 12u) & 0x1FFu; (void)imm9;
-                          const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                          const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                          (void)word;
-                          const uint64_t imm = (uint64_t)(A64_SEXT(imm9, 9)); (void)imm;
-                          out->op = A64_OP_LDR_B_POST;
-                          out->rd = (uint8_t)(Rt);
-                          out->rn = (uint8_t)(Rn);
-                          out->rm = (uint8_t)(0);
-                          out->ra = (uint8_t)(0);
-                          out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_POST, 0, 0));
-                          out->imm = imm;
-                          return true;
-                        }
-                      }
-                    }
-                  } else {
-                    if ((word >> 23u) & 1u) {
-                      if ((word & 0xFFE00C00u) == 0x3C800400u) {
-                        const uint32_t imm9 = (word >> 12u) & 0x1FFu; (void)imm9;
-                        const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                        const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                        (void)word;
-                        const uint64_t imm = (uint64_t)(A64_SEXT(imm9, 9)); (void)imm;
-                        out->op = A64_OP_STR_Q_POST;
-                        out->rd = (uint8_t)(Rt);
-                        out->rn = (uint8_t)(Rn);
-                        out->rm = (uint8_t)(0);
-                        out->ra = (uint8_t)(0);
-                        out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_POST, 0, 0));
-                        out->imm = imm;
-                        return true;
-                      }
-                    } else {
-                      if ((word >> 31u) & 1u) {
-                        if ((word & 0xFFE00C00u) == 0xBC000400u) {
-                          const uint32_t imm9 = (word >> 12u) & 0x1FFu; (void)imm9;
-                          const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                          const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                          (void)word;
-                          const uint64_t imm = (uint64_t)(A64_SEXT(imm9, 9)); (void)imm;
-                          out->op = A64_OP_STR_S_POST;
-                          out->rd = (uint8_t)(Rt);
-                          out->rn = (uint8_t)(Rn);
-                          out->rm = (uint8_t)(0);
-                          out->ra = (uint8_t)(0);
-                          out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_POST, 0, 0));
-                          out->imm = imm;
-                          return true;
-                        }
-                      } else {
-                        if ((word & 0xFFE00C00u) == 0x3C000400u) {
-                          const uint32_t imm9 = (word >> 12u) & 0x1FFu; (void)imm9;
-                          const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                          const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                          (void)word;
-                          const uint64_t imm = (uint64_t)(A64_SEXT(imm9, 9)); (void)imm;
-                          out->op = A64_OP_STR_B_POST;
-                          out->rd = (uint8_t)(Rt);
-                          out->rn = (uint8_t)(Rn);
-                          out->rm = (uint8_t)(0);
-                          out->ra = (uint8_t)(0);
-                          out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_POST, 0, 0));
-                          out->imm = imm;
-                          return true;
-                        }
-                      }
-                    }
-                  }
-                }
-              } else {
-                if ((word >> 11u) & 1u) {
-                  if ((word >> 22u) & 1u) {
-                    if ((word >> 23u) & 1u) {
-                      if ((word & 0xFFE00C00u) == 0x3CE00800u) {
-                        const uint32_t Rm = (word >> 16u) & 0x1Fu; (void)Rm;
-                        const uint32_t option = (word >> 13u) & 0x7u; (void)option;
-                        const uint32_t S = (word >> 12u) & 0x1u; (void)S;
-                        const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                        const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                        (void)word;
-                        const uint64_t imm = (uint64_t)(0); (void)imm;
-                        if (!(option & 2u)) return false;
-                        out->op = A64_OP_LDR_Q_REG;
-                        out->rd = (uint8_t)(Rt);
-                        out->rn = (uint8_t)(Rn);
-                        out->rm = (uint8_t)(Rm);
-                        out->ra = (uint8_t)(0);
-                        out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_REGISTER, option, S));
-                        out->imm = imm;
-                        return true;
-                      }
-                    } else {
-                      if ((word >> 31u) & 1u) {
-                        if ((word & 0xFFE00C00u) == 0xBC600800u) {
-                          const uint32_t Rm = (word >> 16u) & 0x1Fu; (void)Rm;
-                          const uint32_t option = (word >> 13u) & 0x7u; (void)option;
-                          const uint32_t S = (word >> 12u) & 0x1u; (void)S;
-                          const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                          const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                          (void)word;
-                          const uint64_t imm = (uint64_t)(0); (void)imm;
-                          if (!(option & 2u)) return false;
-                          out->op = A64_OP_LDR_S_REG;
-                          out->rd = (uint8_t)(Rt);
-                          out->rn = (uint8_t)(Rn);
-                          out->rm = (uint8_t)(Rm);
-                          out->ra = (uint8_t)(0);
-                          out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_REGISTER, option, S));
-                          out->imm = imm;
-                          return true;
-                        }
-                      } else {
-                        if ((word & 0xFFE00C00u) == 0x3C600800u) {
-                          const uint32_t Rm = (word >> 16u) & 0x1Fu; (void)Rm;
-                          const uint32_t option = (word >> 13u) & 0x7u; (void)option;
-                          const uint32_t S = (word >> 12u) & 0x1u; (void)S;
-                          const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                          const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                          (void)word;
-                          const uint64_t imm = (uint64_t)(0); (void)imm;
-                          if (!(option & 2u)) return false;
-                          out->op = A64_OP_LDR_B_REG;
-                          out->rd = (uint8_t)(Rt);
-                          out->rn = (uint8_t)(Rn);
-                          out->rm = (uint8_t)(Rm);
-                          out->ra = (uint8_t)(0);
-                          out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_REGISTER, option, S));
-                          out->imm = imm;
-                          return true;
-                        }
-                      }
-                    }
-                  } else {
-                    if ((word >> 23u) & 1u) {
-                      if ((word & 0xFFE00C00u) == 0x3CA00800u) {
-                        const uint32_t Rm = (word >> 16u) & 0x1Fu; (void)Rm;
-                        const uint32_t option = (word >> 13u) & 0x7u; (void)option;
-                        const uint32_t S = (word >> 12u) & 0x1u; (void)S;
-                        const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                        const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                        (void)word;
-                        const uint64_t imm = (uint64_t)(0); (void)imm;
-                        if (!(option & 2u)) return false;
-                        out->op = A64_OP_STR_Q_REG;
-                        out->rd = (uint8_t)(Rt);
-                        out->rn = (uint8_t)(Rn);
-                        out->rm = (uint8_t)(Rm);
-                        out->ra = (uint8_t)(0);
-                        out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_REGISTER, option, S));
-                        out->imm = imm;
-                        return true;
-                      }
-                    } else {
-                      if ((word >> 31u) & 1u) {
-                        if ((word & 0xFFE00C00u) == 0xBC200800u) {
-                          const uint32_t Rm = (word >> 16u) & 0x1Fu; (void)Rm;
-                          const uint32_t option = (word >> 13u) & 0x7u; (void)option;
-                          const uint32_t S = (word >> 12u) & 0x1u; (void)S;
-                          const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                          const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                          (void)word;
-                          const uint64_t imm = (uint64_t)(0); (void)imm;
-                          if (!(option & 2u)) return false;
-                          out->op = A64_OP_STR_S_REG;
-                          out->rd = (uint8_t)(Rt);
-                          out->rn = (uint8_t)(Rn);
-                          out->rm = (uint8_t)(Rm);
-                          out->ra = (uint8_t)(0);
-                          out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_REGISTER, option, S));
-                          out->imm = imm;
-                          return true;
-                        }
-                      } else {
-                        if ((word & 0xFFE00C00u) == 0x3C200800u) {
-                          const uint32_t Rm = (word >> 16u) & 0x1Fu; (void)Rm;
-                          const uint32_t option = (word >> 13u) & 0x7u; (void)option;
-                          const uint32_t S = (word >> 12u) & 0x1u; (void)S;
-                          const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                          const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                          (void)word;
-                          const uint64_t imm = (uint64_t)(0); (void)imm;
-                          if (!(option & 2u)) return false;
-                          out->op = A64_OP_STR_B_REG;
-                          out->rd = (uint8_t)(Rt);
-                          out->rn = (uint8_t)(Rn);
-                          out->rm = (uint8_t)(Rm);
-                          out->ra = (uint8_t)(0);
-                          out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_REGISTER, option, S));
-                          out->imm = imm;
-                          return true;
-                        }
-                      }
-                    }
-                  }
-                } else {
-                  if ((word >> 22u) & 1u) {
-                    if ((word >> 23u) & 1u) {
-                      if ((word & 0xFFE00C00u) == 0x3CC00000u) {
-                        const uint32_t imm9 = (word >> 12u) & 0x1FFu; (void)imm9;
-                        const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                        const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                        (void)word;
-                        const uint64_t imm = (uint64_t)(A64_SEXT(imm9, 9)); (void)imm;
-                        out->op = A64_OP_LDR_Q_UNSC;
-                        out->rd = (uint8_t)(Rt);
-                        out->rn = (uint8_t)(Rn);
-                        out->rm = (uint8_t)(0);
-                        out->ra = (uint8_t)(0);
-                        out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_OFFSET, 0, 0));
-                        out->imm = imm;
-                        return true;
-                      }
-                    } else {
-                      if ((word >> 31u) & 1u) {
-                        if ((word & 0xFFE00C00u) == 0xBC400000u) {
-                          const uint32_t imm9 = (word >> 12u) & 0x1FFu; (void)imm9;
-                          const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                          const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                          (void)word;
-                          const uint64_t imm = (uint64_t)(A64_SEXT(imm9, 9)); (void)imm;
-                          out->op = A64_OP_LDR_S_UNSC;
-                          out->rd = (uint8_t)(Rt);
-                          out->rn = (uint8_t)(Rn);
-                          out->rm = (uint8_t)(0);
-                          out->ra = (uint8_t)(0);
-                          out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_OFFSET, 0, 0));
-                          out->imm = imm;
-                          return true;
-                        }
-                      } else {
-                        if ((word & 0xFFE00C00u) == 0x3C400000u) {
-                          const uint32_t imm9 = (word >> 12u) & 0x1FFu; (void)imm9;
-                          const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                          const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                          (void)word;
-                          const uint64_t imm = (uint64_t)(A64_SEXT(imm9, 9)); (void)imm;
-                          out->op = A64_OP_LDR_B_UNSC;
-                          out->rd = (uint8_t)(Rt);
-                          out->rn = (uint8_t)(Rn);
-                          out->rm = (uint8_t)(0);
-                          out->ra = (uint8_t)(0);
-                          out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_OFFSET, 0, 0));
-                          out->imm = imm;
-                          return true;
-                        }
-                      }
-                    }
-                  } else {
-                    if ((word >> 23u) & 1u) {
-                      if ((word & 0xFFE00C00u) == 0x3C800000u) {
-                        const uint32_t imm9 = (word >> 12u) & 0x1FFu; (void)imm9;
-                        const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                        const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                        (void)word;
-                        const uint64_t imm = (uint64_t)(A64_SEXT(imm9, 9)); (void)imm;
-                        out->op = A64_OP_STR_Q_UNSC;
-                        out->rd = (uint8_t)(Rt);
-                        out->rn = (uint8_t)(Rn);
-                        out->rm = (uint8_t)(0);
-                        out->ra = (uint8_t)(0);
-                        out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_OFFSET, 0, 0));
-                        out->imm = imm;
-                        return true;
-                      }
-                    } else {
-                      if ((word >> 31u) & 1u) {
-                        if ((word & 0xFFE00C00u) == 0xBC000000u) {
-                          const uint32_t imm9 = (word >> 12u) & 0x1FFu; (void)imm9;
-                          const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                          const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                          (void)word;
-                          const uint64_t imm = (uint64_t)(A64_SEXT(imm9, 9)); (void)imm;
-                          out->op = A64_OP_STR_S_UNSC;
-                          out->rd = (uint8_t)(Rt);
-                          out->rn = (uint8_t)(Rn);
-                          out->rm = (uint8_t)(0);
-                          out->ra = (uint8_t)(0);
-                          out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_OFFSET, 0, 0));
-                          out->imm = imm;
-                          return true;
-                        }
-                      } else {
-                        if ((word & 0xFFE00C00u) == 0x3C000000u) {
-                          const uint32_t imm9 = (word >> 12u) & 0x1FFu; (void)imm9;
-                          const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                          const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                          (void)word;
-                          const uint64_t imm = (uint64_t)(A64_SEXT(imm9, 9)); (void)imm;
-                          out->op = A64_OP_STR_B_UNSC;
-                          out->rd = (uint8_t)(Rt);
-                          out->rn = (uint8_t)(Rn);
-                          out->rm = (uint8_t)(0);
-                          out->ra = (uint8_t)(0);
-                          out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_OFFSET, 0, 0));
-                          out->imm = imm;
-                          return true;
-                        }
-                      }
-                    }
-                  }
-                }
-              }
-            } else {
-              if ((word >> 25u) & 1u) {
-                if ((word & 0x7F000000u) == 0x36000000u) {
-                  const uint32_t b5 = (word >> 31u) & 0x1u; (void)b5;
-                  const uint32_t b40 = (word >> 19u) & 0x1Fu; (void)b40;
-                  const uint32_t imm14 = (word >> 5u) & 0x3FFFu; (void)imm14;
-                  const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                  (void)word;
-                  const uint64_t imm = (uint64_t)(A64_SEXT(imm14, 14) << 2); (void)imm;
-                  out->op = A64_OP_TBZ;
-                  out->rd = (uint8_t)(Rt);
-                  out->rn = (uint8_t)(0);
-                  out->rm = (uint8_t)(0);
-                  out->ra = (uint8_t)(0);
-                  out->aux = (uint16_t)(A64_AUX_TEST_BRANCH(0, (b5 << 5) | b40));
-                  out->imm = imm;
-                  return true;
-                }
-              } else {
-                if ((word >> 31u) & 1u) {
-                  if ((word & 0xFF000000u) == 0xB4000000u) {
-                    const uint32_t imm19 = (word >> 5u) & 0x7FFFFu; (void)imm19;
-                    const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                    (void)word;
-                    const uint64_t imm = (uint64_t)(A64_SEXT(imm19, 19) << 2); (void)imm;
-                    out->op = A64_OP_CBZ_X;
-                    out->rd = (uint8_t)(Rt);
-                    out->rn = (uint8_t)(0);
-                    out->rm = (uint8_t)(0);
-                    out->ra = (uint8_t)(0);
-                    out->aux = (uint16_t)(0);
-                    out->imm = imm;
-                    return true;
-                  }
-                } else {
-                  if ((word & 0xFF000000u) == 0x34000000u) {
-                    const uint32_t imm19 = (word >> 5u) & 0x7FFFFu; (void)imm19;
-                    const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                    (void)word;
-                    const uint64_t imm = (uint64_t)(A64_SEXT(imm19, 19) << 2); (void)imm;
-                    out->op = A64_OP_CBZ_W;
-                    out->rd = (uint8_t)(Rt);
-                    out->rn = (uint8_t)(0);
-                    out->rm = (uint8_t)(0);
-                    out->ra = (uint8_t)(0);
-                    out->aux = (uint16_t)(0);
-                    out->imm = imm;
-                    return true;
-                  }
-                }
-              }
-            }
-          }
-        } else {
-          if ((word >> 31u) & 1u) {
-            if ((word >> 27u) & 1u) {
-              if ((word >> 25u) & 1u) {
-                if ((word >> 16u) & 1u) {
-                  if ((word >> 19u) & 1u) {
-                    if ((word & 0xFFFFFC00u) == 0x9EAF0000u) {
-                      const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                      const uint32_t Rd = (word) & 0x1Fu; (void)Rd;
-                      (void)word;
-                      const uint64_t imm = (uint64_t)(0); (void)imm;
-                      out->op = A64_OP_FMOV_FROM_GPR_X_D1;
-                      out->rd = (uint8_t)(Rd);
-                      out->rn = (uint8_t)(Rn);
-                      out->rm = (uint8_t)(0);
-                      out->ra = (uint8_t)(0);
-                      out->aux = (uint16_t)(1);
-                      out->imm = imm;
-                      return true;
-                    }
-                  } else {
-                    if ((word & 0xFFFFFC00u) == 0x9E670000u) {
-                      const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                      const uint32_t Rd = (word) & 0x1Fu; (void)Rd;
-                      (void)word;
-                      const uint64_t imm = (uint64_t)(0); (void)imm;
-                      out->op = A64_OP_FMOV_FROM_GPR_X_D;
-                      out->rd = (uint8_t)(Rd);
-                      out->rn = (uint8_t)(Rn);
-                      out->rm = (uint8_t)(0);
-                      out->ra = (uint8_t)(0);
-                      out->aux = (uint16_t)(0);
-                      out->imm = imm;
-                      return true;
-                    }
-                  }
-                } else {
-                  if ((word >> 19u) & 1u) {
-                    if ((word & 0xFFFFFC00u) == 0x9EAE0000u) {
-                      const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                      const uint32_t Rd = (word) & 0x1Fu; (void)Rd;
-                      (void)word;
-                      const uint64_t imm = (uint64_t)(0); (void)imm;
-                      out->op = A64_OP_FMOV_TO_GPR_X_D1;
-                      out->rd = (uint8_t)(Rd);
-                      out->rn = (uint8_t)(Rn);
-                      out->rm = (uint8_t)(0);
-                      out->ra = (uint8_t)(0);
-                      out->aux = (uint16_t)(1);
-                      out->imm = imm;
-                      return true;
-                    }
-                  } else {
-                    if ((word & 0xFFFFFC00u) == 0x9E660000u) {
-                      const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                      const uint32_t Rd = (word) & 0x1Fu; (void)Rd;
-                      (void)word;
-                      const uint64_t imm = (uint64_t)(0); (void)imm;
-                      out->op = A64_OP_FMOV_TO_GPR_X_D;
-                      out->rd = (uint8_t)(Rd);
-                      out->rn = (uint8_t)(Rn);
-                      out->rm = (uint8_t)(0);
-                      out->ra = (uint8_t)(0);
-                      out->aux = (uint16_t)(0);
-                      out->imm = imm;
-                      return true;
-                    }
-                  }
-                }
-              } else {
-                if ((word & 0xFF000000u) == 0x9C000000u) {
-                  const uint32_t imm19 = (word >> 5u) & 0x7FFFFu; (void)imm19;
-                  const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                  (void)word;
-                  const uint64_t imm = (uint64_t)(A64_SEXT(imm19, 19) << 2); (void)imm;
-                  out->op = A64_OP_LDR_LIT_Q;
-                  out->rd = (uint8_t)(Rt);
-                  out->rn = (uint8_t)(0);
-                  out->rm = (uint8_t)(0);
-                  out->ra = (uint8_t)(0);
-                  out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_OFFSET, 0, 0));
-                  out->imm = imm;
-                  return true;
-                }
-              }
-            } else {
-              if ((word & 0xFC000000u) == 0x94000000u) {
-                const uint32_t imm26 = (word) & 0x3FFFFFFu; (void)imm26;
-                (void)word;
-                const uint64_t imm = (uint64_t)(A64_SEXT(imm26, 26) << 2); (void)imm;
-                out->op = A64_OP_BL;
-                out->rd = (uint8_t)(0);
-                out->rn = (uint8_t)(0);
-                out->rm = (uint8_t)(0);
-                out->ra = (uint8_t)(0);
-                out->aux = (uint16_t)(1);
-                out->imm = imm;
-                return true;
-              }
-            }
-          } else {
-            if ((word >> 27u) & 1u) {
-              if ((word >> 25u) & 1u) {
-                if ((word >> 12u) & 1u) {
-                  if ((word >> 22u) & 1u) {
-                    if ((word & 0xFFE01FE0u) == 0x1E601000u) {
-                      const uint32_t imm8 = (word >> 13u) & 0xFFu; (void)imm8;
-                      const uint32_t Rd = (word) & 0x1Fu; (void)Rd;
-                      (void)word;
-                      const uint64_t imm = (uint64_t)(a64_vfp_expand_imm(imm8, 64)); (void)imm;
-                      out->op = A64_OP_FMOV_IMM_D;
-                      out->rd = (uint8_t)(Rd);
-                      out->rn = (uint8_t)(0);
-                      out->rm = (uint8_t)(0);
-                      out->ra = (uint8_t)(0);
-                      out->aux = (uint16_t)(0);
-                      out->imm = imm;
-                      return true;
-                    }
-                  } else {
-                    if ((word & 0xFFE01FE0u) == 0x1E201000u) {
-                      const uint32_t imm8 = (word >> 13u) & 0xFFu; (void)imm8;
-                      const uint32_t Rd = (word) & 0x1Fu; (void)Rd;
-                      (void)word;
-                      const uint64_t imm = (uint64_t)(a64_vfp_expand_imm(imm8, 32)); (void)imm;
-                      out->op = A64_OP_FMOV_IMM_S;
-                      out->rd = (uint8_t)(Rd);
-                      out->rn = (uint8_t)(0);
-                      out->rm = (uint8_t)(0);
-                      out->ra = (uint8_t)(0);
-                      out->aux = (uint16_t)(0);
-                      out->imm = imm;
-                      return true;
-                    }
-                  }
-                } else {
-                  if ((word >> 14u) & 1u) {
-                    if ((word >> 22u) & 1u) {
-                      if ((word & 0xFFFFFC00u) == 0x1E604000u) {
-                        const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                        const uint32_t Rd = (word) & 0x1Fu; (void)Rd;
-                        (void)word;
-                        const uint64_t imm = (uint64_t)(0); (void)imm;
-                        out->op = A64_OP_FMOV_REG_D;
-                        out->rd = (uint8_t)(Rd);
-                        out->rn = (uint8_t)(Rn);
-                        out->rm = (uint8_t)(0);
-                        out->ra = (uint8_t)(0);
-                        out->aux = (uint16_t)(0);
-                        out->imm = imm;
-                        return true;
-                      }
-                    } else {
-                      if ((word & 0xFFFFFC00u) == 0x1E204000u) {
-                        const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                        const uint32_t Rd = (word) & 0x1Fu; (void)Rd;
-                        (void)word;
-                        const uint64_t imm = (uint64_t)(0); (void)imm;
-                        out->op = A64_OP_FMOV_REG_S;
-                        out->rd = (uint8_t)(Rd);
-                        out->rn = (uint8_t)(Rn);
-                        out->rm = (uint8_t)(0);
-                        out->ra = (uint8_t)(0);
-                        out->aux = (uint16_t)(0);
-                        out->imm = imm;
-                        return true;
-                      }
-                    }
-                  } else {
-                    if ((word >> 16u) & 1u) {
-                      if ((word & 0xFFFFFC00u) == 0x1E270000u) {
-                        const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                        const uint32_t Rd = (word) & 0x1Fu; (void)Rd;
-                        (void)word;
-                        const uint64_t imm = (uint64_t)(0); (void)imm;
-                        out->op = A64_OP_FMOV_FROM_GPR_W_S;
-                        out->rd = (uint8_t)(Rd);
-                        out->rn = (uint8_t)(Rn);
-                        out->rm = (uint8_t)(0);
-                        out->ra = (uint8_t)(0);
-                        out->aux = (uint16_t)(0);
-                        out->imm = imm;
-                        return true;
-                      }
-                    } else {
-                      if ((word & 0xFFFFFC00u) == 0x1E260000u) {
-                        const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                        const uint32_t Rd = (word) & 0x1Fu; (void)Rd;
-                        (void)word;
-                        const uint64_t imm = (uint64_t)(0); (void)imm;
-                        out->op = A64_OP_FMOV_TO_GPR_W_S;
-                        out->rd = (uint8_t)(Rd);
-                        out->rn = (uint8_t)(Rn);
-                        out->rm = (uint8_t)(0);
-                        out->ra = (uint8_t)(0);
-                        out->aux = (uint16_t)(0);
-                        out->imm = imm;
-                        return true;
-                      }
-                    }
-                  }
                 }
               } else {
                 if ((word & 0xFF000000u) == 0x1C000000u) {
@@ -3047,322 +4245,37 @@ bool a64_decode(uint32_t word, A64_Insn *out) {
                   return true;
                 }
               }
-            } else {
-              if ((word & 0xFC000000u) == 0x14000000u) {
-                const uint32_t imm26 = (word) & 0x3FFFFFFu; (void)imm26;
-                (void)word;
-                const uint64_t imm = (uint64_t)(A64_SEXT(imm26, 26) << 2); (void)imm;
-                out->op = A64_OP_B;
-                out->rd = (uint8_t)(0);
-                out->rn = (uint8_t)(0);
-                out->rm = (uint8_t)(0);
-                out->ra = (uint8_t)(0);
-                out->aux = (uint16_t)(0);
-                out->imm = imm;
-                return true;
-              }
-            }
-          }
-        }
-      } else {
-        if ((word >> 22u) & 1u) {
-          if ((word >> 23u) & 1u) {
-            if ((word >> 24u) & 1u) {
-              if ((word >> 31u) & 1u) {
-                if ((word & 0xFFC00000u) == 0xADC00000u) {
-                  const uint32_t imm7 = (word >> 15u) & 0x7Fu; (void)imm7;
-                  const uint32_t Rt2 = (word >> 10u) & 0x1Fu; (void)Rt2;
-                  const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                  const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                  (void)word;
-                  const uint64_t imm = (uint64_t)(A64_SEXT(imm7, 7) << 4); (void)imm;
-                  out->op = A64_OP_LDP_Q_PRE;
-                  out->rd = (uint8_t)(Rt);
-                  out->rn = (uint8_t)(Rn);
-                  out->rm = (uint8_t)(0);
-                  out->ra = (uint8_t)(Rt2);
-                  out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_PRE, 0, 0));
-                  out->imm = imm;
-                  return true;
-                }
-              } else {
-                if ((word & 0xFFC00000u) == 0x2DC00000u) {
-                  const uint32_t imm7 = (word >> 15u) & 0x7Fu; (void)imm7;
-                  const uint32_t Rt2 = (word >> 10u) & 0x1Fu; (void)Rt2;
-                  const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                  const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                  (void)word;
-                  const uint64_t imm = (uint64_t)(A64_SEXT(imm7, 7) << 2); (void)imm;
-                  out->op = A64_OP_LDP_S_PRE;
-                  out->rd = (uint8_t)(Rt);
-                  out->rn = (uint8_t)(Rn);
-                  out->rm = (uint8_t)(0);
-                  out->ra = (uint8_t)(Rt2);
-                  out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_PRE, 0, 0));
-                  out->imm = imm;
-                  return true;
-                }
-              }
-            } else {
-              if ((word >> 31u) & 1u) {
-                if ((word & 0xFFC00000u) == 0xACC00000u) {
-                  const uint32_t imm7 = (word >> 15u) & 0x7Fu; (void)imm7;
-                  const uint32_t Rt2 = (word >> 10u) & 0x1Fu; (void)Rt2;
-                  const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                  const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                  (void)word;
-                  const uint64_t imm = (uint64_t)(A64_SEXT(imm7, 7) << 4); (void)imm;
-                  out->op = A64_OP_LDP_Q_POST;
-                  out->rd = (uint8_t)(Rt);
-                  out->rn = (uint8_t)(Rn);
-                  out->rm = (uint8_t)(0);
-                  out->ra = (uint8_t)(Rt2);
-                  out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_POST, 0, 0));
-                  out->imm = imm;
-                  return true;
-                }
-              } else {
-                if ((word & 0xFFC00000u) == 0x2CC00000u) {
-                  const uint32_t imm7 = (word >> 15u) & 0x7Fu; (void)imm7;
-                  const uint32_t Rt2 = (word >> 10u) & 0x1Fu; (void)Rt2;
-                  const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                  const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                  (void)word;
-                  const uint64_t imm = (uint64_t)(A64_SEXT(imm7, 7) << 2); (void)imm;
-                  out->op = A64_OP_LDP_S_POST;
-                  out->rd = (uint8_t)(Rt);
-                  out->rn = (uint8_t)(Rn);
-                  out->rm = (uint8_t)(0);
-                  out->ra = (uint8_t)(Rt2);
-                  out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_POST, 0, 0));
-                  out->imm = imm;
-                  return true;
-                }
-              }
-            }
-          } else {
-            if ((word >> 24u) & 1u) {
-              if ((word >> 31u) & 1u) {
-                if ((word & 0xFFC00000u) == 0xAD400000u) {
-                  const uint32_t imm7 = (word >> 15u) & 0x7Fu; (void)imm7;
-                  const uint32_t Rt2 = (word >> 10u) & 0x1Fu; (void)Rt2;
-                  const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                  const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                  (void)word;
-                  const uint64_t imm = (uint64_t)(A64_SEXT(imm7, 7) << 4); (void)imm;
-                  out->op = A64_OP_LDP_Q_OFF;
-                  out->rd = (uint8_t)(Rt);
-                  out->rn = (uint8_t)(Rn);
-                  out->rm = (uint8_t)(0);
-                  out->ra = (uint8_t)(Rt2);
-                  out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_OFFSET, 0, 0));
-                  out->imm = imm;
-                  return true;
-                }
-              } else {
-                if ((word & 0xFFC00000u) == 0x2D400000u) {
-                  const uint32_t imm7 = (word >> 15u) & 0x7Fu; (void)imm7;
-                  const uint32_t Rt2 = (word >> 10u) & 0x1Fu; (void)Rt2;
-                  const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                  const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                  (void)word;
-                  const uint64_t imm = (uint64_t)(A64_SEXT(imm7, 7) << 2); (void)imm;
-                  out->op = A64_OP_LDP_S_OFF;
-                  out->rd = (uint8_t)(Rt);
-                  out->rn = (uint8_t)(Rn);
-                  out->rm = (uint8_t)(0);
-                  out->ra = (uint8_t)(Rt2);
-                  out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_OFFSET, 0, 0));
-                  out->imm = imm;
-                  return true;
-                }
-              }
-            } else {
-              if ((word >> 31u) & 1u) {
-                if ((word & 0xFFC00000u) == 0xAC400000u) {
-                  const uint32_t imm7 = (word >> 15u) & 0x7Fu; (void)imm7;
-                  const uint32_t Rt2 = (word >> 10u) & 0x1Fu; (void)Rt2;
-                  const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                  const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                  (void)word;
-                  const uint64_t imm = (uint64_t)(A64_SEXT(imm7, 7) << 4); (void)imm;
-                  out->op = A64_OP_LDNP_Q;
-                  out->rd = (uint8_t)(Rt);
-                  out->rn = (uint8_t)(Rn);
-                  out->rm = (uint8_t)(0);
-                  out->ra = (uint8_t)(Rt2);
-                  out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_OFFSET, 0, 0));
-                  out->imm = imm;
-                  return true;
-                }
-              } else {
-                if ((word & 0xFFC00000u) == 0x2C400000u) {
-                  const uint32_t imm7 = (word >> 15u) & 0x7Fu; (void)imm7;
-                  const uint32_t Rt2 = (word >> 10u) & 0x1Fu; (void)Rt2;
-                  const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                  const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                  (void)word;
-                  const uint64_t imm = (uint64_t)(A64_SEXT(imm7, 7) << 2); (void)imm;
-                  out->op = A64_OP_LDNP_S;
-                  out->rd = (uint8_t)(Rt);
-                  out->rn = (uint8_t)(Rn);
-                  out->rm = (uint8_t)(0);
-                  out->ra = (uint8_t)(Rt2);
-                  out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_OFFSET, 0, 0));
-                  out->imm = imm;
-                  return true;
-                }
-              }
             }
           }
         } else {
-          if ((word >> 23u) & 1u) {
-            if ((word >> 24u) & 1u) {
-              if ((word >> 31u) & 1u) {
-                if ((word & 0xFFC00000u) == 0xAD800000u) {
-                  const uint32_t imm7 = (word >> 15u) & 0x7Fu; (void)imm7;
-                  const uint32_t Rt2 = (word >> 10u) & 0x1Fu; (void)Rt2;
-                  const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                  const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                  (void)word;
-                  const uint64_t imm = (uint64_t)(A64_SEXT(imm7, 7) << 4); (void)imm;
-                  out->op = A64_OP_STP_Q_PRE;
-                  out->rd = (uint8_t)(Rt);
-                  out->rn = (uint8_t)(Rn);
-                  out->rm = (uint8_t)(0);
-                  out->ra = (uint8_t)(Rt2);
-                  out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_PRE, 0, 0));
-                  out->imm = imm;
-                  return true;
-                }
-              } else {
-                if ((word & 0xFFC00000u) == 0x2D800000u) {
-                  const uint32_t imm7 = (word >> 15u) & 0x7Fu; (void)imm7;
-                  const uint32_t Rt2 = (word >> 10u) & 0x1Fu; (void)Rt2;
-                  const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                  const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                  (void)word;
-                  const uint64_t imm = (uint64_t)(A64_SEXT(imm7, 7) << 2); (void)imm;
-                  out->op = A64_OP_STP_S_PRE;
-                  out->rd = (uint8_t)(Rt);
-                  out->rn = (uint8_t)(Rn);
-                  out->rm = (uint8_t)(0);
-                  out->ra = (uint8_t)(Rt2);
-                  out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_PRE, 0, 0));
-                  out->imm = imm;
-                  return true;
-                }
-              }
-            } else {
-              if ((word >> 31u) & 1u) {
-                if ((word & 0xFFC00000u) == 0xAC800000u) {
-                  const uint32_t imm7 = (word >> 15u) & 0x7Fu; (void)imm7;
-                  const uint32_t Rt2 = (word >> 10u) & 0x1Fu; (void)Rt2;
-                  const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                  const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                  (void)word;
-                  const uint64_t imm = (uint64_t)(A64_SEXT(imm7, 7) << 4); (void)imm;
-                  out->op = A64_OP_STP_Q_POST;
-                  out->rd = (uint8_t)(Rt);
-                  out->rn = (uint8_t)(Rn);
-                  out->rm = (uint8_t)(0);
-                  out->ra = (uint8_t)(Rt2);
-                  out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_POST, 0, 0));
-                  out->imm = imm;
-                  return true;
-                }
-              } else {
-                if ((word & 0xFFC00000u) == 0x2C800000u) {
-                  const uint32_t imm7 = (word >> 15u) & 0x7Fu; (void)imm7;
-                  const uint32_t Rt2 = (word >> 10u) & 0x1Fu; (void)Rt2;
-                  const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                  const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                  (void)word;
-                  const uint64_t imm = (uint64_t)(A64_SEXT(imm7, 7) << 2); (void)imm;
-                  out->op = A64_OP_STP_S_POST;
-                  out->rd = (uint8_t)(Rt);
-                  out->rn = (uint8_t)(Rn);
-                  out->rm = (uint8_t)(0);
-                  out->ra = (uint8_t)(Rt2);
-                  out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_POST, 0, 0));
-                  out->imm = imm;
-                  return true;
-                }
-              }
+          if ((word >> 30u) & 1u) {
+            if ((word & 0xFF000010u) == 0x54000000u) {
+              const uint32_t imm19 = (word >> 5u) & 0x7FFFFu; (void)imm19;
+              const uint32_t cond = (word) & 0xFu; (void)cond;
+              (void)word;
+              const uint64_t imm = (uint64_t)(A64_SEXT(imm19, 19) << 2); (void)imm;
+              out->op = A64_OP_B_COND;
+              out->rd = (uint8_t)(0);
+              out->rn = (uint8_t)(0);
+              out->rm = (uint8_t)(0);
+              out->ra = (uint8_t)(0);
+              out->aux = (uint16_t)(cond);
+              out->imm = imm;
+              return true;
             }
           } else {
-            if ((word >> 24u) & 1u) {
-              if ((word >> 31u) & 1u) {
-                if ((word & 0xFFC00000u) == 0xAD000000u) {
-                  const uint32_t imm7 = (word >> 15u) & 0x7Fu; (void)imm7;
-                  const uint32_t Rt2 = (word >> 10u) & 0x1Fu; (void)Rt2;
-                  const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                  const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                  (void)word;
-                  const uint64_t imm = (uint64_t)(A64_SEXT(imm7, 7) << 4); (void)imm;
-                  out->op = A64_OP_STP_Q_OFF;
-                  out->rd = (uint8_t)(Rt);
-                  out->rn = (uint8_t)(Rn);
-                  out->rm = (uint8_t)(0);
-                  out->ra = (uint8_t)(Rt2);
-                  out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_OFFSET, 0, 0));
-                  out->imm = imm;
-                  return true;
-                }
-              } else {
-                if ((word & 0xFFC00000u) == 0x2D000000u) {
-                  const uint32_t imm7 = (word >> 15u) & 0x7Fu; (void)imm7;
-                  const uint32_t Rt2 = (word >> 10u) & 0x1Fu; (void)Rt2;
-                  const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                  const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                  (void)word;
-                  const uint64_t imm = (uint64_t)(A64_SEXT(imm7, 7) << 2); (void)imm;
-                  out->op = A64_OP_STP_S_OFF;
-                  out->rd = (uint8_t)(Rt);
-                  out->rn = (uint8_t)(Rn);
-                  out->rm = (uint8_t)(0);
-                  out->ra = (uint8_t)(Rt2);
-                  out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_OFFSET, 0, 0));
-                  out->imm = imm;
-                  return true;
-                }
-              }
-            } else {
-              if ((word >> 31u) & 1u) {
-                if ((word & 0xFFC00000u) == 0xAC000000u) {
-                  const uint32_t imm7 = (word >> 15u) & 0x7Fu; (void)imm7;
-                  const uint32_t Rt2 = (word >> 10u) & 0x1Fu; (void)Rt2;
-                  const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                  const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                  (void)word;
-                  const uint64_t imm = (uint64_t)(A64_SEXT(imm7, 7) << 4); (void)imm;
-                  out->op = A64_OP_STNP_Q;
-                  out->rd = (uint8_t)(Rt);
-                  out->rn = (uint8_t)(Rn);
-                  out->rm = (uint8_t)(0);
-                  out->ra = (uint8_t)(Rt2);
-                  out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_OFFSET, 0, 0));
-                  out->imm = imm;
-                  return true;
-                }
-              } else {
-                if ((word & 0xFFC00000u) == 0x2C000000u) {
-                  const uint32_t imm7 = (word >> 15u) & 0x7Fu; (void)imm7;
-                  const uint32_t Rt2 = (word >> 10u) & 0x1Fu; (void)Rt2;
-                  const uint32_t Rn = (word >> 5u) & 0x1Fu; (void)Rn;
-                  const uint32_t Rt = (word) & 0x1Fu; (void)Rt;
-                  (void)word;
-                  const uint64_t imm = (uint64_t)(A64_SEXT(imm7, 7) << 2); (void)imm;
-                  out->op = A64_OP_STNP_S;
-                  out->rd = (uint8_t)(Rt);
-                  out->rn = (uint8_t)(Rn);
-                  out->rm = (uint8_t)(0);
-                  out->ra = (uint8_t)(Rt2);
-                  out->aux = (uint16_t)(A64_AUX_LDST(0, A64_LS_MODE_OFFSET, 0, 0));
-                  out->imm = imm;
-                  return true;
-                }
-              }
+            if ((word & 0xFC000000u) == 0x14000000u) {
+              const uint32_t imm26 = (word) & 0x3FFFFFFu; (void)imm26;
+              (void)word;
+              const uint64_t imm = (uint64_t)(A64_SEXT(imm26, 26) << 2); (void)imm;
+              out->op = A64_OP_B;
+              out->rd = (uint8_t)(0);
+              out->rn = (uint8_t)(0);
+              out->rm = (uint8_t)(0);
+              out->ra = (uint8_t)(0);
+              out->aux = (uint16_t)(0);
+              out->imm = imm;
+              return true;
             }
           }
         }
