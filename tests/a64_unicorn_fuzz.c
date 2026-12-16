@@ -6,7 +6,7 @@
  * decoded form (the fixed bits of the core/cpu/a64/forms tables, every named
  * field randomised; the patterns come from tools/a64gen/fuzz_patterns.py),
  * builds one randomised pre-state (X0-X30, SP, NZCV, the thread pointers,
- * and the code and data windows), executes the instruction once through
+ * V0-V31, FPCR, FPSR, and the code and data windows), executes the instruction once through
  * CPU_BACKEND_INTERPRETER and once through Unicorn, and compares everything
  * the instruction could have changed. A divergence is shrunk to the few
  * registers and memory words that matter and printed as an entry in the
@@ -17,10 +17,11 @@
  * nothing that ships (DESIGN.md section 10).
  *
  * Scope. The generator derives words from whatever forms exist, then keeps
- * only the families this file models (form_is_modelled). FP/SIMD, the
- * exclusives and the Crypto Extension are not decoded yet, so they cannot
- * be generated; when their families land they stay skipped, and are listed
- * in the summary, until the state and comparison below learn about them.
+ * only the families this file models (form_is_modelled). Of FP/SIMD, the
+ * SIMD&FP loads/stores and FMOV (FP-1) are modelled; FP arithmetic, SIMD and
+ * the Crypto Extension are not decoded yet. A family that lands later stays
+ * skipped, and is listed in the summary, until the state and comparison
+ * below learn about it.
  *
  * Where the two sides legitimately differ, the fuzzer constrains the input
  * instead of ignoring the output:
@@ -33,11 +34,38 @@
  *     multi-part store, so memory is not compared after a fault; registers,
  *     SP, NZCV and PC are.
  *   - Encodings the Arm ARM calls CONSTRAINED UNPREDICTABLE (a load pair
- *     with Rt == Rt2, writeback with the base equal to a transfer register)
- *     are not generated; see insn_is_predictable.
- *   - One Unicorn defect is tolerated, in results_match: a faulting DC ZVA
- *     leaves Unicorn's PC on the next instruction. Voland's PC is checked
- *     against the architecture (the DC ZVA itself).
+ *     with Rt == Rt2, general or SIMD&FP; writeback with the base equal to a
+ *     transfer register) are not generated; see insn_is_predictable.
+ *   - Unicorn runs at EL1 with CPACR_EL1.FPEN cleared at reset, so every
+ *     SIMD&FP instruction would trap; unicorn_init sets FPEN to "no trap",
+ *     the state a Horizon title runs in.
+ *   - FPCR and FPSR are generated within the bits both sides store the same
+ *     way (FPCR's A57 mode bits AHP, DN, FZ, RMode; FPSR's cumulative flags
+ *     and QC). MSR FPCR/FPSR are not generated: QEMU keeps FPCR's trap-enable
+ *     bits, which the Cortex-A57 implements as RAZ/WI, so a random MSR would
+ *     compare two behaviours that both differ from the hardware. MRS FPCR
+ *     and FPSR are generated.
+ *   - Four Unicorn differences are tolerated, in results_match. A faulting
+ *     DC ZVA leaves Unicorn's PC on the next instruction; Voland's PC is
+ *     checked against the architecture (the DC ZVA itself). QEMU checks the
+ *     exclusive monitor before alignment, so a misaligned store-exclusive on
+ *     a closed monitor fails quietly (status 1, no abort), where the Arm ARM
+ *     pseudocode (AArch64.ExclusiveMonitorsPass) and Voland fault first.
+ *     And Unicorn 2.x (QEMU 5.0) performs a misaligned LDAR or STLR, which
+ *     the architecture faults on (WASM_JIT.md J7.3). Last, QEMU marks a closed
+ *     monitor with the address -1, so a byte store-exclusive to -1 looks armed
+ *     to it: it goes on to the store and faults, where Voland fails the store
+ *     (status 1). The last three are in is_known_exclusive_difference;
+ *     Voland's own alignment faults are asserted in interpreter_test.c.
+ *   - A SIMD&FP load that faults leaves its destination registers UNKNOWN in
+ *     the Arm ARM. Voland leaves them unchanged (precise; asserted in
+ *     interpreter_test.c); QEMU loads an FP pair element by element straight
+ *     into the register file, so a fault on the second element has already
+ *     written Vt. After a fault of a SIMD&FP load, Vt and Vt2 are therefore
+ *     not compared (vec_is_unknown_after_fault); every other register is.
+ *   - Each side keeps its exclusive monitor from one iteration to the next
+ *     (Unicorn always; Voland's step() too), so a CLREX before each run puts
+ *     both in the same closed state (unicorn_close_monitor, voland_close_monitor).
  *
  * Findings from the first campaigns (seeds 1-7, about 18 million
  * instructions over the 233 modelled forms) are in docs/DESIGN.md section 10.
@@ -84,6 +112,16 @@
 #define VECTOR_MAX_REGS 6u              /* a64_vector_test.c limits */
 #define VECTOR_MAX_MEM 4u
 #define VECTOR_CHUNK_BYTES 8u
+#define VECTOR_MAX_VECS 2u
+
+/* SIMD&FP state. FPCR: AHP (26), DN (25), FZ (24), RMode (23:22), the mode
+ * bits the Cortex-A57 implements. FPSR: QC (27) and the cumulative flags
+ * IDC (7), IXC, UFC, OFC, DZC, IOC (4:0). */
+#define VEC_COUNT CPU_VECTOR_REGISTER_COUNT
+#define VEC_BYTES CPU_VECTOR_REGISTER_BYTES
+#define FUZZ_FPCR_MASK 0x07C00000u
+#define FUZZ_FPSR_MASK 0x0800009Fu
+#define CPACR_EL1_FPEN_NO_TRAP (3ull << 20)
 
 /* ------------------------------------------------------------------ */
 /* Deterministic random numbers (xoshiro256**, SplitMix64 seeding).     */
@@ -175,6 +213,8 @@ static bool form_is_modelled(uint16_t op) {
     case A64_FAMILY_LDST_SINGLE:
     case A64_FAMILY_LDST_PAIR:
     case A64_FAMILY_LDST_LITERAL:
+    case A64_FAMILY_LDST_EXCL:
+    case A64_FAMILY_CLREX:
     case A64_FAMILY_PREFETCH:
     case A64_FAMILY_EXCEPTION_SVC:
     case A64_FAMILY_EXCEPTION_BRK:
@@ -183,6 +223,13 @@ static bool form_is_modelled(uint16_t op) {
     case A64_FAMILY_SYSREG_READ:
     case A64_FAMILY_SYSREG_WRITE:
     case A64_FAMILY_SYSTEM_OP:
+    case A64_FAMILY_LDST_VEC_SINGLE:
+    case A64_FAMILY_LDST_VEC_PAIR:
+    case A64_FAMILY_LDST_VEC_LITERAL:
+    case A64_FAMILY_FP_MOV_REG:
+    case A64_FAMILY_FP_MOV_IMM:
+    case A64_FAMILY_FP_MOV_TO_GPR:
+    case A64_FAMILY_FP_MOV_FROM_GPR:
       return true;
     case A64_FAMILY_WAIT:
       /* YIELD is a hint; WFE and WFI halt a Unicorn CPU with no wake-up. */
@@ -196,7 +243,7 @@ static bool form_is_modelled(uint16_t op) {
 
 /* The system registers and cache operations both sides treat the same way. */
 static const uint32_t MRS_REGISTERS[] = {CPU_SYSREG_NZCV, CPU_SYSREG_TPIDR_EL0,
-                                         CPU_SYSREG_TPIDRRO_EL0};
+                                         CPU_SYSREG_TPIDRRO_EL0, CPU_SYSREG_FPCR, CPU_SYSREG_FPSR};
 static const uint32_t MSR_REGISTERS[] = {CPU_SYSREG_NZCV, CPU_SYSREG_TPIDR_EL0};
 static const uint32_t SYS_OPERANDS[] = {
     A64_SYS_OPERAND_PACK(3u, 7u, 4u, 1u),   /* DC ZVA   */
@@ -219,6 +266,9 @@ typedef struct Fuzz_State {
   uint32_t nzcv;  /* the four flags, unshifted */
   uint64_t tpidr_el0;
   uint64_t tpidrro_el0;
+  uint8_t v[VEC_COUNT][VEC_BYTES];
+  uint32_t fpcr;
+  uint32_t fpsr;
   uint8_t code[CODE_BYTES];
   uint8_t data[HARNESS_DATA_BYTES];
 } Fuzz_State;
@@ -244,12 +294,20 @@ static const char *exit_name(Exit_Class exit) {
 
 static uint8_t rodata_image[RODATA_BYTES];
 
+/* V<index> as the harness's background value (HARNESS_VEC_BG_*). */
+static void baseline_vec(Fuzz_State *s, uint32_t index) {
+  const uint64_t lo = HARNESS_VEC_BG_LO(index), hi = HARNESS_VEC_BG_HI(index);
+  memcpy(s->v[index], &lo, sizeof(lo));
+  memcpy(s->v[index] + sizeof(lo), &hi, sizeof(hi));
+}
+
 /* The state a64_vector_test.c starts every vector from. Shrinking resets
  * toward it, so what survives is what the divergence needs. */
 static void baseline_state(Fuzz_State *s, uint32_t word) {
   memset(s, 0, sizeof(*s));
   for (uint32_t i = 0; i < GPR_COUNT; i++) s->x[i] = HARNESS_BACKGROUND_SEED | i;
   s->sp = HARNESS_INITIAL_SP;
+  for (uint32_t i = 0; i < VEC_COUNT; i++) baseline_vec(s, i);
   memcpy(s->code + (FUZZ_PC - HARNESS_CODE_BASE), &word, sizeof(word));
 }
 
@@ -307,6 +365,16 @@ static void gen_state(Rng *r, Fuzz_State *s, uint32_t word) {
   s->nzcv = rng_below(r, 16);
   s->tpidr_el0 = rng_next(r);
   s->tpidrro_el0 = rng_next(r);
+  /* V registers: random, or with one half zero, so both a value that
+   * survives in the upper half and one that must be cleared are seen. */
+  for (uint32_t i = 0; i < VEC_COUNT; i++) {
+    const uint64_t lo = rng_next(r);
+    const uint64_t hi = rng_below(r, 4) ? rng_next(r) : 0;
+    memcpy(s->v[i], &lo, sizeof(lo));
+    memcpy(s->v[i] + sizeof(lo), &hi, sizeof(hi));
+  }
+  s->fpcr = (uint32_t)rng_next(r) & FUZZ_FPCR_MASK;
+  s->fpsr = (uint32_t)rng_next(r) & FUZZ_FPSR_MASK;
   /* The windows hold random bytes, or mostly zeros with random words, so
    * both dense and sparse memory contents get loaded. */
   const bool sparse = rng_below(r, 4) == 0;
@@ -378,9 +446,22 @@ static uint32_t constrain_word(Rng *r, uint32_t word, uint16_t op) {
  *   - a load pair whose two destinations are the same register;
  *   - a load or store with writeback whose base register is also a transfer
  *     register (register 31 is SP for the base and XZR for the data, so two
- *     31s never alias). */
+ *     31s never alias);
+ *   - a load-exclusive pair whose two destinations are the same register;
+ *   - a store-exclusive whose status register is also a transfer register
+ *     or, other than SP, the base. */
 static bool insn_is_predictable(const A64_Insn *insn) {
   const A64_Op_Info *info = a64_op_info(insn->op);
+  if (info->family == A64_FAMILY_LDST_EXCL) {
+    if ((insn->aux & A64_AUX_EXCL_EXCLUSIVE_MASK) == 0) return true; /* LDAR, STLR */
+    const bool pair = info->mem_count == 2u;
+    if (info->mem_kind == A64_MEM_LOAD) return !(pair && insn->rd == insn->ra);
+    if (insn->rm == insn->rd || (pair && insn->rm == insn->ra)) return false;
+    return insn->rm != insn->rn || insn->rn == A64_REGISTER_FIELD_31;
+  }
+  /* SIMD&FP transfers: Vt and the GPR base never alias, so only a load pair
+   * into one register is unpredictable. */
+  if (info->family == A64_FAMILY_LDST_VEC_PAIR) return !(info->mem_kind == A64_MEM_LOAD && insn->rd == insn->ra);
   const bool pair = info->family == A64_FAMILY_LDST_PAIR;
   if (!pair && info->family != A64_FAMILY_LDST_SINGLE) return true;
   if (pair && info->mem_kind == A64_MEM_LOAD && insn->rd == insn->ra) return false;
@@ -450,14 +531,30 @@ static void voland_init(Voland_Side *side) {
   CHECK_OK(vmm_reprotect(side->h.vmm, HARNESS_RODATA_BASE, RODATA_BYTES, VMM_PERM_R));
 }
 
+/* The harness steps one instruction at a time, and step() leaves the exclusive monitor
+ * alone (so a debugger can single-step a load/store-exclusive pair), which means a
+ * load-exclusive in one iteration would leave it open for the next. A CLREX starts every
+ * iteration with it closed, as run() would, and as unicorn_close_monitor does for Unicorn. */
+static void voland_close_monitor(Voland_Side *side) {
+  Harness *h = &side->h;
+  const uint32_t clrex = 0xD5033F5Fu;
+  CHECK_OK(vmm_write_block(h->vmm, FUZZ_PC, &clrex, sizeof(clrex)));
+  h->regs->pc = FUZZ_PC;
+  CHECK(h->cpu->step(h->state) == CPU_EXIT_CYCLES_ELAPSED);
+}
+
 static void voland_run(Voland_Side *side, const Fuzz_State *pre, Fuzz_Result *out) {
   Harness *h = &side->h;
+  voland_close_monitor(side);
   for (uint32_t i = 0; i < GPR_COUNT; i++) h->regs->x[i] = pre->x[i];
   h->regs->sp = pre->sp;
   h->regs->pc = FUZZ_PC;
   h->regs->pstate = pre->nzcv << CPU_PSTATE_NZCV_SHIFT;
   h->cpu->set_sys_reg(h->state, CPU_SYSREG_TPIDR_EL0, pre->tpidr_el0);
   h->cpu->set_sys_reg(h->state, CPU_SYSREG_TPIDRRO_EL0, pre->tpidrro_el0);
+  for (uint8_t i = 0; i < VEC_COUNT; i++) h->cpu->set_vector_register(h->state, i, pre->v[i]);
+  h->cpu->set_sys_reg(h->state, CPU_SYSREG_FPCR, pre->fpcr);
+  h->cpu->set_sys_reg(h->state, CPU_SYSREG_FPSR, pre->fpsr);
   CHECK_OK(vmm_write_block(h->vmm, HARNESS_CODE_BASE, pre->code, CODE_BYTES));
   CHECK_OK(vmm_write_block(h->vmm, HARNESS_DATA_BASE, pre->data, HARNESS_DATA_BYTES));
   side->saw_undefined = false;
@@ -479,6 +576,9 @@ static void voland_run(Voland_Side *side, const Fuzz_State *pre, Fuzz_Result *ou
   post->nzcv = h->regs->pstate >> CPU_PSTATE_NZCV_SHIFT;
   post->tpidr_el0 = h->cpu->get_sys_reg(h->state, CPU_SYSREG_TPIDR_EL0);
   post->tpidrro_el0 = h->cpu->get_sys_reg(h->state, CPU_SYSREG_TPIDRRO_EL0);
+  for (uint8_t i = 0; i < VEC_COUNT; i++) h->cpu->get_vector_register(h->state, i, post->v[i]);
+  post->fpcr = (uint32_t)h->cpu->get_sys_reg(h->state, CPU_SYSREG_FPCR);
+  post->fpsr = (uint32_t)h->cpu->get_sys_reg(h->state, CPU_SYSREG_FPSR);
   CHECK_OK(vmm_read_block(h->vmm, HARNESS_CODE_BASE, post->code, CODE_BYTES));
   CHECK_OK(vmm_read_block(h->vmm, HARNESS_DATA_BASE, post->data, HARNESS_DATA_BYTES));
 }
@@ -487,18 +587,22 @@ static void voland_run(Voland_Side *side, const Fuzz_State *pre, Fuzz_Result *ou
 /* Unicorn side.                                                        */
 /* ------------------------------------------------------------------ */
 
-#define UC_REGISTER_COUNT (GPR_COUNT + 5u) /* X0-X30, SP, PC, NZCV, TPIDR_EL0, TPIDRRO_EL0 */
+#define UC_REGISTER_COUNT (GPR_COUNT + 7u) /* X0-X30, SP, PC, NZCV, TPIDR_EL0, TPIDRRO_EL0, FPCR, FPSR */
 #define UC_REG_SP_SLOT GPR_COUNT
 #define UC_REG_PC_SLOT (GPR_COUNT + 1u)
 #define UC_REG_NZCV_SLOT (GPR_COUNT + 2u)
 #define UC_REG_TPIDR_SLOT (GPR_COUNT + 3u)
 #define UC_REG_TPIDRRO_SLOT (GPR_COUNT + 4u)
+#define UC_REG_FPCR_SLOT (GPR_COUNT + 5u)
+#define UC_REG_FPSR_SLOT (GPR_COUNT + 6u)
 #define UC_EXCP_SWI 2u  /* QEMU's exception numbering, as Unicorn reports it */
 #define UC_EXCP_BKPT 7u
+#define UC_EXCP_DATA_ABORT 4u /* how Unicorn delivers an alignment fault */
 
 typedef struct Unicorn_Side {
   uc_engine *uc;
   int reg_ids[UC_REGISTER_COUNT];
+  int vec_ids[VEC_COUNT];
   bool intr_seen;
   uint32_t intr_number;
 } Unicorn_Side;
@@ -540,10 +644,33 @@ static void unicorn_init(Unicorn_Side *side) {
   side->reg_ids[UC_REG_NZCV_SLOT] = UC_ARM64_REG_NZCV;
   side->reg_ids[UC_REG_TPIDR_SLOT] = UC_ARM64_REG_TPIDR_EL0;
   side->reg_ids[UC_REG_TPIDRRO_SLOT] = UC_ARM64_REG_TPIDRRO_EL0;
+  side->reg_ids[UC_REG_FPCR_SLOT] = UC_ARM64_REG_FPCR;
+  side->reg_ids[UC_REG_FPSR_SLOT] = UC_ARM64_REG_FPSR;
+  for (uint32_t i = 0; i < VEC_COUNT; i++) side->vec_ids[i] = UC_ARM64_REG_Q0 + (int)i;
+
+  /* SIMD&FP instructions trap at EL1 until CPACR_EL1.FPEN says otherwise. */
+  uint64_t cpacr = 0;
+  uc_check(uc_reg_read(side->uc, UC_ARM64_REG_CPACR_EL1, &cpacr), "read cpacr_el1");
+  cpacr |= CPACR_EL1_FPEN_NO_TRAP;
+  uc_check(uc_reg_write(side->uc, UC_ARM64_REG_CPACR_EL1, &cpacr), "write cpacr_el1");
+}
+
+/* One Unicorn instance serves every iteration and QEMU keeps its exclusive monitor
+ * from one to the next, while Voland's run() closes the monitor on entry. A CLREX
+ * puts Unicorn in the same starting state, so a store-exclusive here always faces
+ * a closed monitor, as it does in Voland. */
+static void unicorn_close_monitor(Unicorn_Side *side) {
+  const uint32_t clrex = 0xD5033F5Fu;
+  const uint64_t pc = FUZZ_PC;
+  uc_check(uc_mem_write(side->uc, FUZZ_PC, &clrex, sizeof(clrex)), "write clrex");
+  uc_check(uc_ctl_remove_cache(side->uc, FUZZ_PC, FUZZ_PC + INSTRUCTION_BYTES), "remove cache");
+  uc_check(uc_reg_write(side->uc, UC_ARM64_REG_PC, &pc), "write pc");
+  uc_check(uc_emu_start(side->uc, FUZZ_PC, FUZZ_PC + INSTRUCTION_BYTES, 0, 1), "run clrex");
 }
 
 static void unicorn_run(Unicorn_Side *side, const Fuzz_State *pre, Fuzz_Result *out) {
   uc_engine *uc = side->uc;
+  unicorn_close_monitor(side);
   uint64_t values[UC_REGISTER_COUNT];
   void *pointers[UC_REGISTER_COUNT];
   for (uint32_t i = 0; i < GPR_COUNT; i++) values[i] = pre->x[i];
@@ -552,7 +679,15 @@ static void unicorn_run(Unicorn_Side *side, const Fuzz_State *pre, Fuzz_Result *
   values[UC_REG_NZCV_SLOT] = (uint64_t)pre->nzcv << CPU_PSTATE_NZCV_SHIFT;
   values[UC_REG_TPIDR_SLOT] = pre->tpidr_el0;
   values[UC_REG_TPIDRRO_SLOT] = pre->tpidrro_el0;
+  values[UC_REG_FPCR_SLOT] = pre->fpcr;
+  values[UC_REG_FPSR_SLOT] = pre->fpsr;
   for (uint32_t i = 0; i < UC_REGISTER_COUNT; i++) pointers[i] = &values[i];
+  /* Q registers are 16-byte little-endian buffers, as the CPU_Backend accessors. */
+  uint8_t vecs[VEC_COUNT][VEC_BYTES];
+  void *vec_pointers[VEC_COUNT];
+  memcpy(vecs, pre->v, sizeof(vecs));
+  for (uint32_t i = 0; i < VEC_COUNT; i++) vec_pointers[i] = vecs[i];
+  uc_check(uc_reg_write_batch(uc, side->vec_ids, vec_pointers, (int)VEC_COUNT), "write q regs");
 
   uc_check(uc_mem_write(uc, HARNESS_CODE_BASE, pre->code, CODE_BYTES), "write code");
   uc_check(uc_mem_write(uc, HARNESS_DATA_BASE, pre->data, HARNESS_DATA_BYTES), "write data");
@@ -574,13 +709,16 @@ static void unicorn_run(Unicorn_Side *side, const Fuzz_State *pre, Fuzz_Result *
       out->exit = EXIT_NORMAL;
       if (side->intr_seen) {
         out->exit = side->intr_number == UC_EXCP_SWI ? EXIT_SVC
-                    : side->intr_number == UC_EXCP_BKPT ? EXIT_BRK : EXIT_OTHER;
+                    : side->intr_number == UC_EXCP_BKPT ? EXIT_BRK
+                    : side->intr_number == UC_EXCP_DATA_ABORT ? EXIT_FAULT : EXIT_OTHER;
       }
       break;
     case UC_ERR_READ_UNMAPPED:
     case UC_ERR_WRITE_UNMAPPED:
     case UC_ERR_READ_PROT:
     case UC_ERR_WRITE_PROT:
+    case UC_ERR_READ_UNALIGNED:
+    case UC_ERR_WRITE_UNALIGNED:
       out->exit = EXIT_FAULT;
       break;
     default:
@@ -597,6 +735,10 @@ static void unicorn_run(Unicorn_Side *side, const Fuzz_State *pre, Fuzz_Result *
   post->nzcv = (uint32_t)(values[UC_REG_NZCV_SLOT] >> CPU_PSTATE_NZCV_SHIFT) & NZCV_BITS;
   post->tpidr_el0 = values[UC_REG_TPIDR_SLOT];
   post->tpidrro_el0 = values[UC_REG_TPIDRRO_SLOT];
+  post->fpcr = (uint32_t)values[UC_REG_FPCR_SLOT];
+  post->fpsr = (uint32_t)values[UC_REG_FPSR_SLOT];
+  uc_check(uc_reg_read_batch(uc, side->vec_ids, vec_pointers, (int)VEC_COUNT), "read q regs");
+  memcpy(post->v, vecs, sizeof(vecs));
   uc_check(uc_mem_read(uc, HARNESS_CODE_BASE, post->code, CODE_BYTES), "read code");
   uc_check(uc_mem_read(uc, HARNESS_DATA_BASE, post->data, HARNESS_DATA_BYTES), "read data");
 }
@@ -612,6 +754,49 @@ static void detail_printf(char *buffer, const char *format, ...) {
   va_end(args);
 }
 
+/* The tolerated QEMU differences for the exclusive family (see the header
+ * comment), each accepted only in its exact shape. */
+static bool is_known_exclusive_difference(uint32_t word, const Fuzz_Result *voland,
+                                          const Fuzz_Result *unicorn) {
+  A64_Insn insn;
+  if (!a64_decode(word, &insn)) return false;
+  const A64_Op_Info *info = a64_op_info(insn.op);
+  if (info->family != A64_FAMILY_LDST_EXCL) return false;
+  const bool exclusive = (insn.aux & A64_AUX_EXCL_EXCLUSIVE_MASK) != 0;
+  const bool exclusive_store = exclusive && info->mem_kind == A64_MEM_STORE;
+  const uint64_t address = insn.rn == A64_REGISTER_FIELD_31 ? voland->state.sp : voland->state.x[insn.rn];
+
+  /* True when Unicorn's registers are Voland's, but with the status register set to 1
+   * (the failed store-exclusive a closed monitor gives). */
+  bool others_unchanged = true;
+  for (uint32_t i = 0; i < GPR_COUNT; i++) {
+    const bool is_status = i == insn.rm && insn.rm != A64_REGISTER_FIELD_31;
+    if (voland->state.x[i] != unicorn->state.x[i] && !is_status) others_unchanged = false;
+  }
+
+  /* The -1 marker: Voland fails the store, Unicorn faults trying to do it. */
+  if (exclusive_store && address == ~(uint64_t)0 && voland->exit == EXIT_NORMAL &&
+      unicorn->exit == EXIT_FAULT) {
+    const bool status_set = insn.rm == A64_REGISTER_FIELD_31 || voland->state.x[insn.rm] == 1u;
+    return status_set && others_unchanged && voland->pc == FUZZ_PC + INSTRUCTION_BYTES &&
+           unicorn->pc == FUZZ_PC;
+  }
+
+  /* Alignment: Voland took the fault on a really misaligned address, Unicorn retired it. */
+  if (voland->exit != EXIT_FAULT || unicorn->exit != EXIT_NORMAL) return false;
+  if (unicorn->pc != FUZZ_PC + INSTRUCTION_BYTES) return false;
+  if ((address & (info->mem_bytes * info->mem_count - 1u)) == 0) return false; /* aligned: a real difference */
+  if (!exclusive) return true;                                                  /* LDAR, STLR */
+  if (!exclusive_store) return false;                                           /* a load-exclusive must fault on both */
+  /* A misaligned store-exclusive must match a failed one exactly: status 1, PC on the
+   * next instruction, nothing else changed (Voland's faulting state is the pre-state). */
+  return unicorn->state.x[insn.rm == A64_REGISTER_FIELD_31 ? 0 : insn.rm] ==
+             (insn.rm == A64_REGISTER_FIELD_31 ? voland->state.x[0] : 1u) &&
+         others_unchanged && unicorn->state.sp == voland->state.sp &&
+         unicorn->state.nzcv == voland->state.nzcv &&
+         memcmp(unicorn->state.data, voland->state.data, HARNESS_DATA_BYTES) == 0;
+}
+
 /* Returns true when the two results agree; otherwise describes the first
  * difference in `detail`. Unicorn's result is the reference ("want"). */
 static bool is_dc_zva(uint32_t word) {
@@ -620,8 +805,21 @@ static bool is_dc_zva(uint32_t word) {
          insn.imm == A64_SYS_OPERAND_PACK(3u, 7u, 4u, 1u);
 }
 
+/* True for the V registers a faulting SIMD&FP load leaves UNKNOWN. */
+static bool vec_is_unknown_after_fault(uint32_t word, const Fuzz_Result *voland, uint32_t index) {
+  A64_Insn insn;
+  if (voland->exit != EXIT_FAULT || !a64_decode(word, &insn)) return false;
+  const A64_Op_Info *info = a64_op_info(insn.op);
+  const bool vec_load = info->mem_kind == A64_MEM_LOAD && (info->vec_writes & A64_VEC_RD) != 0 &&
+                        (info->family == A64_FAMILY_LDST_VEC_SINGLE || info->family == A64_FAMILY_LDST_VEC_PAIR ||
+                         info->family == A64_FAMILY_LDST_VEC_LITERAL);
+  if (!vec_load) return false;
+  return index == insn.rd || ((info->vec_writes & A64_VEC_RA) != 0 && index == insn.ra);
+}
+
 static bool results_match(uint32_t word, const Fuzz_Result *voland, const Fuzz_Result *unicorn,
                           char *detail) {
+  if (is_known_exclusive_difference(word, voland, unicorn)) return true;
   if (voland->exit != unicorn->exit) {
     detail_printf(detail, "exit: voland %s, unicorn %s", exit_name(voland->exit),
                   exit_name(unicorn->exit));
@@ -661,6 +859,22 @@ static bool results_match(uint32_t word, const Fuzz_Result *voland, const Fuzz_R
   if (voland->state.tpidr_el0 != unicorn->state.tpidr_el0 ||
       voland->state.tpidrro_el0 != unicorn->state.tpidrro_el0) {
     detail_printf(detail, "thread pointer registers differ");
+    return false;
+  }
+  for (uint32_t i = 0; i < VEC_COUNT; i++) {
+    if (vec_is_unknown_after_fault(word, voland, i)) continue;
+    if (memcmp(voland->state.v[i], unicorn->state.v[i], VEC_BYTES) != 0) {
+      uint64_t got[2], want[2];
+      memcpy(got, voland->state.v[i], VEC_BYTES);
+      memcpy(want, unicorn->state.v[i], VEC_BYTES);
+      detail_printf(detail, "v%u: got 0x%016" PRIx64 "_%016" PRIx64 ", want 0x%016" PRIx64 "_%016" PRIx64, i,
+                    got[1], got[0], want[1], want[0]);
+      return false;
+    }
+  }
+  if (voland->state.fpcr != unicorn->state.fpcr || voland->state.fpsr != unicorn->state.fpsr) {
+    detail_printf(detail, "fpcr/fpsr: got 0x%x/0x%x, want 0x%x/0x%x", voland->state.fpcr,
+                  voland->state.fpsr, unicorn->state.fpcr, unicorn->state.fpsr);
     return false;
   }
   if (voland->exit == EXIT_FAULT) return true; /* memory is unspecified after an abort */
@@ -724,6 +938,18 @@ static void shrink_state(Sides *sides, uint32_t word, Fuzz_State *state) {
   const uint64_t kept_tpidrro = state->tpidrro_el0;
   state->tpidrro_el0 = 0;
   if (run_and_compare(sides, state, detail)) state->tpidrro_el0 = kept_tpidrro;
+  for (uint32_t i = 0; i < VEC_COUNT; i++) {
+    uint8_t kept[VEC_BYTES];
+    memcpy(kept, state->v[i], VEC_BYTES);
+    baseline_vec(state, i);
+    if (run_and_compare(sides, state, detail)) memcpy(state->v[i], kept, VEC_BYTES);
+  }
+  const uint32_t kept_fpcr = state->fpcr;
+  state->fpcr = 0;
+  if (run_and_compare(sides, state, detail)) state->fpcr = kept_fpcr;
+  const uint32_t kept_fpsr = state->fpsr;
+  state->fpsr = 0;
+  if (run_and_compare(sides, state, detail)) state->fpsr = kept_fpsr;
 
   /* Memory: zero big chunks first, then ever smaller ones. */
   static const uint32_t chunk_sizes[SHRINK_CHUNKS_COUNT] = {4096u, 512u, 64u, 8u};
@@ -745,6 +971,22 @@ static void shrink_state(Sides *sides, uint32_t word, Fuzz_State *state) {
     }
   }
   free(base);
+}
+
+/* The V registers that differ between `then` and `now`, as Vec_Value entries. */
+static void emit_vecs(const Fuzz_State *now, const Fuzz_State *then, const char *prefix) {
+  uint32_t count = 0;
+  for (uint32_t i = 0; i < VEC_COUNT; i++) {
+    if (memcmp(now->v[i], then->v[i], VEC_BYTES) == 0) continue;
+    uint64_t halves[2];
+    memcpy(halves, now->v[i], VEC_BYTES);
+    printf("%s%s{%u, 0x%" PRIx64 "ull, 0x%" PRIx64 "ull}", count ? "" : prefix, count ? ", " : "", i,
+           halves[0], halves[1]);
+    count++;
+  }
+  if (count) printf("}, .vec_count = %u%s", count, count > VECTOR_MAX_VECS ? " /* exceeds VECTOR_MAX_VECS */" : "");
+  if (now->fpcr != then->fpcr) printf(", .has_fpcr = true, .fpcr = 0x%xu", now->fpcr);
+  if (now->fpsr != then->fpsr) printf(", .has_fpsr = true, .fpsr = 0x%xu", now->fpsr);
 }
 
 static void emit_post_mem(const Fuzz_State *pre, const Fuzz_State *post, uint32_t *count,
@@ -798,6 +1040,7 @@ static void report_vector(const char *form_name, uint64_t seed, uint32_t iterati
   if (reg_count > VECTOR_MAX_REGS) printf(" /* exceeds VECTOR_MAX_REGS */");
   if (pre->sp != base->sp) printf(", .has_sp = true, .sp = 0x%" PRIx64 "ull", pre->sp);
   if (pre->nzcv != base->nzcv) printf(", .has_nzcv = true, .nzcv = %u", pre->nzcv);
+  emit_vecs(pre, base, ", .vecs = {");
   uint32_t mem_count = 0;
   bool mem_overflow = false;
   printf(", .mem = {");
@@ -826,6 +1069,7 @@ static void report_vector(const char *form_name, uint64_t seed, uint32_t iterati
   printf("}, .reg_count = %u", post_regs);
   if (post->sp != pre->sp) printf(", .has_sp = true, .sp = 0x%" PRIx64 "ull", post->sp);
   if (post->nzcv != pre->nzcv) printf(", .has_nzcv = true, .nzcv = %u", post->nzcv);
+  emit_vecs(post, pre, ", .vecs = {");
   uint32_t post_mem = 0;
   bool post_overflow = false;
   printf(", .mem = {");

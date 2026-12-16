@@ -45,6 +45,18 @@ typedef void (*CPU_SVC_Handler)(CPU_State *state, uint32_t swi, void *userdata);
 typedef void (*CPU_Undefined_Handler)(CPU_State *state, uint32_t instruction, void *userdata);
 typedef void (*CPU_Breakpoint_Handler)(CPU_State *state, uint64_t address, void *userdata);
 
+/* Exclusive monitor grace cap (DESIGN.md section 7 layer 2, WASM_JIT.md J7.6):
+ * once a run is more than this many cycles past its budget with the monitor
+ * still open, the next check event preempts anyway and closes the monitor, so
+ * a guest that takes a monitor and never stores cannot hold the scheduler.
+ * Real load/store-exclusive loops are a handful of instructions. The
+ * interpreter and the JIT both use this one value. */
+#define CPU_EXCLUSIVE_GRACE_CYCLES 1024u
+
+/* SIMD&FP registers V0-V31 (get_vector_register/set_vector_register). */
+#define CPU_VECTOR_REGISTER_COUNT 32u
+#define CPU_VECTOR_REGISTER_BYTES 16u
+
 /* ------------------------------------------------------------------ */
 /* Backend interface vtable.                                           */
 /* ------------------------------------------------------------------ */
@@ -60,7 +72,11 @@ struct CPU_Backend
    * The budget is tested only at check events (section 7: a taken backward
    * direct branch, or any indirect branch), so a run can overrun it by up
    * to one loop body; SVC, BRK, faults and YIELD/WFE/WFI exit sooner.
-   * Never runs to completion. */
+   * A check event is skipped while the exclusive monitor is open, so a
+   * load-exclusive/store-exclusive window is never split, until the run is
+   * more than CPU_EXCLUSIVE_GRACE_CYCLES past the budget; then the next check
+   * event preempts anyway. Entering run() closes the monitor (a context
+   * switch does, section 7). Never runs to completion. */
   CPU_ExitReason (*run)(CPU_State *state, uint64_t cycle_budget);
   CPU_ExitReason (*step)(CPU_State *state);
 
@@ -89,6 +105,17 @@ struct CPU_Backend
    * pointer that is stable for the state's lifetime. HLE reads regs->x[8]
    * directly. The accessors above remain for the debugger and tests. */
   CPU_Register_File *(*get_register_file)(CPU_State *state);
+
+  /* SIMD&FP registers V0-V31. One register is CPU_VECTOR_REGISTER_BYTES
+   * bytes, little-endian: byte 0 holds bits 7:0, so a scalar Sn or Dn is the
+   * low 4 or 8 bytes. Unlike the GPR accessors there is no reserved index:
+   * V31 is a real register. An index of CPU_VECTOR_REGISTER_COUNT or more is
+   * ignored by set and reads as all-zero from get. FPCR and FPSR stay on
+   * get_sys_reg/set_sys_reg (CPU_SYSREG_FPCR, CPU_SYSREG_FPSR). */
+  void (*get_vector_register)(CPU_State *state, uint8_t index,
+                              uint8_t out[CPU_VECTOR_REGISTER_BYTES]);
+  void (*set_vector_register)(CPU_State *state, uint8_t index,
+                              const uint8_t value[CPU_VECTOR_REGISTER_BYTES]);
 
   uint64_t (*get_sys_reg)(CPU_State *state, uint32_t encoded_reg);
   void (*set_sys_reg)(CPU_State *state, uint32_t encoded_reg, uint64_t value);
