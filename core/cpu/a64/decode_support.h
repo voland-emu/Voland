@@ -10,6 +10,7 @@
 #include <stdint.h>
 
 #include "cpu/a64/decoder.h"
+#include "cpu/a64/fp.h" /* rounding codes named by the FP-3 forms */
 
 /* Sign-extends the low `bits` bits of `value` to 64 bits. */
 #define A64_SEXT(value, bits)                                              \
