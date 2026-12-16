@@ -127,7 +127,7 @@ PC-relative fields stay offsets, never absolute addresses, so records are positi
 |---|---|---|
 | `gpr_reads`, `gpr_writes` | which of rd/rn/rm/ra are sources and destinations, and for each whether 31 means SP or XZR | register caching (J7.1) |
 | `flags_read`, `flags_written` | NZCV masks | lazy flags (J7.2) |
-| `vreg_reads`, `vreg_writes` | V-register fields | FP/SIMD caching (J7.8) |
+| `vec_reads`, `vec_writes` | V-register fields (`A64_VEC_RD/RN/RM/RA`); a field is a GPR or a V register, never both | FP/SIMD caching (J7.8) |
 | `mem` | none, load, store, or load+store (exclusive); access size; element count; alignment requirement | softmmu lowering (J7.3), precise faults |
 | `kind` | sequential, direct branch, conditional branch, call (BL), indirect, SVC, exception (BRK/UDF), system, barrier | block and region formation (J4) |
 | `fp_mode_dependent` | the result depends on FPCR's mode bits | region specialization (J4.5) |
@@ -135,7 +135,7 @@ PC-relative fields stay offsets, never absolute addresses, so records are positi
 
 **Requirement on the Phase 2 decoder**, fixed now so Phase 5 does not inherit a rewrite: it produces `A64_Insn` records with this metadata. Its generator works from a Voland-authored encoding table, not ARM's machine-readable specification (DESIGN.md §10, v3.34; J17 question 2).
 
-**As landed (Phase 2, DESIGN.md v3.34).** `core/cpu/a64/insn.h` defines `A64_Insn` exactly as sketched and `A64_Op_Info` with the fields above, plus `family` and `datasize`. `family` is the semantic group the interpreter switches on (ADDSUB_IMM, LDST_PAIR, and so on); the variant within a family (shift type, extend, condition, access type, writeback mode) travels in `aux`, with pack macros per family in `insn.h` (`A64_AUX_ADDSUB_SHIFT`, `A64_AUX_LDST`, …), so the interpreter and the tier-1 lowering read the same fields. Every form has `jit_tier` 0 until Phase 5. `core/cpu/a64/gen/` is generated and committed; `a64gen.py --check` (the `a64gen_check` test) fails if it is stale. `vreg_reads`, `vreg_writes` and the FP and SIMD forms arrive with the FP/SIMD work.
+**As landed (Phase 2, DESIGN.md v3.34).** `core/cpu/a64/insn.h` defines `A64_Insn` exactly as sketched and `A64_Op_Info` with the fields above, plus `family` and `datasize`. `family` is the semantic group the interpreter switches on (ADDSUB_IMM, LDST_PAIR, and so on); the variant within a family (shift type, extend, condition, access type, writeback mode) travels in `aux`, with pack macros per family in `insn.h` (`A64_AUX_ADDSUB_SHIFT`, `A64_AUX_LDST`, …), so the interpreter and the tier-1 lowering read the same fields. Every form has `jit_tier` 0 until Phase 5. `core/cpu/a64/gen/` is generated and committed; `a64gen.py --check` (the `a64gen_check` test) fails if it is stale. *FP-1 (DESIGN.md v3.36):* the V-register masks landed as `vec_reads`, `vec_writes` (this table sketched them as `vreg_*`), with the SIMD&FP load/store forms (families `LDST_VEC_SINGLE`, `LDST_VEC_PAIR`, `LDST_VEC_LITERAL`, `aux` as `A64_AUX_LDST`) and FMOV (`FP_MOV_*`; FMOV immediate carries the expanded bit pattern in `imm`, the general-register forms flag `Vn.D[1]` in `aux` bit 0). None of them is `fp_mode_dependent`. FP arithmetic and the SIMD forms arrive with FP-2, FP-3 and the SIMD work.
 
 ---
 
