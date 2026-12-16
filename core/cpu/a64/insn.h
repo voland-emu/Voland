@@ -73,6 +73,14 @@ typedef enum A64_Mem_Kind {
 #define A64_GPR_RM 0x04u
 #define A64_GPR_RA 0x08u
 
+/* Which record fields name a SIMD&FP register (V0-V31). In these fields 31
+ * is V31, never SP or the zero register. A field appears in the gpr_* masks
+ * or the vec_* masks of a form, never both. */
+#define A64_VEC_RD 0x01u
+#define A64_VEC_RN 0x02u
+#define A64_VEC_RM 0x04u
+#define A64_VEC_RA 0x08u
+
 /* Registers written without a record field. */
 #define A64_IMPLICIT_X30 0x01u   /* BL, BLR: the link register */
 
@@ -85,7 +93,8 @@ typedef enum A64_Mem_Kind {
 typedef struct A64_Op_Info {
   uint8_t family;            /* A64_Family */
   uint8_t kind;              /* A64_Kind */
-  uint8_t datasize;          /* 32 or 64: the width the operation computes in; 0 if n/a */
+  uint8_t datasize;          /* 32 or 64: the width the operation computes in; 0 if n/a.
+                              * SIMD&FP forms: the register transfer width, 8 to 128 */
   uint8_t gpr_reads;         /* A64_GPR_* of the fields read */
   uint8_t gpr_writes;        /* A64_GPR_* of the fields written */
   uint8_t sp_operands;       /* A64_GPR_* of the fields where 31 means SP, not XZR */
@@ -93,11 +102,13 @@ typedef struct A64_Op_Info {
   uint8_t flags_read;        /* A64_FLAG_* */
   uint8_t flags_written;     /* A64_FLAG_* */
   uint8_t mem_kind;          /* A64_Mem_Kind */
-  uint8_t mem_bytes;         /* bytes per element */
+  uint8_t mem_bytes;         /* bytes per element (16 for a Q register) */
   uint8_t mem_count;         /* 1, or 2 for load/store pair */
   uint8_t fp_mode_dependent; /* result depends on FPCR mode bits (J4.5); none decoded yet */
   uint8_t jit_tier;          /* 0 = interpreter only; 1 = translated by tier 1; ... (J4.6) */
-} A64_Op_Info;
+  uint8_t vec_reads;         /* A64_VEC_* of the fields read */
+  uint8_t vec_writes;        /* A64_VEC_* of the fields written */
+} A64_Op_Info;               /* 16 bytes */
 
 /* ------------------------------------------------------------------ */
 /* aux layouts, by family. "[hi:lo]" are bit positions within aux.      */
@@ -112,6 +123,7 @@ typedef struct A64_Op_Info {
  *   COMPARE_BRANCH                      [0] branch when non-zero
  *   BRANCH, BRANCH_REG                  [0] link (BL, BLR)
  *   PCREL                               [0] page (ADRP)
+ *   FP_MOV_TO_GPR, FP_MOV_FROM_GPR      [0] upper half (Vn.D[1])
  *   PREFETCH, HINT                      unused / hint number */
 #define A64_AUX_BIT0 0x1u
 
@@ -214,7 +226,8 @@ typedef struct A64_Op_Info {
 #define A64_AUX_TEST_BRANCH(nonzero, bit) \
   ((uint32_t)(bit) | ((uint32_t)(nonzero) << A64_AUX_TB_NONZERO_POS))
 
-/* LDST_SINGLE and LDST_PAIR: [0] sign-extend the loaded value,
+/* LDST_SINGLE and LDST_PAIR, and their SIMD&FP twins LDST_VEC_SINGLE and
+ * LDST_VEC_PAIR (which never sign-extend): [0] sign-extend the loaded value,
  * [2:1] addressing mode, [5:3] register-offset extend option,
  * [6] register-offset amount is scaled by the access size.
  * Pair accesses use the offset, pre and post modes only. */
@@ -255,6 +268,11 @@ typedef struct A64_Op_Info {
 #define A64_EXTEND_SXTH 5u
 #define A64_EXTEND_SXTW 6u
 #define A64_EXTEND_SXTX 7u
+
+/* FMOV. Width is A64_Op_Info.datasize (32 or 64).
+ *   FP_MOV_IMM                      imm is the expanded bit pattern (a64_vfp_expand_imm)
+ *   FP_MOV_TO_GPR, FP_MOV_FROM_GPR  [0] the upper half, Vn.D[1]
+ *   FP_MOV_REG                      no aux */
 
 /* SVC, BRK: aux is the 16-bit immediate. HINT: aux is CRm:op2 (7 bits).
  * BARRIER: aux is CRm. MRS, MSR: imm is the system register's encoding

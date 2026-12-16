@@ -26,6 +26,9 @@ Form file syntax (one form per block; '#' starts a comment):
       reject <C expr>                          unallocated encoding when true
       kind, datasize, reads, writes, flags_r, flags_w, mem, tier, fpmode
                                                per-form metadata (J3 table)
+      vreads, vwrites                          SIMD&FP register fields read /
+                                               written (rd rn rm ra); a field is
+                                               a GPR or a V register, not both
 
 enc tokens: a run of 0/1 (fixed bits), `name:width` (a field), `$var` or
 `$var:width` (a fixed value taken from the current variant; width defaults
@@ -294,6 +297,22 @@ def parse_regs(text, where):
     return use, sp, implicit
 
 
+def parse_vregs(text, where):
+    """'rd rn' -> list of fields naming a SIMD&FP register"""
+    use = []
+    for token in text.split():
+        if token == "-":
+            continue
+        if token not in GPR_FIELDS:
+            raise FormError(f"{where}: bad vector register token '{token}'")
+        use.append(token)
+    return use
+
+
+def vec_mask(names):
+    return " | ".join(f"A64_VEC_{n.upper()}" for n in names) or "0"
+
+
 def gpr_mask(names):
     return " | ".join(f"A64_GPR_{n.upper()}" for n in names) or "0"
 
@@ -310,6 +329,11 @@ def info_initializer(form):
     where = f"form {form.name}"
     reads, read_sp, _ = parse_regs(form.info.get("reads", "-"), where)
     writes, write_sp, implicit = parse_regs(form.info.get("writes", "-"), where)
+    vreads = parse_vregs(form.info.get("vreads", "-"), where)
+    vwrites = parse_vregs(form.info.get("vwrites", "-"), where)
+    both = (set(reads) | set(writes)) & (set(vreads) | set(vwrites))
+    if both:
+        raise FormError(f"{where}: {' '.join(sorted(both))} named as both GPR and vector register")
     mem = form.info.get("mem", "none").split()
     mem_kind = mem[0]
     if mem_kind not in MEM_KINDS:
@@ -332,6 +356,8 @@ def info_initializer(form):
         (".mem_count", str(mem_count)),
         (".fp_mode_dependent", "1" if form.info.get("fpmode", "no") == "yes" else "0"),
         (".jit_tier", form.info.get("tier", "0")),
+        (".vec_reads", vec_mask(vreads)),
+        (".vec_writes", vec_mask(vwrites)),
     ]
     return ", ".join(f"{k} = {v}" for k, v in fields)
 
