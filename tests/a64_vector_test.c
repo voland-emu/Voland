@@ -26,7 +26,7 @@
 
 #define VECTOR_MAX_REGS 6u
 #define VECTOR_MAX_MEM 4u
-#define VECTOR_MAX_VECS 2u
+#define VECTOR_MAX_VECS 3u
 
 typedef struct Reg_Value {
   uint8_t index;

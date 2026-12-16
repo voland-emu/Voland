@@ -1,8 +1,8 @@
-# Scalar floating-point moves (Arm ARM: "Data Processing -- Scalar Floating-
-# Point and Advanced SIMD"). FP-1 decodes only the FMOVs, which copy bits and
-# do no floating-point arithmetic: they ignore FPCR (fpmode no), raise no
-# exception and set no FPSR bit. The arithmetic, compares and conversions
-# (FP-2, FP-3) come later (DESIGN.md section 25).
+# Scalar floating point (Arm ARM: "Data Processing -- Scalar Floating-Point
+# and Advanced SIMD"). FP-1: the FMOVs, which copy bits: they ignore FPCR
+# (fpmode no), raise no exception and set no FPSR bit. FP-2: arithmetic,
+# fused multiply-add, min/max, compares and conditional select, computed by
+# core/cpu/a64/fp.h. Conversions and FRINT* are FP-3 (DESIGN.md section 25).
 #
 # Every form here is single precision (type 0) or double (type 1). Type 3,
 # half precision, is ARMv8.2-FP16, which the Cortex-A57 does not implement:
@@ -63,3 +63,117 @@ form FMOV_FROM_GPR_{V}
   reads rn:zr
   vreads $keep
   vwrites rd
+
+# ---- FP-2: arithmetic, compares, conditional select ----------------------
+#
+# fpmode yes wherever FPCR's RMode, FZ or DN can change the result: every
+# form below except FABS, FNEG and FCSEL, which move bits.
+
+group FT: S(type=0,dsz=32) D(type=1,dsz=64)
+
+# FP data-processing (1 source): M=0 S=0 11110 type 1 opcode 10000 Rn Rd.
+# opcode 0 is FMOV (above); 4-7 (FCVT) and 8-15 (FRINT*) are FP-3.
+form {OP}_{T}
+  vary OP: FABS(opc=1,mode=no) FNEG(opc=2,mode=no) FSQRT(opc=3,mode=yes)
+  vary T @FT
+  family FP_ARITH1
+  enc 0 0 0 11110 $type:2 1 $opc:6 10000 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  aux $opc
+  datasize $dsz
+  vreads rn
+  vwrites rd
+  fpmode $mode
+
+# FP data-processing (2 source): M=0 S=0 11110 type 1 Rm opcode 10 Rn Rd.
+# opcode 9-15 is unallocated.
+form {OP}_{T}
+  vary OP: FMUL(opc=0) FDIV(opc=1) FADD(opc=2) FSUB(opc=3) FMAX(opc=4) FMIN(opc=5) FMAXNM(opc=6) FMINNM(opc=7) FNMUL(opc=8)
+  vary T @FT
+  family FP_ARITH2
+  enc 0 0 0 11110 $type:2 1 Rm:5 $opc:4 10 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  rm Rm
+  aux $opc
+  datasize $dsz
+  vreads rn rm
+  vwrites rd
+  fpmode yes
+
+# FP data-processing (3 source): M=0 S=0 11111 type o1 Rm o0 Ra Rn Rd.
+# Vd = Va + Vn * Vm, fused, with the product operand Vn and the addend Va
+# negated as aux says: FMSUB -(n*m)+a, FNMADD -(n*m)-a, FNMSUB n*m-a.
+form {OP}_{T}
+  vary OP: FMADD(o1=0,o0=0,np=0,na=0) FMSUB(o1=0,o0=1,np=1,na=0) FNMADD(o1=1,o0=0,np=1,na=1) FNMSUB(o1=1,o0=1,np=0,na=1)
+  vary T @FT
+  family FP_FMA
+  enc 0 0 0 11111 $type:2 $o1 Rm:5 $o0 Ra:5 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  rm Rm
+  ra Ra
+  aux A64_AUX_FP_FMA($np, $na)
+  datasize $dsz
+  vreads rn rm ra
+  vwrites rd
+  fpmode yes
+
+# FP compare: M=0 S=0 11110 type 1 Rm op=00 1000 Rn opcode2. opcode2 is
+# E:Z:000 (E: FCMPE, signal on quiet NaNs; Z: compare with +0.0). The
+# with-zero forms require Rm = 0 (the Arm ARM marks it should-be-zero);
+# other Rm values match no form.
+form {OP}_{T}
+  vary OP: FCMP(sig=0) FCMPE(sig=1)
+  vary T @FT
+  family FP_CMP
+  enc 0 0 0 11110 $type:2 1 Rm:5 00 1000 Rn:5 $sig 0 000
+  rn Rn
+  rm Rm
+  aux A64_AUX_FP_CMP($sig, 0)
+  datasize $dsz
+  vreads rn rm
+  flags_w NZCV
+  fpmode yes
+
+form {OP}_ZERO_{T}
+  vary OP: FCMP(sig=0) FCMPE(sig=1)
+  vary T @FT
+  family FP_CMP
+  enc 0 0 0 11110 $type:2 1 00000 00 1000 Rn:5 $sig 1 000
+  rn Rn
+  aux A64_AUX_FP_CMP($sig, 1)
+  datasize $dsz
+  vreads rn
+  flags_w NZCV
+  fpmode yes
+
+# FP conditional compare: M=0 S=0 11110 type 1 Rm cond 01 Rn op nzcv.
+form {OP}_{T}
+  vary OP: FCCMP(sig=0) FCCMPE(sig=1)
+  vary T @FT
+  family FP_CCMP
+  enc 0 0 0 11110 $type:2 1 Rm:5 cond:4 01 Rn:5 $sig nzcv:4
+  rn Rn
+  rm Rm
+  aux A64_AUX_FP_CCMP($sig, cond, nzcv)
+  datasize $dsz
+  vreads rn rm
+  flags_r NZCV
+  flags_w NZCV
+  fpmode yes
+
+# FP conditional select: M=0 S=0 11110 type 1 Rm cond 11 Rn Rd.
+form FCSEL_{T}
+  vary T @FT
+  family FP_CSEL
+  enc 0 0 0 11110 $type:2 1 Rm:5 cond:4 11 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  rm Rm
+  aux cond
+  datasize $dsz
+  vreads rn rm
+  vwrites rd
+  flags_r NZCV
