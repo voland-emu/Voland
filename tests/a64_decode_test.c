@@ -111,6 +111,17 @@ static void test_metadata(void) {
   CHECK(info_of(A64_OP_LDRX_REG)->gpr_reads == (A64_GPR_RN | A64_GPR_RM));
   CHECK(info_of(A64_OP_LDRSW_UIMM)->mem_bytes == 4 && info_of(A64_OP_LDRSW_UIMM)->datasize == 64);
   CHECK(info_of(A64_OP_PRFM_UIMM)->mem_kind == A64_MEM_NONE); /* prefetch never accesses memory */
+  /* Non-temporal pairs: a pair access with no writeback. */
+  const A64_Op_Info *ldnp = info_of(A64_OP_LDNPX);
+  CHECK(ldnp->family == A64_FAMILY_LDST_PAIR && ldnp->mem_kind == A64_MEM_LOAD);
+  CHECK(ldnp->mem_bytes == 8 && ldnp->mem_count == 2 && ldnp->datasize == 64);
+  CHECK(ldnp->gpr_writes == (A64_GPR_RD | A64_GPR_RA) && ldnp->gpr_reads == A64_GPR_RN);
+  CHECK(info_of(A64_OP_STNPW)->gpr_reads == (A64_GPR_RD | A64_GPR_RA | A64_GPR_RN));
+  CHECK(info_of(A64_OP_STNPW)->gpr_writes == 0 && info_of(A64_OP_STNPW)->mem_bytes == 4);
+  const A64_Op_Info *ldnp_q = info_of(A64_OP_LDNP_Q);
+  CHECK(ldnp_q->family == A64_FAMILY_LDST_VEC_PAIR && ldnp_q->mem_bytes == 16 && ldnp_q->mem_count == 2);
+  CHECK(ldnp_q->vec_writes == (A64_VEC_RD | A64_VEC_RA) && ldnp_q->gpr_writes == 0);
+  CHECK(info_of(A64_OP_STNP_S)->vec_reads == (A64_VEC_RD | A64_VEC_RA));
 
   /* SIMD&FP transfers (FP-1): Vt is a vector register, the base a GPR. */
   const A64_Op_Info *str_q = info_of(A64_OP_STR_Q_UIMM);
@@ -199,9 +210,13 @@ static void test_rejections(void) {
   expect_rejected(0x1E620020u, "scvtf d0, w1");
   expect_rejected(0x4F000400u, "movi v0.4s, #0");
   expect_rejected(0x4E081C20u, "mov v0.d[0], x1 (INS)");
-  expect_rejected(0xAC400440u, "ldnp q0, q1, [x2]: non-temporal pairs are not decoded");
   /* SIMD&FP loads/stores (FP-1): unallocated members of the classes. */
-  expect_rejected(0xEC400440u, "ldp with opc 3 and V = 1");
+  expect_rejected(0xEC400440u, "ldnp with opc 3 and V = 1");
+  expect_rejected(0xEC000440u, "stnp with opc 3 and V = 1");
+  /* Non-temporal pairs: there is no LDNPSW, and opc 3 is unallocated. */
+  expect_rejected(0x68400440u, "ldnp with opc 01 and V = 0 (no LDNPSW)");
+  expect_rejected(0x68000440u, "stnp with opc 01 and V = 0");
+  expect_rejected(0xE8400440u, "ldnp with opc 3 and V = 0");
   expect_rejected(0xDC000000u, "ldr literal with opc 3 and V = 1");
   expect_rejected(0x7D800020u, "ldr, size 01 with opc 1x and V = 1");
   expect_rejected(0xFDC00020u, "ldr, size 11 with opc 1x and V = 1");
@@ -232,6 +247,7 @@ static void test_rejections(void) {
   /* Accepted by hardware, so accepted here. */
   expect_decoded(0x9B420020u, A64_OP_SMULH, "smulh ignores Ra");
   expect_decoded(0x3DC00000u, A64_OP_LDR_Q_UIMM, "ldr q0, [x0]");
+  expect_decoded(0xAC400440u, A64_OP_LDNP_Q, "ldnp q0, q1, [x2]");
   expect_decoded(0x9E670000u, A64_OP_FMOV_FROM_GPR_X_D, "fmov d0, x0");
   expect_decoded(0x9EAF0020u, A64_OP_FMOV_FROM_GPR_X_D1, "fmov v0.d[1], x1");
   expect_decoded(0xD5033FDFu, A64_OP_ISB, "isb");
