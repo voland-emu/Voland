@@ -111,6 +111,27 @@ foreach(a64_test a64_decode_test a64_vector_test interpreter_test)
   add_test(NAME ${a64_test} COMMAND ${a64_test})
 endforeach()
 
+# The soft-float library (core/cpu/a64/fp.c): hand-checked vectors for
+# everything the host cannot judge (FZ, DN, NaN order, min/max, compares),
+# and a comparison with the host's IEEE 754 arithmetic in all four rounding
+# modes (native only; it reports "skipped" elsewhere). -frounding-math stops
+# the compiler from folding or reordering across fesetround.
+add_executable(a64_fp_test a64_fp_test.c)
+target_link_libraries(a64_fp_test PRIVATE switch_core)
+add_test(NAME a64_fp_test COMMAND a64_fp_test)
+add_executable(a64_fp_host_test a64_fp_host_test.c)
+target_link_libraries(a64_fp_host_test PRIVATE switch_core)
+if(NOT EMSCRIPTEN)
+  find_library(MATH_LIBRARY m)
+  if(MATH_LIBRARY)
+    target_link_libraries(a64_fp_host_test PRIVATE ${MATH_LIBRARY})
+  endif()
+  if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(a64_fp_host_test PRIVATE -frounding-math -ffp-contract=off)
+  endif()
+endif()
+add_test(NAME a64_fp_host_test COMMAND a64_fp_host_test)
+
 # The decoder is generated from core/cpu/a64/forms/*.forms and the output is
 # committed; this fails when the two disagree.
 find_package(Python3 COMPONENTS Interpreter)
