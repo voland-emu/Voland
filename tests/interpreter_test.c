@@ -87,6 +87,17 @@
 #define INSN_FCVTZS_W4_D3 0x1E780064u         /* fcvtzs w4, d3 */
 #define INSN_UCVTF_S7_W3_4 0x1E03F067u        /* ucvtf s7, w3, #4 */
 #define INSN_FMOV_W5_S7 0x1E2600E5u           /* fmov w5, s7 */
+#define INSN_DUP_V1_W1 0x4E010C21u            /* dup v1.16b, w1 */
+#define INSN_LDR_Q0_X0_POST16 0x3CC10400u     /* ldr q0, [x0], #16 */
+#define INSN_CMEQ_V0_V0_V1 0x6E218C00u        /* cmeq v0.16b, v0.16b, v1.16b */
+#define INSN_UMAXV_B2_V0 0x6E30A802u          /* umaxv b2, v0.16b */
+#define INSN_FMOV_W3_S2 0x1E260043u           /* fmov w3, s2 */
+#define INSN_ADD_X2_X2_1 0x91000442u          /* add x2, x2, #1 */
+#define INSN_CBZ_W3_BACK_20 0x34FFFF63u       /* cbz w3, #-20 (back to the ldr) */
+#define INSN_FMOV_D4_X4 0x9E670084u           /* fmov d4, x4 */
+#define INSN_CNT_V4_8B 0x0E205884u            /* cnt v4.8b, v4.8b */
+#define INSN_ADDV_B4_V4_8B 0x0E31B884u        /* addv b4, v4.8b */
+#define INSN_UMOV_W5_V4_B0 0x0E013C85u        /* umov w5, v4.b[0] */
 /* ldp q0, q0, [x1]: CONSTRAINED UNPREDICTABLE (Rt == Rt2), so LLVM refuses
  * it; hand-packed from the pair encoding (opc 10, V 1, mode 010, L 1). */
 #define INSN_LDP_Q0_Q0_X1 0xAD400020u
@@ -908,6 +919,49 @@ static void test_fp_conversion_chain(void) {
   CHECK(h.cpu->get_sys_reg(h.state, CPU_SYSREG_FPSR) == 0);
 }
 
+/* memchr's inner loop: compare 16 bytes against a broadcast byte, reduce
+ * with UMAXV, and stop at the first block holding a match. */
+#define SEARCH_BASE (HARNESS_DATA_BASE + 0x400)
+#define SEARCH_BLOCKS 5u
+#define SEARCH_BLOCK_BYTES 16u
+#define SEARCH_FILL 0x41u
+#define SEARCH_TARGET 0x7Au
+#define SEARCH_HIT_OFFSET (3u * SEARCH_BLOCK_BYTES + 9u) /* in the fourth block */
+#define SEARCH_MATCH_LO 0ull                /* byte 9 of the block is in the high half */
+#define SEARCH_MATCH_HI 0x000000000000FF00ull
+
+static void test_simd_byte_search(void) {
+  const uint32_t code[] = {INSN_DUP_V1_W1,     INSN_LDR_Q0_X0_POST16, INSN_CMEQ_V0_V0_V1, INSN_UMAXV_B2_V0,
+                           INSN_FMOV_W3_S2,    INSN_ADD_X2_X2_1,      INSN_CBZ_W3_BACK_20, INSN_SVC_1};
+  load(code, sizeof(code) / sizeof(code[0]));
+  for (uint32_t i = 0; i < SEARCH_BLOCKS * SEARCH_BLOCK_BYTES; i++) {
+    CHECK_OK(vmm_write8(h.vmm, SEARCH_BASE + i, i == SEARCH_HIT_OFFSET ? SEARCH_TARGET : SEARCH_FILL));
+  }
+  h.regs->x[0] = SEARCH_BASE;
+  h.regs->x[1] = SEARCH_TARGET;
+  h.regs->x[2] = 0;
+  run_to_svc();
+  CHECK(h.regs->x[2] == SEARCH_HIT_OFFSET / SEARCH_BLOCK_BYTES + 1u); /* blocks loaded */
+  CHECK(h.regs->x[0] == SEARCH_BASE + h.regs->x[2] * SEARCH_BLOCK_BYTES);
+  CHECK(h.regs->x[3] == 0xFFu);
+  /* The match mask: all ones in the matching byte only. */
+  check_vec(0, SEARCH_MATCH_LO, SEARCH_MATCH_HI);
+}
+
+/* __builtin_popcountll as compilers emit it: CNT per byte, then ADDV. */
+#define POPCOUNT_INPUT 0xF0F0000100FF8001ull
+#define POPCOUNT_EXPECTED 19u
+
+static void test_simd_popcount(void) {
+  const uint32_t code[] = {INSN_FMOV_D4_X4, INSN_CNT_V4_8B, INSN_ADDV_B4_V4_8B, INSN_UMOV_W5_V4_B0, INSN_SVC_1};
+  load(code, sizeof(code) / sizeof(code[0]));
+  h.regs->x[4] = POPCOUNT_INPUT;
+  h.regs->x[5] = ~(uint64_t)0;
+  run_to_svc();
+  CHECK(h.regs->x[5] == POPCOUNT_EXPECTED);
+  check_vec(4, POPCOUNT_EXPECTED, 0); /* ADDV writes a scalar and zeros the rest */
+}
+
 /* General registers through a Q register and memory, and back. */
 static void test_vector_fmov_round_trip(void) {
   const uint32_t code[] = {INSN_FMOV_D0_X0, INSN_FMOV_V0D1_X1, INSN_STR_Q0_X2, INSN_LDR_Q1_X2,
@@ -978,6 +1032,8 @@ int main(void) {
   test_vector_fmov_round_trip();
   test_fp_accumulate_loop();
   test_fp_conversion_chain();
+  test_simd_byte_search();
+  test_simd_popcount();
   test_vector_pair_same_register();
   test_backend_identity();
   harness_destroy(&h);
