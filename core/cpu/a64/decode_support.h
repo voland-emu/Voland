@@ -38,6 +38,18 @@ static inline uint32_t a64_highest_set_bit(uint32_t value) {
   return position;
 }
 
+/* Bit position of the lowest set bit; 32 for zero. */
+#define A64_NO_SET_BIT 32u
+static inline uint32_t a64_lowest_set_bit(uint32_t value) {
+  if (value == 0) return A64_NO_SET_BIT;
+  uint32_t position = 0;
+  while (!(value & 1u)) {
+    value >>= 1;
+    position++;
+  }
+  return position;
+}
+
 static inline uint64_t a64_replicate(uint64_t element, uint32_t element_bits,
                                      uint32_t total_bits) {
   uint64_t result = 0;
@@ -116,6 +128,54 @@ static inline uint64_t a64_vfp_expand_imm(uint32_t imm8, uint32_t datasize) {
                             ((imm8 >> A64_FP_IMM8_EXP_LOW_POS) & A64_FP_IMM8_EXP_LOW_MASK);
   const uint64_t fraction = (uint64_t)(imm8 & A64_FP_IMM8_FRAC_MASK) << (frac_bits - A64_FP_IMM8_FRAC_BITS);
   return (sign << (exp_bits + frac_bits)) | (exponent << frac_bits) | fraction;
+}
+
+/* AdvSIMDExpandImm (Arm ARM): the 64-bit pattern a modified-immediate
+ * instruction (MOVI, MVNI, ORR, BIC, FMOV vector) builds from op, cmode and
+ * imm8. MVNI and BIC invert it; a 128-bit operation repeats it. */
+#define A64_SIMD_IMM_CMODE_KIND_SHIFT 1u  /* cmode<3:1> selects the shape */
+#define A64_SIMD_IMM_SHIFT_BYTES_MASK 0x3u /* cmode<2:1>: the byte the imm8 lands in */
+#define A64_SIMD_IMM_KIND32_LIMIT 4u      /* cmode 0xx: 32-bit lanes, LSL 0/8/16/24;
+                                           * cmode 10x: 16-bit lanes, LSL 0/8 */
+#define A64_SIMD_IMM_KIND_MSL 0x6u        /* cmode 110: 32-bit lanes, shifted ones in */
+                                          /* cmode 111: bytes, the 64-bit byte mask, FP */
+#define A64_SIMD_IMM_16_SHIFT_MASK 0x1u
+#define A64_SIMD_IMM_BYTE_BITS 8u
+#define A64_SIMD_IMM_BYTE_MASK 0xFFu
+#define A64_SIMD_IMM_HALF_BITS 16u
+#define A64_SIMD_IMM_WORD_BITS 32u
+#define A64_SIMD_IMM_DOUBLE_BITS 64u
+#define A64_SIMD_IMM_INVERT (~(uint64_t)0) /* MVNI and BIC: XOR the pattern with this */
+
+static inline uint64_t a64_advsimd_expand_imm(uint32_t op, uint32_t cmode, uint32_t imm8) {
+  const uint32_t kind = cmode >> A64_SIMD_IMM_CMODE_KIND_SHIFT;
+  const uint64_t byte = imm8 & A64_SIMD_IMM_BYTE_MASK;
+  if (kind < A64_SIMD_IMM_KIND32_LIMIT) {
+    const uint32_t shift = (kind & A64_SIMD_IMM_SHIFT_BYTES_MASK) * A64_SIMD_IMM_BYTE_BITS;
+    return a64_replicate(byte << shift, A64_SIMD_IMM_WORD_BITS, A64_SIMD_IMM_DOUBLE_BITS);
+  }
+  if (kind < A64_SIMD_IMM_KIND_MSL) {
+    const uint32_t shift = (kind & A64_SIMD_IMM_16_SHIFT_MASK) * A64_SIMD_IMM_BYTE_BITS;
+    return a64_replicate(byte << shift, A64_SIMD_IMM_HALF_BITS, A64_SIMD_IMM_DOUBLE_BITS);
+  }
+  if (kind == A64_SIMD_IMM_KIND_MSL) {
+    /* MSL #8 (cmode<0> = 0) or #16: the vacated low bits fill with ones. */
+    const uint32_t shift = (cmode & 1u) ? 2u * A64_SIMD_IMM_BYTE_BITS : A64_SIMD_IMM_BYTE_BITS;
+    return a64_replicate((byte << shift) | a64_ones(shift), A64_SIMD_IMM_WORD_BITS, A64_SIMD_IMM_DOUBLE_BITS);
+  }
+  if (!(cmode & 1u)) {
+    if (!op) return a64_replicate(byte, A64_SIMD_IMM_BYTE_BITS, A64_SIMD_IMM_DOUBLE_BITS);
+    uint64_t mask = 0; /* op = 1: each imm8 bit becomes a byte of ones */
+    for (uint32_t bit = 0; bit < A64_SIMD_IMM_BYTE_BITS; bit++) {
+      if ((imm8 >> bit) & 1u) mask |= (uint64_t)A64_SIMD_IMM_BYTE_MASK << (bit * A64_SIMD_IMM_BYTE_BITS);
+    }
+    return mask;
+  }
+  if (!op) {
+    return a64_replicate(a64_vfp_expand_imm(imm8, A64_SIMD_IMM_WORD_BITS), A64_SIMD_IMM_WORD_BITS,
+                         A64_SIMD_IMM_DOUBLE_BITS);
+  }
+  return a64_vfp_expand_imm(imm8, A64_SIMD_IMM_DOUBLE_BITS);
 }
 
 #endif /* SWITCH_CPU_A64_DECODE_SUPPORT_H */
