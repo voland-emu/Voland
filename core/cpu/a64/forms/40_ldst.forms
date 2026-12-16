@@ -92,6 +92,26 @@ form {ACC}_{MODE}
   writes $tw $wb
   mem $mem $bytes pair
 
+# Non-temporal pairs (LDNP/STNP): the offset form of the pair class, mode
+# 000, with no writeback. The hint (and the weaker ordering the Arm ARM allows
+# them) has nothing to act on under green threading (DESIGN.md section 7),
+# so they execute as LDP/STP. There is no LDNPSW: opc 01 is unallocated.
+group NPAIR: STNPW(opc=0,l=0,bytes=4,dsz=32,scale=2,mem=store,tr=rd:zr ra:zr,tw=-) STNPX(opc=2,l=0,bytes=8,dsz=64,scale=3,mem=store,tr=rd:zr ra:zr,tw=-) LDNPW(opc=0,l=1,bytes=4,dsz=32,scale=2,mem=load,tr=-,tw=rd:zr ra:zr) LDNPX(opc=2,l=1,bytes=8,dsz=64,scale=3,mem=load,tr=-,tw=rd:zr ra:zr)
+
+form {ACC}
+  vary ACC @NPAIR
+  family LDST_PAIR
+  enc $opc:2 101 0 000 $l imm7:7 Rt2:5 Rn:5 Rt:5
+  rd Rt
+  rn Rn
+  ra Rt2
+  imm A64_SEXT(imm7, 7) << $scale
+  aux A64_AUX_LDST(0, A64_LS_MODE_OFFSET, 0, 0)
+  datasize $dsz
+  reads $tr rn:sp
+  writes $tw
+  mem $mem $bytes pair
+
 # PC-relative literal loads. imm is the offset from the instruction.
 form {OP}
   vary OP: LDR_LIT_W(opc=0,bytes=4,dsz=32,sx=0) LDR_LIT_X(opc=1,bytes=8,dsz=64,sx=0) LDRSW_LIT(opc=2,bytes=4,dsz=64,sx=1)
