@@ -1529,6 +1529,302 @@ static Outcome exec_vec_imm(InterpreterState *s, const A64_Insn *insn, const A64
   return retire_sequential(s);
 }
 
+/* ---- Advanced SIMD floating point (SIMD-2) ---- */
+
+/* Every lane goes through fp.h with FPCR, as a scalar FP instruction does;
+ * the flags the library reports are dropped (DESIGN.md section 9). Lanes
+ * are single or double precision (A64_AUX_VFP bit 0). As in SIMD-1, the
+ * sources are copied before the result is written, so Vd may alias them. */
+
+#define VFP_SINGLE_BYTES 4u
+#define VFP_DOUBLE_BYTES 8u
+#define VFP_HALF_BYTES 2u
+#define VFP_MAX_REDUCE_LANES 4u
+
+static inline bool vfp_is_double(uint16_t aux) { return (aux & A64_AUX_VFP_DOUBLE_MASK) != 0; }
+static inline uint32_t vfp_op(uint16_t aux) { return (aux >> A64_AUX_VFP_OP_POS) & A64_AUX_VFP_OP_MASK; }
+static inline uint32_t vfp_lane_bytes(bool dbl) { return dbl ? VFP_DOUBLE_BYTES : VFP_SINGLE_BYTES; }
+static inline uint64_t vfp_sign(bool dbl) { return fp_sign_bit(dbl ? FP_DOUBLE_BITS : FP_SINGLE_BITS); }
+
+/* One library call in the lane's precision. */
+#define VFP_CALL2(dbl, name, a, b, env) \
+  ((dbl) ? a64_fp64_##name((a), (b), (env)) : (uint64_t)a64_fp32_##name((uint32_t)(a), (uint32_t)(b), (env)))
+#define VFP_CALL1(dbl, name, a, env) \
+  ((dbl) ? a64_fp64_##name((a), (env)) : (uint64_t)a64_fp32_##name((uint32_t)(a), (env)))
+
+/* FPCompare's NZCV for a and b. */
+static uint32_t vfp_compare(bool dbl, uint64_t a, uint64_t b, bool signal, A64_FP_Env *env) {
+  const uint32_t word = dbl ? a64_fp64_compare(a, b, signal, env)
+                            : a64_fp32_compare((uint32_t)a, (uint32_t)b, signal, env);
+  return word >> A64_FP_NZCV_SHIFT;
+}
+
+/* FPCompareEQ (quiet), FPCompareGE and FPCompareGT (signaling) as a mask. */
+static uint64_t vfp_cmp_eq(bool dbl, uint64_t a, uint64_t b, A64_FP_Env *env) {
+  return all_ones_if(vfp_compare(dbl, a, b, false, env) == A64_FP_NZCV_EQUAL);
+}
+static uint64_t vfp_cmp_ge(bool dbl, uint64_t a, uint64_t b, A64_FP_Env *env) {
+  const uint32_t nzcv = vfp_compare(dbl, a, b, true, env);
+  return all_ones_if(nzcv == A64_FP_NZCV_EQUAL || nzcv == A64_FP_NZCV_GREATER);
+}
+static uint64_t vfp_cmp_gt(bool dbl, uint64_t a, uint64_t b, A64_FP_Env *env) {
+  return all_ones_if(vfp_compare(dbl, a, b, true, env) == A64_FP_NZCV_GREATER);
+}
+
+static uint64_t vfp_arith3_lane(uint32_t op, bool dbl, uint64_t a, uint64_t b, uint64_t acc, A64_FP_Env *env) {
+  const uint64_t sign = vfp_sign(dbl);
+  switch (op) {
+    case A64_VFP3_FADD:
+    case A64_VFP3_FADDP: return VFP_CALL2(dbl, add, a, b, env);
+    case A64_VFP3_FSUB: return VFP_CALL2(dbl, sub, a, b, env);
+    case A64_VFP3_FMUL: return VFP_CALL2(dbl, mul, a, b, env);
+    case A64_VFP3_FDIV: return VFP_CALL2(dbl, div, a, b, env);
+    case A64_VFP3_FMULX: return VFP_CALL2(dbl, mulx, a, b, env);
+    case A64_VFP3_FMAX:
+    case A64_VFP3_FMAXP: return VFP_CALL2(dbl, max, a, b, env);
+    case A64_VFP3_FMIN:
+    case A64_VFP3_FMINP: return VFP_CALL2(dbl, min, a, b, env);
+    case A64_VFP3_FMAXNM:
+    case A64_VFP3_FMAXNMP: return VFP_CALL2(dbl, maxnum, a, b, env);
+    case A64_VFP3_FMINNM:
+    case A64_VFP3_FMINNMP: return VFP_CALL2(dbl, minnum, a, b, env);
+    case A64_VFP3_FMLA:
+      return dbl ? a64_fp64_muladd(acc, a, b, env)
+                 : a64_fp32_muladd((uint32_t)acc, (uint32_t)a, (uint32_t)b, env);
+    case A64_VFP3_FMLS: /* FPNeg of the Vn element, NaNs too, then the fused sum */
+      return dbl ? a64_fp64_muladd(acc, a ^ sign, b, env)
+                 : a64_fp32_muladd((uint32_t)acc, (uint32_t)(a ^ sign), (uint32_t)b, env);
+    case A64_VFP3_FABD: return VFP_CALL2(dbl, sub, a, b, env) & ~sign; /* FPAbs clears a NaN's sign too */
+    case A64_VFP3_FRECPS: return VFP_CALL2(dbl, recip_step, a, b, env);
+    case A64_VFP3_FRSQRTS: return VFP_CALL2(dbl, rsqrt_step, a, b, env);
+    case A64_VFP3_FCMEQ: return vfp_cmp_eq(dbl, a, b, env);
+    case A64_VFP3_FCMGE: return vfp_cmp_ge(dbl, a, b, env);
+    case A64_VFP3_FCMGT: return vfp_cmp_gt(dbl, a, b, env);
+    case A64_VFP3_FACGE: return vfp_cmp_ge(dbl, a & ~sign, b & ~sign, env);
+    case A64_VFP3_FACGT: return vfp_cmp_gt(dbl, a & ~sign, b & ~sign, env);
+    default: SWITCH_ASSERT(false, "vfp_arith3_lane: operation"); return 0;
+  }
+}
+
+static inline bool vfp3_is_pairwise(uint32_t op) {
+  return op == A64_VFP3_FADDP || op == A64_VFP3_FMAXP || op == A64_VFP3_FMINP || op == A64_VFP3_FMAXNMP ||
+         op == A64_VFP3_FMINNMP;
+}
+
+static Outcome exec_vec_fp_arith3(InterpreterState *s, const A64_Insn *insn, const A64_Op_Info *info) {
+  const bool dbl = vfp_is_double(insn->aux);
+  const uint32_t lane_bytes = vfp_lane_bytes(dbl), op = vfp_op(insn->aux);
+  const uint32_t lanes = info->datasize / (lane_bytes * BITS_PER_BYTE);
+  uint8_t n[VEC_BYTES], m[VEC_BYTES], d[VEC_BYTES], r[VEC_BYTES] = {0};
+  memcpy(n, s->v[insn->rn], VEC_BYTES);
+  memcpy(m, s->v[insn->rm], VEC_BYTES);
+  memcpy(d, s->v[insn->rd], VEC_BYTES);
+  const bool pairwise = vfp3_is_pairwise(op);
+  A64_FP_Env env = {s->fpcr, 0};
+  for (uint32_t i = 0; i < lanes; i++) {
+    uint64_t a, b;
+    if (pairwise) { /* lanes of Vm:Vn (Vn first), taken two at a time */
+      const uint32_t first = 2u * i;
+      const uint8_t *src = first < lanes ? n : m;
+      a = lane_get(src, lane_bytes, first % lanes);
+      b = lane_get(src, lane_bytes, first % lanes + 1u);
+    } else {
+      a = lane_get(n, lane_bytes, i);
+      b = lane_get(m, lane_bytes, i);
+    }
+    lane_set(r, lane_bytes, i, vfp_arith3_lane(op, dbl, a, b, lane_get(d, lane_bytes, i), &env));
+  }
+  write_vec_result(s, insn->rd, r, info->datasize);
+  return retire_sequential(s);
+}
+
+static uint64_t vfp_arith1_lane(uint32_t op, bool dbl, uint64_t a, A64_FP_Env *env) {
+  const uint64_t sign = vfp_sign(dbl);
+  const uint64_t zero = 0;
+  switch (op) {
+    case A64_VFP2_FABS: return a & ~sign;
+    case A64_VFP2_FNEG: return a ^ sign;
+    case A64_VFP2_FSQRT: return VFP_CALL1(dbl, sqrt, a, env);
+    case A64_VFP2_FRECPE: return VFP_CALL1(dbl, recip_estimate, a, env);
+    case A64_VFP2_FRSQRTE: return VFP_CALL1(dbl, rsqrt_estimate, a, env);
+    case A64_VFP2_FRECPX: return VFP_CALL1(dbl, recpx, a, env);
+    case A64_VFP2_URECPE: return a64_unsigned_recip_estimate((uint32_t)a);
+    case A64_VFP2_URSQRTE: return a64_unsigned_rsqrt_estimate((uint32_t)a);
+    /* Against +0.0; LE and LT are GE and GT with the operands swapped. */
+    case A64_VFP2_FCMGT_ZERO: return vfp_cmp_gt(dbl, a, zero, env);
+    case A64_VFP2_FCMGE_ZERO: return vfp_cmp_ge(dbl, a, zero, env);
+    case A64_VFP2_FCMEQ_ZERO: return vfp_cmp_eq(dbl, a, zero, env);
+    case A64_VFP2_FCMLE_ZERO: return vfp_cmp_ge(dbl, zero, a, env);
+    case A64_VFP2_FCMLT_ZERO: return vfp_cmp_gt(dbl, zero, a, env);
+    default: SWITCH_ASSERT(false, "vfp_arith1_lane: operation"); return 0;
+  }
+}
+
+static Outcome exec_vec_fp_arith1(InterpreterState *s, const A64_Insn *insn, const A64_Op_Info *info) {
+  const bool dbl = vfp_is_double(insn->aux);
+  const uint32_t lane_bytes = vfp_lane_bytes(dbl), op = vfp_op(insn->aux);
+  uint8_t n[VEC_BYTES], r[VEC_BYTES] = {0};
+  memcpy(n, s->v[insn->rn], VEC_BYTES);
+  A64_FP_Env env = {s->fpcr, 0};
+  for (uint32_t i = 0; i < info->datasize / (lane_bytes * BITS_PER_BYTE); i++) {
+    lane_set(r, lane_bytes, i, vfp_arith1_lane(op, dbl, lane_get(n, lane_bytes, i), &env));
+  }
+  write_vec_result(s, insn->rd, r, info->datasize);
+  return retire_sequential(s);
+}
+
+static inline bool vfp_wide_is_double(uint16_t aux) { return ((aux >> A64_AUX_VFP_DOUBLE_POS) & 1u) != 0; }
+
+static Outcome exec_vec_fp_round_int(InterpreterState *s, const A64_Insn *insn, const A64_Op_Info *info) {
+  const bool dbl = vfp_wide_is_double(insn->aux);
+  const uint32_t lane_bytes = vfp_lane_bytes(dbl);
+  const uint32_t rounding = fp_aux_rounding(s, insn->aux);
+  const bool exact = (insn->aux >> A64_AUX_FP_EXACT_POS) & 1u;
+  uint8_t n[VEC_BYTES], r[VEC_BYTES] = {0};
+  memcpy(n, s->v[insn->rn], VEC_BYTES);
+  A64_FP_Env env = {s->fpcr, 0};
+  for (uint32_t i = 0; i < info->datasize / (lane_bytes * BITS_PER_BYTE); i++) {
+    const uint64_t a = lane_get(n, lane_bytes, i);
+    lane_set(r, lane_bytes, i,
+             dbl ? a64_fp64_round_int(a, rounding, exact, &env)
+                 : a64_fp32_round_int((uint32_t)a, rounding, exact, &env));
+  }
+  write_vec_result(s, insn->rd, r, info->datasize);
+  return retire_sequential(s);
+}
+
+static Outcome exec_vec_fp_to_int(InterpreterState *s, const A64_Insn *insn, const A64_Op_Info *info) {
+  const bool dbl = vfp_wide_is_double(insn->aux);
+  const uint32_t lane_bytes = vfp_lane_bytes(dbl), bits = lane_bytes * BITS_PER_BYTE;
+  const uint32_t fbits = fp_aux_fbits(insn->aux), rounding = insn->aux & A64_AUX_FP_ROUND_MASK;
+  const bool is_unsigned = (insn->aux >> A64_AUX_FP_UNSIGNED_POS) & 1u;
+  uint8_t n[VEC_BYTES], r[VEC_BYTES] = {0};
+  memcpy(n, s->v[insn->rn], VEC_BYTES);
+  A64_FP_Env env = {s->fpcr, 0};
+  for (uint32_t i = 0; i < info->datasize / bits; i++) {
+    const uint64_t a = lane_get(n, lane_bytes, i);
+    lane_set(r, lane_bytes, i,
+             dbl ? a64_fp64_to_fixed(a, fbits, bits, is_unsigned, rounding, &env)
+                 : a64_fp32_to_fixed((uint32_t)a, fbits, bits, is_unsigned, rounding, &env));
+  }
+  write_vec_result(s, insn->rd, r, info->datasize);
+  return retire_sequential(s);
+}
+
+static Outcome exec_vec_fp_from_int(InterpreterState *s, const A64_Insn *insn, const A64_Op_Info *info) {
+  const bool dbl = vfp_wide_is_double(insn->aux);
+  const uint32_t lane_bytes = vfp_lane_bytes(dbl), bits = lane_bytes * BITS_PER_BYTE;
+  const uint32_t fbits = fp_aux_fbits(insn->aux);
+  const bool is_unsigned = (insn->aux >> A64_AUX_FP_UNSIGNED_POS) & 1u;
+  uint8_t n[VEC_BYTES], r[VEC_BYTES] = {0};
+  memcpy(n, s->v[insn->rn], VEC_BYTES);
+  A64_FP_Env env = {s->fpcr, 0};
+  for (uint32_t i = 0; i < info->datasize / bits; i++) {
+    const uint64_t a = lane_get(n, lane_bytes, i);
+    lane_set(r, lane_bytes, i,
+             dbl ? a64_fixed_to_fp64(a, fbits, bits, is_unsigned, &env)
+                 : a64_fixed_to_fp32(a, fbits, bits, is_unsigned, &env));
+  }
+  write_vec_result(s, insn->rd, r, info->datasize);
+  return retire_sequential(s);
+}
+
+/* FCVTL widens; FCVTN and FCVTXN narrow (H<->S, or S<->D when the aux
+ * says double). datasize is the narrow side's width. */
+static Outcome exec_vec_fp_cvt_prec(InterpreterState *s, const A64_Insn *insn, const A64_Op_Info *info) {
+  const uint32_t kind = insn->aux & A64_AUX_VFPCVT_KIND_MASK;
+  const bool wide_dbl = (insn->aux >> A64_AUX_VFPCVT_DOUBLE_POS) & 1u;
+  const bool upper = (insn->aux >> A64_AUX_VFPCVT_UPPER_POS) & 1u;
+  const uint32_t narrow_bytes = wide_dbl ? VFP_SINGLE_BYTES : VFP_HALF_BYTES, wide_bytes = 2u * narrow_bytes;
+  const uint32_t lanes = info->datasize / (narrow_bytes * BITS_PER_BYTE);
+  const uint32_t half_offset = upper ? VEC_HALF_BYTES : 0u;
+  uint8_t n[VEC_BYTES], r[VEC_BYTES] = {0};
+  memcpy(n, s->v[insn->rn], VEC_BYTES);
+  A64_FP_Env env = {s->fpcr, 0};
+  if (kind == A64_VFPCVT_LONG) {
+    for (uint32_t i = 0; i < lanes; i++) {
+      const uint64_t a = lane_get(n + half_offset, narrow_bytes, i);
+      lane_set(r, wide_bytes, i,
+               wide_dbl ? a64_fp32_to_fp64((uint32_t)a, &env) : a64_fp16_to_fp32((uint16_t)a, &env));
+    }
+    memcpy(s->v[insn->rd], r, VEC_BYTES);
+    return retire_sequential(s);
+  }
+  if (upper) memcpy(r, s->v[insn->rd], VEC_HALF_BYTES); /* the "2" form keeps the lower half */
+  for (uint32_t i = 0; i < lanes; i++) {
+    const uint64_t a = lane_get(n, wide_bytes, i);
+    uint64_t value;
+    if (kind == A64_VFPCVT_NARROW_ODD) {
+      value = a64_fp64_to_fp32_round_odd(a, &env);
+    } else {
+      value = wide_dbl ? a64_fp64_to_fp32(a, &env) : a64_fp32_to_fp16((uint32_t)a, &env);
+    }
+    lane_set(r + half_offset, narrow_bytes, i, value);
+  }
+  memcpy(s->v[insn->rd], r, VEC_BYTES);
+  return retire_sequential(s);
+}
+
+static uint64_t vfp_reduce_op(uint32_t op, bool dbl, uint64_t a, uint64_t b, A64_FP_Env *env) {
+  switch (op) {
+    case A64_VFPRED_ADD: return VFP_CALL2(dbl, add, a, b, env);
+    case A64_VFPRED_MAX: return VFP_CALL2(dbl, max, a, b, env);
+    case A64_VFPRED_MIN: return VFP_CALL2(dbl, min, a, b, env);
+    case A64_VFPRED_MAXNUM: return VFP_CALL2(dbl, maxnum, a, b, env);
+    default: return VFP_CALL2(dbl, minnum, a, b, env); /* A64_VFPRED_MINNUM */
+  }
+}
+
+/* Arm's Reduce: the lower half's reduction combined with the upper half's,
+ * which for four lanes is (e0 op e1) op (e2 op e3). */
+static Outcome exec_vec_fp_reduce(InterpreterState *s, const A64_Insn *insn, const A64_Op_Info *info) {
+  const bool dbl = vfp_is_double(insn->aux);
+  const uint32_t lane_bytes = vfp_lane_bytes(dbl), op = vfp_op(insn->aux);
+  uint32_t count = info->datasize / (lane_bytes * BITS_PER_BYTE);
+  SWITCH_ASSERT(count <= VFP_MAX_REDUCE_LANES, "exec_vec_fp_reduce: lanes");
+  uint64_t values[VFP_MAX_REDUCE_LANES];
+  for (uint32_t i = 0; i < count; i++) values[i] = lane_get(s->v[insn->rn], lane_bytes, i);
+  A64_FP_Env env = {s->fpcr, 0};
+  for (; count > 1u; count /= 2u) {
+    for (uint32_t i = 0; i < count / 2u; i++) {
+      values[i] = vfp_reduce_op(op, dbl, values[2u * i], values[2u * i + 1u], &env);
+    }
+  }
+  write_vec_scalar(s, insn->rd, &values[0], lane_bytes);
+  return retire_sequential(s);
+}
+
+static Outcome exec_vec_fp_elem(InterpreterState *s, const A64_Insn *insn, const A64_Op_Info *info) {
+  const bool dbl = vfp_is_double(insn->aux);
+  const uint32_t lane_bytes = vfp_lane_bytes(dbl), op = vfp_op(insn->aux);
+  const uint32_t index = (insn->aux >> A64_AUX_VFP_INDEX_POS) & A64_AUX_VFP_INDEX_MASK;
+  const uint64_t element = lane_get(s->v[insn->rm], lane_bytes, index);
+  const uint64_t sign = vfp_sign(dbl);
+  uint8_t n[VEC_BYTES], d[VEC_BYTES], r[VEC_BYTES] = {0};
+  memcpy(n, s->v[insn->rn], VEC_BYTES);
+  memcpy(d, s->v[insn->rd], VEC_BYTES);
+  A64_FP_Env env = {s->fpcr, 0};
+  for (uint32_t i = 0; i < info->datasize / (lane_bytes * BITS_PER_BYTE); i++) {
+    const uint64_t a = lane_get(n, lane_bytes, i), acc = lane_get(d, lane_bytes, i);
+    uint64_t value;
+    switch (op) {
+      case A64_VFPE_FMUL: value = VFP_CALL2(dbl, mul, a, element, &env); break;
+      case A64_VFPE_FMULX: value = VFP_CALL2(dbl, mulx, a, element, &env); break;
+      case A64_VFPE_FMLA:
+        value = dbl ? a64_fp64_muladd(acc, a, element, &env)
+                    : a64_fp32_muladd((uint32_t)acc, (uint32_t)a, (uint32_t)element, &env);
+        break;
+      default: /* A64_VFPE_FMLS: FPNeg of the Vn element first */
+        value = dbl ? a64_fp64_muladd(acc, a ^ sign, element, &env)
+                    : a64_fp32_muladd((uint32_t)acc, (uint32_t)(a ^ sign), (uint32_t)element, &env);
+        break;
+    }
+    lane_set(r, lane_bytes, i, value);
+  }
+  write_vec_result(s, insn->rd, r, info->datasize);
+  return retire_sequential(s);
+}
+
 /* ---- System ---- */
 
 static bool sysreg_read(const InterpreterState *s, uint32_t encoding, uint64_t *value) {
@@ -1668,6 +1964,14 @@ static Outcome execute_one(InterpreterState *s) {
     case A64_FAMILY_VEC_INS_ELEM: return exec_vec_ins_elem(s, &insn, info);
     case A64_FAMILY_VEC_PERMUTE: return exec_vec_permute(s, &insn, info);
     case A64_FAMILY_VEC_EXT: return exec_vec_ext(s, &insn, info);
+    case A64_FAMILY_VEC_FP_ARITH3: return exec_vec_fp_arith3(s, &insn, info);
+    case A64_FAMILY_VEC_FP_ARITH1: return exec_vec_fp_arith1(s, &insn, info);
+    case A64_FAMILY_VEC_FP_ROUND_INT: return exec_vec_fp_round_int(s, &insn, info);
+    case A64_FAMILY_VEC_FP_TO_INT: return exec_vec_fp_to_int(s, &insn, info);
+    case A64_FAMILY_VEC_FP_FROM_INT: return exec_vec_fp_from_int(s, &insn, info);
+    case A64_FAMILY_VEC_FP_CVT_PREC: return exec_vec_fp_cvt_prec(s, &insn, info);
+    case A64_FAMILY_VEC_FP_REDUCE: return exec_vec_fp_reduce(s, &insn, info);
+    case A64_FAMILY_VEC_FP_ELEM: return exec_vec_fp_elem(s, &insn, info);
 
     case A64_FAMILY_SYSREG_READ: return exec_sysreg_read(s, &insn, word);
     case A64_FAMILY_SYSREG_WRITE: return exec_sysreg_write(s, &insn, word);

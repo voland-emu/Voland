@@ -98,6 +98,16 @@
 #define INSN_CNT_V4_8B 0x0E205884u            /* cnt v4.8b, v4.8b */
 #define INSN_ADDV_B4_V4_8B 0x0E31B884u        /* addv b4, v4.8b */
 #define INSN_UMOV_W5_V4_B0 0x0E013C85u        /* umov w5, v4.b[0] */
+#define INSN_FRECPE_V1_V0_4S 0x4EA1D801u      /* frecpe v1.4s, v0.4s */
+#define INSN_FRECPS_V2_V0_V1_4S 0x4E21FC02u   /* frecps v2.4s, v0.4s, v1.4s */
+#define INSN_FMUL_V1_V1_V2_4S 0x6E22DC21u     /* fmul v1.4s, v1.4s, v2.4s */
+#define INSN_FRSQRTE_V3_V4_2D 0x6EE1D883u     /* frsqrte v3.2d, v4.2d */
+#define INSN_FMUL_V5_V3_V3_2D 0x6E63DC65u     /* fmul v5.2d, v3.2d, v3.2d */
+#define INSN_FRSQRTS_V5_V4_V5_2D 0x4EE5FC85u  /* frsqrts v5.2d, v4.2d, v5.2d */
+#define INSN_FMUL_V3_V3_V5_2D 0x6E65DC63u     /* fmul v3.2d, v3.2d, v5.2d */
+#define INSN_FMUL_V6_V7_V8_4S 0x6E28DCE6u     /* fmul v6.4s, v7.4s, v8.4s */
+#define INSN_FADDP_V6_V6_V6_4S 0x6E26D4C6u    /* faddp v6.4s, v6.4s, v6.4s */
+#define INSN_FADDP_S6_V6_2S 0x7E30D8C6u       /* faddp s6, v6.2s */
 /* ldp q0, q0, [x1]: CONSTRAINED UNPREDICTABLE (Rt == Rt2), so LLVM refuses
  * it; hand-packed from the pair encoding (opc 10, V 1, mode 010, L 1). */
 #define INSN_LDP_Q0_Q0_X1 0xAD400020u
@@ -962,6 +972,51 @@ static void test_simd_popcount(void) {
   check_vec(4, POPCOUNT_EXPECTED, 0); /* ADDV writes a scalar and zeros the rest */
 }
 
+/* Newton-Raphson reciprocals as compilers emit them for x / y under fast
+ * math: FRECPE's 8-bit estimate, two FRECPS steps for single precision; one
+ * FRSQRTE/FRSQRTS step for double. The expected bits come from an
+ * independent model of the Arm pseudocode (two steps already give the
+ * correctly rounded reciprocals here); they are also checked against the
+ * true values to a step's precision. */
+#define RECIP_IN_LO 0x40E0000040400000ull   /* {3.0f, 7.0f} */
+#define RECIP_IN_HI 0xC12000003F000000ull   /* {0.5f, -10.0f} */
+#define RECIP_OUT_LO 0x3E1249253EAAAAABull  /* {1/3, 1/7} */
+#define RECIP_OUT_HI 0xBDCCCCCD40000000ull  /* {2.0, -0.1} */
+#define RSQRT_IN_LO 0x4000000000000000ull   /* 2.0 */
+#define RSQRT_IN_HI 0x3FD0000000000000ull   /* 0.25 */
+#define RSQRT_OUT_LO 0x3FE6A08C1C000000ull  /* 0.70709806, 1/sqrt(2) to about 2^-16 */
+#define RSQRT_OUT_HI 0x3FFFFFF402000000ull  /* 1.99998856 */
+
+static void test_simd_fp_newton(void) {
+  const uint32_t code[] = {INSN_FRECPE_V1_V0_4S, INSN_FRECPS_V2_V0_V1_4S, INSN_FMUL_V1_V1_V2_4S,
+                           INSN_FRECPS_V2_V0_V1_4S, INSN_FMUL_V1_V1_V2_4S, INSN_FRSQRTE_V3_V4_2D,
+                           INSN_FMUL_V5_V3_V3_2D,   INSN_FRSQRTS_V5_V4_V5_2D, INSN_FMUL_V3_V3_V5_2D,
+                           INSN_SVC_1};
+  load(code, sizeof(code) / sizeof(code[0]));
+  harness_set_vec(&h, 0, RECIP_IN_LO, RECIP_IN_HI);
+  harness_set_vec(&h, 4, RSQRT_IN_LO, RSQRT_IN_HI);
+  run_to_svc();
+  check_vec(1, RECIP_OUT_LO, RECIP_OUT_HI);
+  check_vec(3, RSQRT_OUT_LO, RSQRT_OUT_HI);
+  check_vec(0, RECIP_IN_LO, RECIP_IN_HI); /* sources unchanged */
+}
+
+/* A vec4 dot product: FMUL, then two pairwise adds. */
+#define DOT_A_LO 0x400000003FC00000ull  /* {1.5, 2.0} */
+#define DOT_A_HI 0x3E800000C0400000ull  /* {-3.0, 0.25} */
+#define DOT_B_LO 0x3F00000040800000ull  /* {4.0, 0.5} */
+#define DOT_B_HI 0x4100000040000000ull  /* {2.0, 8.0} */
+#define DOT_RESULT 0x40400000ull        /* 6 + 1 - 6 + 2 = 3.0 */
+
+static void test_simd_fp_dot(void) {
+  const uint32_t code[] = {INSN_FMUL_V6_V7_V8_4S, INSN_FADDP_V6_V6_V6_4S, INSN_FADDP_S6_V6_2S, INSN_SVC_1};
+  load(code, sizeof(code) / sizeof(code[0]));
+  harness_set_vec(&h, 7, DOT_A_LO, DOT_A_HI);
+  harness_set_vec(&h, 8, DOT_B_LO, DOT_B_HI);
+  run_to_svc();
+  check_vec(6, DOT_RESULT, 0); /* the scalar FADDP zeros the rest of V6 */
+}
+
 /* General registers through a Q register and memory, and back. */
 static void test_vector_fmov_round_trip(void) {
   const uint32_t code[] = {INSN_FMOV_D0_X0, INSN_FMOV_V0D1_X1, INSN_STR_Q0_X2, INSN_LDR_Q1_X2,
@@ -1034,6 +1089,8 @@ int main(void) {
   test_fp_conversion_chain();
   test_simd_byte_search();
   test_simd_popcount();
+  test_simd_fp_newton();
+  test_simd_fp_dot();
   test_vector_pair_same_register();
   test_backend_identity();
   harness_destroy(&h);
