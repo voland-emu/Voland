@@ -113,7 +113,14 @@ static void test_nro_end_to_end(void) {
 
   Emulator emu;
   CHECK_OK(emulator_create(&emu));
+  emu.deterministic_time = true;
   CHECK_OK(emulator_load_program(&emu, &source, 0));
+  /* The main thread is the scheduler's, on the homebrew npdm's cores. */
+  CHECK(emu.scheduler.thread_count == 1 && emu.scheduler.threads[0] == &emu.main_thread);
+  CHECK(emu.main_thread.run_state == THREAD_RUNNABLE && emu.main_thread.cpu_state == emu.cpu_state);
+  CHECK(emu.main_thread.priority == PROCESS_NRO_MAIN_THREAD_PRIORITY);
+  CHECK(emu.scheduler.config.core_mask == 0x7 && emu.scheduler.config.deterministic);
+  CHECK(emu.hle.scheduler == &emu.scheduler);
   CHECK(emu.program_loaded);
   CHECK(emu.process.module_count == 1);
   CHECK(strcmp(emu.process.modules[0].name, PROCESS_NRO_MODULE_NAME) == 0);
@@ -124,10 +131,13 @@ static void test_nro_end_to_end(void) {
   const CPU_Register_File *regs = cpu->get_register_file(emu.cpu_state);
   CHECK(regs->pc == base && regs->x[0] == 0 && regs->x[1] == PROCESS_MAIN_THREAD_HANDLE);
 
-  if (strcmp(cpu->name, "noop") == 0) {
-    CHECK(emulator_run(&emu, 100) == CPU_EXIT_CYCLES_ELAPSED);
-  } else {
-    CHECK(emulator_run(&emu, 100) == CPU_EXIT_SVC);
+  /* One slice through the scheduler: the program reaches its SVC, then
+   * spins on `b .` until the slice ends. */
+  const Scheduler_Slice slice = emulator_run_slice(&emu, 4, 0);
+  CHECK(slice.kind == SCHEDULER_SLICE_RUNNING);
+  CHECK(emu.scheduler.vt == 4 * VT_QUANTUM_CYCLES);
+  if (strcmp(cpu->name, "interpreter") == 0) {
+    CHECK(emu.hle.svc_call_count == 1);
     regs = cpu->get_register_file(emu.cpu_state);
     CHECK(regs->pc == base + NRO_SVC_OFFSET + 4);
     CHECK(regs->x[19] == 0);                          /* entry X0 */
@@ -317,17 +327,27 @@ int main(void) {
         emu.process.main_thread_tls_gva);
   /* The noop backend still honors the bounded-run contract on it. A real
    * backend executes the fixture's placeholder bytes instead, which are not
-   * valid A64, so it faults on the first instruction, at the entry point. */
-  if (strcmp(emu.cpu_backend->name, "noop") == 0) {
-    CHECK(emulator_run(&emu, 100) == CPU_EXIT_CYCLES_ELAPSED);
-  } else {
-    CHECK(emulator_run(&emu, 100) == CPU_EXIT_FAULT);
-    CHECK(emu.cpu_backend->get_fault_address(emu.cpu_state) == emu.process.entry_point);
+   * valid A64, so it faults on the first instruction, at the entry point,
+   * and the scheduler stops on the main thread. */
+  {
+    const Scheduler_Slice slice = emulator_run_slice(&emu, 4, 0);
+    if (strcmp(emu.cpu_backend->name, "noop") == 0) {
+      CHECK(slice.kind == SCHEDULER_SLICE_RUNNING);
+    } else {
+      CHECK(slice.kind == SCHEDULER_SLICE_STOPPED && slice.stop_reason == SCHEDULER_STOP_FAULT);
+      CHECK(slice.stop_thread == &emu.main_thread);
+      CHECK(emu.cpu_backend->get_fault_address(emu.cpu_state) == emu.process.entry_point);
+    }
   }
+  /* emulator_run is still the direct pass-through. */
+  CHECK(emulator_run(&emu, 100) == (strcmp(emu.cpu_backend->name, "noop") == 0 ? CPU_EXIT_CYCLES_ELAPSED
+                                                                                 : CPU_EXIT_FAULT));
   /* One program at a time; unload then reload works. */
   CHECK_CODE(emulator_load_program(&emu, &file, 0), RESULT_INVALID_ARGUMENT);
   emulator_unload_program(&emu);
   CHECK(!emu.program_loaded);
+  CHECK(emu.scheduler.thread_count == 0 && !emu.scheduler.stopped);
+  CHECK(emulator_run_slice(&emu, 4, 0).stop_reason == SCHEDULER_STOP_ALL_EXITED);
   CHECK_OK(vmm_query(emu.vmm, ADDRESS_SPACE_39_START, &info));
   CHECK(!info.is_mapped);
   CHECK(emu.pages.used_bytes == 0);
