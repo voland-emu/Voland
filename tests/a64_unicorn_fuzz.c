@@ -18,9 +18,10 @@
  *
  * Scope. The generator derives words from whatever forms exist, then keeps
  * only the families this file models (form_is_modelled). Of FP/SIMD, the
- * SIMD&FP loads/stores and FMOV (FP-1) and scalar FP arithmetic (FP-2) are
- * modelled; FP conversions, SIMD and the Crypto Extension are not decoded
- * yet. A family that lands later stays
+ * SIMD&FP loads/stores and FMOV (FP-1), scalar FP arithmetic (FP-2), FP
+ * conversions (FP-3) and Advanced SIMD integer (SIMD-1) are modelled;
+ * vector FP, structure loads/stores, the rest of Advanced SIMD and the
+ * Crypto Extension are not decoded yet. A family that lands later stays
  * skipped, and is listed in the summary, until the state and comparison
  * below learn about it.
  *
@@ -52,6 +53,8 @@
  *     arithmetic meets NaNs, infinities, denormals and exact halfway sums,
  *     and the conversions meet half-precision edges, exact halves and the
  *     integer range limits (2^31, 2^32, 2^63, 2^64 and their neighbours).
+ *     Half the V registers instead hold integer lane edges (gen_lane_half),
+ *     and some equal their neighbour, for the SIMD-1 integer forms.
  *     General registers include integers that round exactly halfway when
  *     converted to binary32 or binary64 (gen_tie_integer).
  *   - Four Unicorn differences are tolerated, in results_match. A faulting
@@ -250,6 +253,19 @@ static bool form_is_modelled(uint16_t op) {
     case A64_FAMILY_FP_ROUND_INT:
     case A64_FAMILY_FP_TO_INT:
     case A64_FAMILY_FP_FROM_INT:
+    case A64_FAMILY_VEC_ARITH3:
+    case A64_FAMILY_VEC_LOGIC:
+    case A64_FAMILY_VEC_ARITH1:
+    case A64_FAMILY_VEC_REDUCE:
+    case A64_FAMILY_VEC_SHIFT_IMM:
+    case A64_FAMILY_VEC_IMM:
+    case A64_FAMILY_VEC_DUP_ELEM:
+    case A64_FAMILY_VEC_DUP_GPR:
+    case A64_FAMILY_VEC_MOV_TO_GPR:
+    case A64_FAMILY_VEC_INS_GPR:
+    case A64_FAMILY_VEC_INS_ELEM:
+    case A64_FAMILY_VEC_PERMUTE:
+    case A64_FAMILY_VEC_EXT:
       return true;
     case A64_FAMILY_WAIT:
       /* YIELD is a hint; WFE and WFI halt a Unicorn CPU with no wake-up. */
@@ -483,6 +499,33 @@ static uint64_t gen_fp_low_half(Rng *r) {
   }
 }
 
+/* Integer lane edges for Advanced SIMD (SIMD-1): every lane of the chosen
+ * width (8, 16, 32 or 64 bits) holds 0, 1, -1, the signed limits and their
+ * neighbours, a small value or random bits, so wrap-around, sign and
+ * saturation-free boundaries are met in every lane position. */
+static uint64_t gen_lane_edge(Rng *r, uint32_t bits) {
+  const uint64_t mask = bits >= 64u ? ~(uint64_t)0 : (((uint64_t)1 << bits) - 1u);
+  const uint64_t sign = (uint64_t)1 << (bits - 1u);
+  switch (rng_below(r, 9)) {
+    case 0: return 0;
+    case 1: return 1;
+    case 2: return mask;               /* -1 */
+    case 3: return sign;               /* signed minimum */
+    case 4: return sign - 1u;          /* signed maximum */
+    case 5: return sign + 1u;
+    case 6: return mask - 1u;          /* -2 */
+    case 7: return rng_below(r, 8);    /* small: shift counts, popcounts */
+    default: return rng_next(r) & mask;
+  }
+}
+
+static uint64_t gen_lane_half(Rng *r) {
+  const uint32_t bits = 8u << rng_below(r, 4);
+  uint64_t value = 0;
+  for (uint32_t pos = 0; pos < 64u; pos += bits) value |= gen_lane_edge(r, bits) << pos;
+  return value;
+}
+
 static void gen_state(Rng *r, Fuzz_State *s, uint32_t word) {
   for (uint32_t i = 0; i < GPR_COUNT; i++) s->x[i] = gen_register_value(r);
   s->sp = rng_below(r, 10) ? (data_pointer(r) & ~(uint64_t)0xF) : gen_register_value(r);
@@ -493,10 +536,14 @@ static void gen_state(Rng *r, Fuzz_State *s, uint32_t word) {
    * survives in the upper half and one that must be cleared are seen. The
    * low half is often an FP edge value, for the arithmetic. */
   for (uint32_t i = 0; i < VEC_COUNT; i++) {
-    const uint64_t lo = gen_fp_low_half(r);
-    const uint64_t hi = rng_below(r, 4) ? rng_next(r) : 0;
+    const bool lanes = rng_below(r, 2) != 0;
+    const uint64_t lo = lanes ? gen_lane_half(r) : gen_fp_low_half(r);
+    const uint64_t hi = rng_below(r, 4) ? (lanes ? gen_lane_half(r) : rng_next(r)) : 0;
     memcpy(s->v[i], &lo, sizeof(lo));
     memcpy(s->v[i] + sizeof(lo), &hi, sizeof(hi));
+    /* Sometimes equal to the previous register, so CMEQ, CMHS and the
+     * zero-difference cases see equal lanes. */
+    if (i > 0 && rng_below(r, 8) == 0) memcpy(s->v[i], s->v[i - 1u], VEC_BYTES);
   }
   s->fpcr = (uint32_t)rng_next(r) & FUZZ_FPCR_MASK;
   s->fpsr = (uint32_t)rng_next(r) & FUZZ_FPSR_MASK;
