@@ -62,7 +62,9 @@ void emulator_destroy(Emulator *emulator);
 /* "Load a game" (§12): parses the decrypted PROGRAM NCA in `nca` (§1.6:
  * pre-decrypted only; RESULT_ENCRYPTED_INPUT otherwise, message naming
  * docs/DUMP.md), bootstraps the process (process.h) and arms `cpu_state`
- * with the main thread's entry state. `aslr_seed` 0 disables ASLR. The
+ * with the main thread's entry state. A source carrying the NRO0 magic
+ * (nro_is_nro) is loaded as a homebrew NRO instead: one `main` module
+ * under npdm_homebrew_default, same entry ABI; nro_open's reasons apply. `aslr_seed` 0 disables ASLR. The
  * source must stay readable for the duration of the call only: every
  * byte the guest needs is in guest RAM afterwards (RomFS access is
  * fsp-srv's business, Phase 4, and re-opens the NCA). One program per

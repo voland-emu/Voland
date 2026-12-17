@@ -36,15 +36,19 @@ static void copy_name(char out[PROCESS_MODULE_NAME_BYTES], const char *name) {
 }
 
 /* Horizon load order: rtld, main, subsdk0..subsdk9, sdk. */
+#define MODULE_INDEX_RTLD 0u
+#define MODULE_INDEX_MAIN 1u
+#define MODULE_INDEX_SUBSDK0 2u
+
 static void module_name_at(uint32_t index, char out[PROCESS_MODULE_NAME_BYTES]) {
-  if (index == 0) {
+  if (index == MODULE_INDEX_RTLD) {
     copy_name(out, EXEFS_FILE_RTLD);
-  } else if (index == 1) {
+  } else if (index == MODULE_INDEX_MAIN) {
     copy_name(out, EXEFS_FILE_MAIN);
-  } else if (index < 2 + EXEFS_SUBSDK_COUNT) {
+  } else if (index < MODULE_INDEX_SUBSDK0 + EXEFS_SUBSDK_COUNT) {
     const size_t prefix_length = strlen(EXEFS_FILE_SUBSDK_PREFIX);
     memcpy(out, EXEFS_FILE_SUBSDK_PREFIX, prefix_length);
-    out[prefix_length] = (char)('0' + (index - 2));
+    out[prefix_length] = (char)('0' + (index - MODULE_INDEX_SUBSDK0));
     out[prefix_length + 1] = '\0';
   } else {
     copy_name(out, EXEFS_FILE_SDK);
@@ -93,22 +97,48 @@ static Error zero_range(VMM_Context *vmm, uint64_t gva, uint64_t size) {
   return err;
 }
 
+/* One module's image: an NSO from the ExeFS, or a homebrew NRO. Exactly
+ * one member is set. */
+typedef struct Module_Image {
+  const NSO *nso;
+  const NRO *nro;
+} Module_Image;
+
+_Static_assert(NRO_MODULE_ID_SIZE == NSO_MODULE_ID_SIZE, "module id sizes differ");
+_Static_assert(NRO_SEGMENT_COUNT == NSO_SEGMENT_COUNT, "segment counts differ");
+
+/* Copies every segment of `image` into the borrowed host view of its
+ * mapped image. NSO segments are decompressed through `scratch`; NRO
+ * segments are a raw copy (file offset == memory offset). */
+static Error copy_segments(const Module_Image *image, Arena *scratch, size_t scratch_mark,
+                           uint8_t *host) {
+  Error err = OK;
+  for (uint32_t kind = 0; kind < NSO_SEGMENT_COUNT && error_is_ok(err); kind++) {
+    if (image->nso) {
+      const NSO_Segment *segment = &image->nso->segments[kind];
+      err = nso_read_segment(image->nso, (NSO_Segment_Kind)kind, scratch,
+                             host + segment->memory_offset, segment->memory_size);
+      arena_rewind_to(scratch, scratch_mark);
+    } else {
+      const NRO_Segment *segment = &image->nro->segments[kind];
+      err = nro_read_segment(image->nro, (NRO_Segment_Kind)kind, host + segment->offset,
+                             segment->size);
+    }
+  }
+  return err;
+}
+
 /* Fills the mapped RW image at `module->base_gva`: zero everything (so
- * .bss and inter-segment gaps are clean), decompress each segment into
- * place, then apply final permissions. */
+ * .bss and inter-segment gaps are clean), copy each segment into place,
+ * then apply final permissions. */
 static Error load_module_image(VMM_Context *vmm, Arena *scratch, size_t scratch_mark,
-                               const NSO *nso, Process_Module *module) {
+                               const Module_Image *image, Process_Module *module) {
   void *host = NULL;
   vmm_borrow_scope_begin(vmm);
   Error err = vmm_guest_to_host(vmm, module->base_gva, module->image_size, VMM_PERM_RW, &host);
   if (error_is_ok(err)) {
     memset(host, 0, (size_t)module->image_size);
-    for (uint32_t kind = 0; kind < NSO_SEGMENT_COUNT && error_is_ok(err); kind++) {
-      const NSO_Segment *segment = &nso->segments[kind];
-      err = nso_read_segment(nso, (NSO_Segment_Kind)kind, scratch,
-                             (uint8_t *)host + segment->memory_offset, segment->memory_size);
-      arena_rewind_to(scratch, scratch_mark);
-    }
+    err = copy_segments(image, scratch, scratch_mark, (uint8_t *)host);
   }
   vmm_borrow_scope_end(vmm);
   if (!error_is_ok(err)) return err;
@@ -127,31 +157,46 @@ static Error load_module_image(VMM_Context *vmm, Arena *scratch, size_t scratch_
   return OK;
 }
 
-/* Derives the page-rounded segment regions of a module from its NSO. A
+static uint64_t image_size_of(const Module_Image *image) {
+  return image->nso ? image->nso->image_size : image->nro->image_size;
+}
+
+/* Derives the page-rounded segment regions of a module from its image. A
  * segment of size 0 yields an empty region. */
-static void describe_module(const NSO *nso, const char *name, uint64_t base_gva,
+static void describe_module(const Module_Image *image, const char *name, uint64_t base_gva,
                             Process_Module *module) {
   memset(module, 0, sizeof(*module));
   copy_name(module->name, name);
   module->base_gva = base_gva;
-  module->image_size = nso->image_size;
-  memcpy(module->module_id, nso->module_id, NSO_MODULE_ID_SIZE);
+  module->image_size = image_size_of(image);
 
-  const NSO_Segment *text = &nso->segments[NSO_SEGMENT_TEXT];
-  const NSO_Segment *rodata = &nso->segments[NSO_SEGMENT_RODATA];
-  const NSO_Segment *data = &nso->segments[NSO_SEGMENT_DATA];
-  module->text.base = base_gva + text->memory_offset;
-  module->text.size = align_up_page(text->memory_size);
-  module->rodata.base = base_gva + rodata->memory_offset;
-  module->rodata.size = align_up_page(rodata->memory_size);
-  module->data.base = base_gva + data->memory_offset;
-  module->data.size = nso->image_size - data->memory_offset; /* through .bss */
+  uint64_t offsets[NSO_SEGMENT_COUNT];
+  uint64_t sizes[NSO_SEGMENT_COUNT];
+  for (uint32_t kind = 0; kind < NSO_SEGMENT_COUNT; kind++) {
+    if (image->nso) {
+      offsets[kind] = image->nso->segments[kind].memory_offset;
+      sizes[kind] = image->nso->segments[kind].memory_size;
+    } else {
+      offsets[kind] = image->nro->segments[kind].offset;
+      sizes[kind] = image->nro->segments[kind].size;
+    }
+  }
+  memcpy(module->module_id, image->nso ? image->nso->module_id : image->nro->module_id,
+         NSO_MODULE_ID_SIZE);
+  module->text.base = base_gva + offsets[NSO_SEGMENT_TEXT];
+  module->text.size = align_up_page(sizes[NSO_SEGMENT_TEXT]);
+  module->rodata.base = base_gva + offsets[NSO_SEGMENT_RODATA];
+  module->rodata.size = align_up_page(sizes[NSO_SEGMENT_RODATA]);
+  module->data.base = base_gva + offsets[NSO_SEGMENT_DATA];
+  module->data.size = module->image_size - offsets[NSO_SEGMENT_DATA]; /* through .bss */
 }
 
 Error process_bootstrap(const Process_Bootstrap_Params *params, Process *out) {
-  if (!params || !out || !params->exefs || !params->npdm || !params->vmm || !params->pages ||
-      !params->scratch) {
+  if (!params || !out || !params->npdm || !params->vmm || !params->pages || !params->scratch) {
     return ERR(RESULT_INVALID_ARGUMENT, "process_bootstrap: NULL argument");
+  }
+  if ((params->exefs == NULL) == (params->nro == NULL)) {
+    return ERR(RESULT_INVALID_ARGUMENT, "process_bootstrap: need exactly one of exefs and nro");
   }
   const NPDM *npdm = params->npdm;
   if (npdm->main_thread_stack_size == 0 ||
@@ -165,12 +210,21 @@ Error process_bootstrap(const Process_Bootstrap_Params *params, Process *out) {
    * total the code region. Nothing is mapped yet, so failures here need
    * no rollback. */
   NSO nsos[PROCESS_MAX_MODULES];
+  Module_Image images[PROCESS_MAX_MODULES];
   Byte_Source_Slice sources[PROCESS_MAX_MODULES];
   char names[PROCESS_MAX_MODULES][PROCESS_MODULE_NAME_BYTES];
   uint32_t module_count = 0;
   uint64_t code_size = 0;
   bool has_main = false;
-  for (uint32_t i = 0; i < PROCESS_MAX_MODULES; i++) {
+  if (params->nro) {
+    /* Homebrew: one module, `main`, entered at its .text. */
+    images[0] = (Module_Image){.nso = NULL, .nro = params->nro};
+    code_size = params->nro->image_size;
+    copy_name(names[0], EXEFS_FILE_MAIN);
+    module_count = 1;
+    has_main = true;
+  }
+  for (uint32_t i = 0; params->exefs && i < PROCESS_MAX_MODULES; i++) {
     char name[PROCESS_MODULE_NAME_BYTES];
     module_name_at(i, name);
     const ExeFS_Entry *entry = exefs_find(params->exefs, name);
@@ -187,8 +241,9 @@ Error process_bootstrap(const Process_Bootstrap_Params *params, Process *out) {
       return ERR(RESULT_INVALID_ARGUMENT, "process_bootstrap: code size overflow");
     }
     code_size += nsos[module_count].image_size;
+    images[module_count] = (Module_Image){.nso = &nsos[module_count], .nro = NULL};
     copy_name(names[module_count], name);
-    if (i == 1) has_main = true;
+    if (i == MODULE_INDEX_MAIN) has_main = true;
     module_count++;
   }
   if (!has_main) {
@@ -207,10 +262,10 @@ Error process_bootstrap(const Process_Bootstrap_Params *params, Process *out) {
   uint64_t cursor = out->address_space.code.base;
   for (uint32_t m = 0; m < module_count; m++) {
     Process_Module *module = &out->modules[m];
-    describe_module(&nsos[m], names[m], cursor, module);
+    describe_module(&images[m], names[m], cursor, module);
     err = map_fresh_rw(params->vmm, params->pages, &mapped, cursor, module->image_size);
     if (!error_is_ok(err)) goto fail;
-    err = load_module_image(params->vmm, params->scratch, scratch_mark, &nsos[m], module);
+    err = load_module_image(params->vmm, params->scratch, scratch_mark, &images[m], module);
     if (!error_is_ok(err)) goto fail;
     cursor += module->image_size;
     out->module_count++;
@@ -219,9 +274,9 @@ Error process_bootstrap(const Process_Bootstrap_Params *params, Process *out) {
              (unsigned long long)(module->image_size / 1024));
   }
   out->code_bytes_mapped = code_size;
-  /* rtld is index 0 when present (load order is fixed). Enter at its
-   * .text, not the image base: nso_open allows a page-aligned non-zero
-   * .text offset, and the image base is RW there. */
+  /* rtld is index 0 when present (load order is fixed); an NRO is the
+   * only module. Enter at its .text, not the image base: nso_open allows
+   * a page-aligned non-zero .text offset, and the image base is RW there. */
   out->entry_point = out->modules[0].text.base;
 
   /* Step 4a: main-thread stack behind a guard page. */
