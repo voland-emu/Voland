@@ -80,6 +80,10 @@ typedef enum A64_Mem_Kind {
 #define A64_VEC_RN 0x02u
 #define A64_VEC_RM 0x04u
 #define A64_VEC_RA 0x08u
+/* With A64_VEC_RD: the field starts a list of mem_count consecutive V
+ * registers, Vt to Vt + mem_count - 1, wrapping from V31 to V0 (the
+ * structure loads and stores, SIMD-3). */
+#define A64_VEC_LIST 0x10u
 
 /* Registers written without a record field. */
 #define A64_IMPLICIT_X30 0x01u   /* BL, BLR: the link register */
@@ -102,8 +106,13 @@ typedef struct A64_Op_Info {
   uint8_t flags_read;        /* A64_FLAG_* */
   uint8_t flags_written;     /* A64_FLAG_* */
   uint8_t mem_kind;          /* A64_Mem_Kind */
-  uint8_t mem_bytes;         /* bytes per element (16 for a Q register) */
-  uint8_t mem_count;         /* 1, or 2 for load/store pair */
+  uint8_t mem_bytes;         /* bytes per element (16 for a Q register); for the
+                              * structure loads and stores, bytes per register
+                              * (multiple structures) or per lane (single
+                              * structure, replicate) */
+  uint8_t mem_count;         /* 1, or 2 for load/store pair; for the structure
+                              * loads and stores, the registers in the list (1-4).
+                              * mem_bytes * mem_count is the whole transfer */
   uint8_t fp_mode_dependent; /* result depends on FPCR's RMode, FZ or DN (J4.5) */
   uint8_t jit_tier;          /* 0 = interpreter only; 1 = translated by tier 1; ... (J4.6) */
   uint8_t vec_reads;         /* A64_VEC_* of the fields read */
@@ -258,6 +267,28 @@ typedef struct A64_Op_Info {
 #define A64_AUX_EXCL_ORDERED_MASK 0x1u
 #define A64_AUX_LDEXCL(exclusive, ordered) \
   ((uint32_t)(exclusive) | ((uint32_t)(ordered) << A64_AUX_EXCL_ORDERED_POS))
+
+/* VEC_LDST_MULTI, VEC_LDST_LANE and VEC_LD_REPL (SIMD-3): the structure
+ * loads and stores LD1-LD4, ST1-ST4 and LD1R-LD4R.
+ * [1:0] lane size, log2 bytes; [3:2] addressing mode (A64_VSTRUCT_MODE_*);
+ * [6:4] structure elements (1-4: interleave factor; LD1 of four registers
+ *       is 1, LD4 is 4); [10:7] lane index (VEC_LDST_LANE).
+ * Fields: rd = Vt (the list's first register), rn = Rn (31 = SP), rm = Rm
+ * (post-index by register), imm = the post-index immediate (the transfer
+ * size). The list is mem_count registers (A64_VEC_LIST). */
+#define A64_AUX_VSTRUCT_SIZE_MASK 0x3u
+#define A64_AUX_VSTRUCT_MODE_POS 2u
+#define A64_AUX_VSTRUCT_MODE_MASK 0x3u
+#define A64_AUX_VSTRUCT_SELEM_POS 4u
+#define A64_AUX_VSTRUCT_SELEM_MASK 0x7u
+#define A64_AUX_VSTRUCT_INDEX_POS 7u
+#define A64_AUX_VSTRUCT_INDEX_MASK 0xFu
+#define A64_VSTRUCT_MODE_NONE 0u      /* [Xn|SP] */
+#define A64_VSTRUCT_MODE_POST_IMM 1u  /* [Xn|SP], #transfer size: base += imm after */
+#define A64_VSTRUCT_MODE_POST_REG 2u  /* [Xn|SP], Xm: base += Xm after */
+#define A64_AUX_VSTRUCT(size, mode, selem, index) \
+  ((uint32_t)(size) | ((uint32_t)(mode) << A64_AUX_VSTRUCT_MODE_POS) | \
+   ((uint32_t)(selem) << A64_AUX_VSTRUCT_SELEM_POS) | ((uint32_t)(index) << A64_AUX_VSTRUCT_INDEX_POS))
 
 /* Extend options shared by ADDSUB_EXT and register-offset accesses. */
 #define A64_EXTEND_UXTB 0u

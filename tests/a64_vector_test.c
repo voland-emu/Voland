@@ -25,8 +25,8 @@
 #define VECTOR_PC (HARNESS_CODE_BASE + 0x100)
 
 #define VECTOR_MAX_REGS 6u
-#define VECTOR_MAX_MEM 4u
-#define VECTOR_MAX_VECS 3u
+#define VECTOR_MAX_MEM 8u /* 64 bytes: an LD4/ST4 of four Q registers */
+#define VECTOR_MAX_VECS 4u /* a four-register list */
 
 typedef struct Reg_Value {
   uint8_t index;
