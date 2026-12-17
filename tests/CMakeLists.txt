@@ -34,7 +34,7 @@ target_include_directories(loader_fixtures PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 # NSO fixtures compress segments with the vendored LZ4 (core/third_party).
 target_link_libraries(loader_fixtures PRIVATE switch_core)
 
-foreach(loader_test byte_source_test exefs_test romfs_test npdm_test nca_parse_test nso_test loader_smoke)
+foreach(loader_test byte_source_test exefs_test romfs_test npdm_test nca_parse_test nso_test nro_test loader_smoke)
   add_executable(${loader_test} ${loader_test}.c)
   target_link_libraries(${loader_test} PRIVATE switch_core loader_fixtures)
   add_test(NAME ${loader_test} COMMAND ${loader_test})

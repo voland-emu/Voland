@@ -185,6 +185,56 @@ typedef struct Fixture_NSO_Params {
 void fixture_build_nso(const Fixture_NSO_Params *params, Fixture_Buffer *out);
 
 /* ------------------------------------------------------------------ */
+/* NRO (homebrew).                                                     */
+/* ------------------------------------------------------------------ */
+
+typedef struct Fixture_NRO_Segment {
+  const void *data;
+  uint32_t size;
+  uint32_t offset; /* memory offset == file offset */
+} Fixture_NRO_Segment;
+
+typedef struct Fixture_NRO_Params {
+  Fixture_NRO_Segment text, rodata, data;
+  uint32_t bss_size;
+  const uint8_t *module_id; /* 0x20 bytes, or NULL for zeros */
+  uint32_t mod0_offset;
+  uint32_t version;         /* 0 for a valid image */
+  uint32_t size_override;   /* 0: header `size` = end of .data */
+  /* Assets: written at `size` when with_assets. */
+  bool with_assets;
+  uint32_t assets_version;  /* 0 for a valid header */
+  const void *icon;
+  uint32_t icon_size;
+  const void *nacp;
+  uint32_t nacp_size;
+  const void *romfs;
+  uint32_t romfs_size;
+} Fixture_NRO_Params;
+
+#define FIXTURE_NRO_HEADER_SIZE 0x80u
+#define FIXTURE_NRO_OFFSET_MOD0 0x04u
+#define FIXTURE_NRO_OFFSET_MAGIC 0x10u
+#define FIXTURE_NRO_OFFSET_VERSION 0x14u
+#define FIXTURE_NRO_OFFSET_SIZE 0x18u
+#define FIXTURE_NRO_OFFSET_TEXT 0x20u
+#define FIXTURE_NRO_OFFSET_RODATA 0x28u
+#define FIXTURE_NRO_OFFSET_DATA 0x30u
+#define FIXTURE_NRO_OFFSET_BSS_SIZE 0x38u
+#define FIXTURE_NRO_OFFSET_MODULE_ID 0x40u
+#define FIXTURE_NRO_ASSETS_HEADER_SIZE 0x38u
+#define FIXTURE_NRO_ASSETS_OFFSET_VERSION 0x04u
+#define FIXTURE_NRO_ASSETS_OFFSET_ICON 0x08u
+#define FIXTURE_NRO_ASSETS_OFFSET_NACP 0x18u
+#define FIXTURE_NRO_ASSETS_OFFSET_ROMFS 0x28u
+
+/* Builds the image (segments at their offsets, zero gaps), then writes the
+ * header fields at 0x04 and 0x10..0x80 over .text's first bytes, leaving
+ * bytes 0x00..0x03 (the first instruction) as .text supplied them. Assets
+ * (header, icon, nacp, romfs) are appended at the header's `size`. */
+void fixture_build_nro(const Fixture_NRO_Params *params, Fixture_Buffer *out);
+
+/* ------------------------------------------------------------------ */
 /* NCA (plaintext).                                                    */
 /* ------------------------------------------------------------------ */
 
