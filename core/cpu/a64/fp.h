@@ -136,4 +136,45 @@ uint32_t a64_fixed_to_fp32(uint64_t value, uint32_t fbits, uint32_t int_bits, bo
 uint64_t a64_fixed_to_fp64(uint64_t value, uint32_t fbits, uint32_t int_bits, bool is_unsigned,
                            A64_FP_Env *env);
 
+/* Advanced SIMD (SIMD-2). */
+
+/* FPMulX (FMULX): FPMul, except that 0 * infinity is 2.0 with the sign of
+ * the product, and not an invalid operation. */
+uint32_t a64_fp32_mulx(uint32_t a, uint32_t b, A64_FP_Env *env);
+uint64_t a64_fp64_mulx(uint64_t a, uint64_t b, A64_FP_Env *env);
+
+/* FPRecipStepFused (FRECPS): 2 - a*b; FPRSqrtStepFused (FRSQRTS):
+ * (3 - a*b) / 2; each fused, rounded once. a is negated before NaN
+ * processing, so a NaN in a returns with its sign inverted. 0 * infinity
+ * gives +2.0 and +1.5. */
+uint32_t a64_fp32_recip_step(uint32_t a, uint32_t b, A64_FP_Env *env);
+uint64_t a64_fp64_recip_step(uint64_t a, uint64_t b, A64_FP_Env *env);
+uint32_t a64_fp32_rsqrt_step(uint32_t a, uint32_t b, A64_FP_Env *env);
+uint64_t a64_fp64_rsqrt_step(uint64_t a, uint64_t b, A64_FP_Env *env);
+
+/* FPRecipEstimate (FRECPE) and FPRSqrtEstimate (FRSQRTE): 8-bit estimates
+ * from Arm's RecipEstimate and RecipSqrtEstimate. FRECPE of a value whose
+ * reciprocal overflows gives infinity or the largest finite value by the
+ * rounding mode (OFC, IXC); under FZ a reciprocal that would be a denormal
+ * is flushed to zero (UFC). FRSQRTE of a negative value is invalid. */
+uint32_t a64_fp32_recip_estimate(uint32_t a, A64_FP_Env *env);
+uint64_t a64_fp64_recip_estimate(uint64_t a, A64_FP_Env *env);
+uint32_t a64_fp32_rsqrt_estimate(uint32_t a, A64_FP_Env *env);
+uint64_t a64_fp64_rsqrt_estimate(uint64_t a, A64_FP_Env *env);
+
+/* FPRecpX (FRECPX): the exponent field inverted, the fraction zero; a zero
+ * or denormal gives the largest finite exponent. */
+uint32_t a64_fp32_recpx(uint32_t a, A64_FP_Env *env);
+uint64_t a64_fp64_recpx(uint64_t a, A64_FP_Env *env);
+
+/* FPConvert from double to single, rounding to odd (FCVTXN): truncate,
+ * and set the lowest bit if anything was discarded. An overflow gives the
+ * largest finite value. */
+uint32_t a64_fp64_to_fp32_round_odd(uint64_t a, A64_FP_Env *env);
+
+/* UnsignedRecipEstimate (URECPE) and UnsignedRSqrtEstimate (URSQRTE) of a
+ * 32-bit fixed-point value with the binary point above bit 31. */
+uint32_t a64_unsigned_recip_estimate(uint32_t a);
+uint32_t a64_unsigned_rsqrt_estimate(uint32_t a);
+
 #endif /* SWITCH_CPU_A64_FP_H */

@@ -539,6 +539,121 @@ static void run_fcvt_half(unsigned mode, uint32_t iterations) {
 #define HALF_CHECKED 0
 #endif
 
+/* ------------------------------------------------------------------ */
+/* SIMD-2: FMULX, FRECPS, FRSQRTS and FCVTXN.                          */
+/* ------------------------------------------------------------------ */
+
+typedef enum Step_Op { STEP_MULX, STEP_RECPS, STEP_RSQRTS, STEP_OP_COUNT } Step_Op;
+static const char *const STEP_NAMES[STEP_OP_COUNT] = {"fmulx", "frecps", "frsqrts"};
+
+/* On operands that are neither NaN nor 0 * infinity: FMULX is a plain
+ * product; FRECPS is fma(-a, b, 2); FRSQRTS is (3 - a*b) / 2, which the host
+ * computes in one rounding as fma(-a, b / 2, 1.5) whenever halving b is
+ * exact (b normal and not the smallest normal). */
+static bool step_host(bool dbl, Step_Op op, uint64_t a, uint64_t b, uint64_t *out) {
+  const Format *f = dbl ? &F64 : &F32;
+  if (is_nan(f, a) || is_nan(f, b)) return false;
+  const bool inf_a = exp_of(f, a) == exp_max(f), inf_b = exp_of(f, b) == exp_max(f);
+  const uint64_t magnitude_mask = ((uint64_t)1 << (f->frac_bits + f->exp_bits)) - 1u;
+  const bool zero_a = (a & magnitude_mask) == 0, zero_b = (b & magnitude_mask) == 0;
+  if ((inf_a && zero_b) || (zero_a && inf_b)) return false;
+  if (op == STEP_RSQRTS && exp_of(f, b) <= 1u) return false;
+  if (dbl) {
+    volatile double x, y, r;
+    memcpy((double *)&x, &a, 8);
+    memcpy((double *)&y, &b, 8);
+    switch (op) {
+      case STEP_MULX: r = x * y; break;
+      case STEP_RECPS: r = fma(-x, y, 2.0); break;
+      default: r = fma(-x, y / 2.0, 1.5); break;
+    }
+    const double fr = r;
+    memcpy(out, &fr, 8);
+  } else {
+    volatile float x, y, r;
+    uint32_t ua = (uint32_t)a, ub = (uint32_t)b, ur;
+    memcpy((float *)&x, &ua, 4);
+    memcpy((float *)&y, &ub, 4);
+    switch (op) {
+      case STEP_MULX: r = x * y; break;
+      case STEP_RECPS: r = fmaf(-x, y, 2.0f); break;
+      default: r = fmaf(-x, y / 2.0f, 1.5f); break;
+    }
+    const float fr = r;
+    memcpy(&ur, &fr, 4);
+    *out = ur;
+  }
+  return true;
+}
+
+static uint64_t step_lib(bool dbl, Step_Op op, uint64_t a, uint64_t b, A64_FP_Env *env) {
+  if (dbl) {
+    switch (op) {
+      case STEP_MULX: return a64_fp64_mulx(a, b, env);
+      case STEP_RECPS: return a64_fp64_recip_step(a, b, env);
+      default: return a64_fp64_rsqrt_step(a, b, env);
+    }
+  }
+  switch (op) {
+    case STEP_MULX: return a64_fp32_mulx((uint32_t)a, (uint32_t)b, env);
+    case STEP_RECPS: return a64_fp32_recip_step((uint32_t)a, (uint32_t)b, env);
+    default: return a64_fp32_rsqrt_step((uint32_t)a, (uint32_t)b, env);
+  }
+}
+
+static void run_steps(bool dbl, Step_Op op, unsigned mode, uint32_t iterations) {
+  const Format *f = dbl ? &F64 : &F32;
+  const uint64_t min_normal_magnitude = make(f, 0, 1, 0);
+  const uint64_t magnitude_mask = ((uint64_t)1 << (f->frac_bits + f->exp_bits)) - 1u;
+  const uint64_t one = make(f, 0, exp_max(f) / 2u, 0);
+  for (uint32_t i = 0; i < iterations; i++) {
+    uint64_t a = gen(f, 0), b = gen(f, a);
+    if (op != STEP_MULX && (rng() & 1u)) {
+      /* Products near 2 or 3, for cancellation: b near 1/a's neighbourhood. */
+      a = gen(f, one);
+      b = gen(f, one);
+    }
+    feclearexcept(FE_ALL_EXCEPT);
+    fesetround(HOST_MODES[mode]);
+    uint64_t want;
+    const bool comparable = step_host(dbl, op, a, b, &want);
+    const uint32_t want_flags = host_flags();
+    fesetround(FE_TONEAREST);
+    if (!comparable) continue;
+    A64_FP_Env env = {ARM_MODES[mode] << A64_FPCR_RMODE_SHIFT, 0};
+    const uint64_t got = step_lib(dbl, op, a, b, &env);
+    uint32_t mask = A64_FPSR_IOC | A64_FPSR_DZC | A64_FPSR_OFC | A64_FPSR_UFC | A64_FPSR_IXC;
+    if ((want & magnitude_mask) == min_normal_magnitude) mask &= ~A64_FPSR_UFC;
+    const bool ok = got == want && (env.flags & mask) == (want_flags & mask);
+    if (!ok) report(STEP_NAMES[op], mode, a, b, want, want_flags, got, env.flags);
+  }
+}
+
+/* FCVTXN rounds to odd: the host truncates (round toward zero) and the
+ * lowest bit is set when the conversion was inexact. */
+static void run_fcvtxn(uint32_t iterations) {
+  for (uint32_t i = 0; i < iterations; i++) {
+    uint64_t a = gen(&F64, 0);
+    if (rng() & 1u) a = make(&F64, rng() & 1u, 1023u - 160u + rng() % 300u, rng());
+    if (is_nan(&F64, a)) continue;
+    feclearexcept(FE_ALL_EXCEPT);
+    fesetround(FE_TOWARDZERO);
+    double d;
+    memcpy(&d, &a, 8);
+    volatile double vd = d;
+    const float r = (float)vd;
+    const uint32_t host = host_flags();
+    fesetround(FE_TONEAREST);
+    uint32_t u;
+    memcpy(&u, &r, 4);
+    if (host & A64_FPSR_IXC) u |= 1u;
+    A64_FP_Env env = {0, 0};
+    const uint32_t got = a64_fp64_to_fp32_round_odd(a, &env);
+    const uint32_t mask = A64_FPSR_IOC | A64_FPSR_OFC | A64_FPSR_IXC;
+    if (got != u || (env.flags & mask) != (host & mask)) report("fcvtxn", 0, a, 0, u, host, got, env.flags);
+  }
+}
+
 int main(int argc, char **argv) {
   uint64_t seed = DEFAULT_SEED;
   uint32_t iterations = DEFAULT_ITERATIONS;
@@ -559,10 +674,14 @@ int main(int argc, char **argv) {
       run_from_fixed(dbl != 0, mode, iterations);
     }
     run_fcvt_sd(mode, iterations);
+    for (int dbl = 0; dbl < 2; dbl++) {
+      for (int op = 0; op < STEP_OP_COUNT; op++) run_steps(dbl != 0, (Step_Op)op, mode, iterations);
+    }
 #if HALF_CHECKED
     run_fcvt_half(mode, iterations);
 #endif
   }
+  run_fcvtxn(iterations);
   if (failures != 0) {
     fprintf(stderr, "[" CHECK_NAME "] FAIL: %llu mismatches\n", failures);
     return 1;
