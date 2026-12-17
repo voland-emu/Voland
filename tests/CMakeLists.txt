@@ -124,7 +124,10 @@ add_executable(svc_thread_test svc_thread_test.c)
 target_link_libraries(svc_thread_test PRIVATE switch_core loader_fixtures)
 add_test(NAME svc_thread_test COMMAND svc_thread_test)
 
-# The event pool (event.h, v3.50).
+# The sync SVCs (svc_sync.h, v3.50) and the event pool (event.h).
+add_executable(svc_sync_test svc_sync_test.c)
+target_link_libraries(svc_sync_test PRIVATE switch_core loader_fixtures)
+add_test(NAME svc_sync_test COMMAND svc_sync_test)
 add_executable(event_test event_test.c)
 target_link_libraries(event_test PRIVATE switch_core)
 add_test(NAME event_test COMMAND event_test)
