@@ -1,7 +1,7 @@
 # Loads and stores (Arm ARM: "Loads and Stores"), general-purpose registers.
-# FP/SIMD transfers are not decoded yet (a Phase 2 follow-up item): they fall
-# through to the undefined-instruction exit, as do the ARMv8.1 LSE atomics and
-# LORegion accesses, which the Cortex-A57 does not implement (WASM_JIT.md J1).
+# SIMD&FP transfers are in 41_vldst.forms and 72_vstruct.forms. The ARMv8.1 LSE
+# atomics and LORegion accesses fall through to the undefined-instruction exit:
+# the Cortex-A57 does not implement them (WASM_JIT.md J1).
 #
 # Record layout: rd = Rt, rn = Rn (31 = SP), rm = Rm (register offset),
 # ra = Rt2 (pairs), imm = the byte offset (already scaled), aux = A64_AUX_LDST.
@@ -25,6 +25,23 @@ form {ACC}_UNSC
   vary ACC @ACC
   family LDST_SINGLE
   enc $size:2 111 0 00 $opc:2 0 imm9:9 00 Rn:5 Rt:5
+  rd Rt
+  rn Rn
+  imm A64_SEXT(imm9, 9)
+  aux A64_AUX_LDST($sx, A64_LS_MODE_OFFSET, 0, 0)
+  datasize $dsz
+  reads $tr rn:sp
+  writes $tw
+  mem $mem $bytes
+
+# Unprivileged (LDTR/STTR family): at EL0, where Horizon titles run, the
+# access is checked with EL0 permissions exactly as an LDUR/STUR is, so the
+# form executes as the unscaled offset mode. size=11 opc=10 (no PRFM form)
+# is unallocated.
+form {ACC}_UNPRIV
+  vary ACC @ACC
+  family LDST_SINGLE
+  enc $size:2 111 0 00 $opc:2 0 imm9:9 10 Rn:5 Rt:5
   rd Rt
   rn Rn
   imm A64_SEXT(imm9, 9)
