@@ -1154,12 +1154,159 @@ static uint64_t shift_by_register(uint64_t value, uint64_t count_lane, uint32_t 
 
 static inline uint64_t all_ones_if(bool condition) { return condition ? ~(uint64_t)0 : 0; }
 
+/* ---- Saturation (SIMD-4). A clamp sets FPSR.QC; nothing clears it. ---- */
+
+#define POLY_BYTE_BITS 8u
+
+static inline void set_qc(InterpreterState *s) { s->fpsr |= A64_FPSR_QC; }
+static inline int64_t signed_max(uint32_t bits) { return (int64_t)(lane_mask(bits) >> 1); }
+static inline int64_t signed_min(uint32_t bits) { return -signed_max(bits) - 1; }
+
+/* An exact signed value into a signed lane of `bits` (bits < 64 or a value
+ * already in range). */
+static uint64_t sat_signed(InterpreterState *s, int64_t value, uint32_t bits) {
+  if (value > signed_max(bits)) { set_qc(s); return (uint64_t)signed_max(bits); }
+  if (value < signed_min(bits)) { set_qc(s); return (uint64_t)signed_min(bits); }
+  return (uint64_t)value;
+}
+
+/* An exact signed value into an unsigned lane of `bits` < 64. */
+static uint64_t sat_unsigned_from_signed(InterpreterState *s, int64_t value, uint32_t bits) {
+  if (value < 0) { set_qc(s); return 0; }
+  if ((uint64_t)value > lane_mask(bits)) { set_qc(s); return lane_mask(bits); }
+  return (uint64_t)value;
+}
+
+/* An unsigned value into an unsigned lane of `bits`. */
+static uint64_t sat_unsigned(InterpreterState *s, uint64_t value, uint32_t bits) {
+  if (value > lane_mask(bits)) { set_qc(s); return lane_mask(bits); }
+  return value;
+}
+
+static inline uint64_t ext_lane(uint64_t value, uint32_t bits, bool is_signed) {
+  return is_signed ? (uint64_t)lane_signed(value, bits) : value & lane_mask(bits);
+}
+
+/* SQADD, UQADD. Below 64 bits the sum is exact in int64. */
+static uint64_t sat_add(InterpreterState *s, uint64_t x, uint64_t y, uint32_t bits, bool is_signed) {
+  if (bits < BITS_64) {
+    const int64_t sum = (int64_t)ext_lane(x, bits, is_signed) + (int64_t)ext_lane(y, bits, is_signed);
+    return is_signed ? sat_signed(s, sum, bits) : sat_unsigned_from_signed(s, sum, bits);
+  }
+  const uint64_t r = x + y;
+  if (is_signed) {
+    if (((x ^ r) & (y ^ r)) >> (BITS_64 - 1u)) { set_qc(s); return (uint64_t)((x >> (BITS_64 - 1u)) ? INT64_MIN : INT64_MAX); }
+    return r;
+  }
+  if (r < x) { set_qc(s); return UINT64_MAX; }
+  return r;
+}
+
+/* SQSUB, UQSUB. */
+static uint64_t sat_sub(InterpreterState *s, uint64_t x, uint64_t y, uint32_t bits, bool is_signed) {
+  if (bits < BITS_64) {
+    const int64_t diff = (int64_t)ext_lane(x, bits, is_signed) - (int64_t)ext_lane(y, bits, is_signed);
+    return is_signed ? sat_signed(s, diff, bits) : sat_unsigned_from_signed(s, diff, bits);
+  }
+  const uint64_t r = x - y;
+  if (is_signed) {
+    if (((x ^ y) & (x ^ r)) >> (BITS_64 - 1u)) { set_qc(s); return (uint64_t)((x >> (BITS_64 - 1u)) ? INT64_MIN : INT64_MAX); }
+    return r;
+  }
+  if (x < y) { set_qc(s); return 0; }
+  return r;
+}
+
+/* SUQADD: a signed accumulator plus an unsigned operand, saturated signed. */
+static uint64_t sat_add_signed_unsigned(InterpreterState *s, uint64_t acc, uint64_t operand, uint32_t bits) {
+  if (bits < BITS_64) return sat_signed(s, lane_signed(acc, bits) + (int64_t)(operand & lane_mask(bits)), bits);
+  if (operand <= (uint64_t)INT64_MAX) return sat_add(s, acc, operand, bits, true);
+  /* operand >= 2^63: the exact sum is >= 0 when acc < 0, and too big otherwise. */
+  const uint64_t sum = acc + operand;
+  if ((int64_t)acc >= 0 || sum > (uint64_t)INT64_MAX) { set_qc(s); return (uint64_t)INT64_MAX; }
+  return sum;
+}
+
+/* USQADD: an unsigned accumulator plus a signed operand, saturated unsigned. */
+static uint64_t sat_add_unsigned_signed(InterpreterState *s, uint64_t acc, uint64_t operand, uint32_t bits) {
+  if (bits < BITS_64) return sat_unsigned_from_signed(s, (int64_t)(acc & lane_mask(bits)) + lane_signed(operand, bits), bits);
+  if ((int64_t)operand >= 0) return sat_add(s, acc, operand, bits, false);
+  const uint64_t magnitude = (uint64_t)0 - operand;
+  if (acc < magnitude) { set_qc(s); return 0; }
+  return acc - magnitude;
+}
+
+/* SQABS, SQNEG: only the most negative value saturates. */
+static uint64_t sat_abs_neg(InterpreterState *s, uint64_t x, uint32_t bits, bool negate) {
+  const int64_t v = lane_signed(x, bits);
+  if (v == signed_min(bits)) { set_qc(s); return (uint64_t)signed_max(bits); }
+  return (negate || v < 0) ? (uint64_t)0 - (uint64_t)v : (uint64_t)v;
+}
+
+/* SQSHL, UQSHL, SQSHLU by a left shift of any size: the source is signed
+ * unless src_unsigned, the destination unsigned when dst_unsigned. */
+static uint64_t sat_shift_left(InterpreterState *s, uint64_t x, uint32_t shift, uint32_t bits, bool src_signed,
+                               bool dst_signed) {
+  if (src_signed) {
+    const int64_t v = lane_signed(x, bits);
+    if (v == 0) return 0;
+    if (!dst_signed && v < 0) { set_qc(s); return 0; }
+    if (dst_signed) {
+      const uint64_t r = shift >= bits ? 0 : ((uint64_t)v << shift) & lane_mask(bits);
+      if (shift < bits && asr64(lane_signed(r, bits), shift) == v) return r;
+      set_qc(s);
+      return (uint64_t)(v < 0 ? signed_min(bits) : signed_max(bits));
+    }
+    x = (uint64_t)v; /* non-negative: continue as unsigned */
+  }
+  const uint64_t u = x & lane_mask(bits);
+  if (u == 0) return 0;
+  const uint64_t r = shift >= bits ? 0 : (u << shift) & lane_mask(bits);
+  if (shift < bits && (r >> shift) == u) return r;
+  set_qc(s);
+  return lane_mask(bits);
+}
+
+/* SQSHL, UQSHL, SQRSHL, UQRSHL (register): left by a positive count,
+ * saturating; right by a negative one, optionally rounding. */
+static uint64_t sat_shift_by_register(InterpreterState *s, uint64_t x, uint64_t count_lane, uint32_t bits,
+                                      bool is_signed, bool round) {
+  const int32_t count = (int8_t)(count_lane & VEC_SHIFT_BYTE_MASK);
+  if (count >= 0) return sat_shift_left(s, x, (uint32_t)count, bits, is_signed, is_signed);
+  return shift_right(x, (uint32_t)-count, bits, is_signed, round);
+}
+
+/* SQDMULH, SQRDMULH on H or S lanes: (2 * x * y [+ 2^(bits-1)]) >> bits.
+ * Only min * min saturates. */
+static uint64_t sat_doubling_mul_high(InterpreterState *s, uint64_t x, uint64_t y, uint32_t bits, bool round) {
+  const int64_t a = lane_signed(x, bits), b = lane_signed(y, bits);
+  if (a == signed_min(bits) && b == signed_min(bits)) { set_qc(s); return (uint64_t)signed_max(bits); }
+  const int64_t doubled = 2 * a * b + (round ? (int64_t)1 << (bits - 1u) : 0);
+  return (uint64_t)asr64(doubled, bits);
+}
+
+/* SQDMULL: 2 * x * y into a lane twice as wide. Only min * min saturates. */
+static uint64_t sat_doubling_mul_long(InterpreterState *s, uint64_t x, uint64_t y, uint32_t bits) {
+  const int64_t a = lane_signed(x, bits), b = lane_signed(y, bits);
+  if (a == signed_min(bits) && b == signed_min(bits)) { set_qc(s); return (uint64_t)signed_max(2u * bits); }
+  return (uint64_t)(2 * a * b);
+}
+
+/* Carry-less product of two bytes (PMUL keeps 8 bits, PMULL 16). */
+static uint64_t poly_mul8(uint64_t x, uint64_t y) {
+  uint64_t result = 0;
+  for (uint32_t bit = 0; bit < POLY_BYTE_BITS; bit++) {
+    if ((y >> bit) & 1u) result ^= (x & 0xFFu) << bit;
+  }
+  return result;
+}
+
 static void write_vec_result(InterpreterState *s, uint8_t field, const uint8_t *result, uint32_t datasize) {
   memset(s->v[field], 0, VEC_BYTES); /* a 64-bit operation zeros bits 127:64 */
   memcpy(s->v[field], result, datasize / BITS_PER_BYTE);
 }
 
-static uint64_t vec3_lane(uint32_t op, uint64_t x, uint64_t y, uint64_t acc, uint32_t bits) {
+static uint64_t vec3_lane(InterpreterState *s, uint32_t op, uint64_t x, uint64_t y, uint64_t acc, uint32_t bits) {
   const int64_t sx = lane_signed(x, bits), sy = lane_signed(y, bits);
   const uint64_t ux = x & lane_mask(bits), uy = y & lane_mask(bits);
   /* Halving, absolute-difference, min/max and multiply forms have no 64-bit
@@ -1199,6 +1346,17 @@ static uint64_t vec3_lane(uint32_t op, uint64_t x, uint64_t y, uint64_t acc, uin
     case A64_VEC3_MLA: return acc + x * y;
     case A64_VEC3_MLS: return acc - x * y;
     case A64_VEC3_MUL: return x * y;
+    case A64_VEC3_SQADD: return sat_add(s, x, y, bits, true);
+    case A64_VEC3_UQADD: return sat_add(s, x, y, bits, false);
+    case A64_VEC3_SQSUB: return sat_sub(s, x, y, bits, true);
+    case A64_VEC3_UQSUB: return sat_sub(s, x, y, bits, false);
+    case A64_VEC3_SQSHL: return sat_shift_by_register(s, x, y, bits, true, false);
+    case A64_VEC3_UQSHL: return sat_shift_by_register(s, x, y, bits, false, false);
+    case A64_VEC3_SQRSHL: return sat_shift_by_register(s, x, y, bits, true, true);
+    case A64_VEC3_UQRSHL: return sat_shift_by_register(s, x, y, bits, false, true);
+    case A64_VEC3_SQDMULH: return sat_doubling_mul_high(s, x, y, bits, false);
+    case A64_VEC3_SQRDMULH: return sat_doubling_mul_high(s, x, y, bits, true);
+    case A64_VEC3_PMUL: return poly_mul8(x, y);
     default: SWITCH_ASSERT(false, "vec3_lane: operation"); return 0;
   }
 }
@@ -1227,7 +1385,7 @@ static Outcome exec_vec_arith3(InterpreterState *s, const A64_Insn *insn, const 
       x = lane_get(n, lane_bytes, i);
       y = lane_get(m, lane_bytes, i);
     }
-    lane_set(r, lane_bytes, i, vec3_lane(op, x, y, lane_get(d, lane_bytes, i), bits));
+    lane_set(r, lane_bytes, i, vec3_lane(s, op, x, y, lane_get(d, lane_bytes, i), bits));
   }
   write_vec_result(s, insn->rd, r, info->datasize);
   return retire_sequential(s);
@@ -1301,21 +1459,71 @@ static void write_narrowed(InterpreterState *s, uint8_t field, const uint8_t *ha
   memcpy(s->v[field], r, VEC_BYTES);
 }
 
+/* XTN and the saturating narrows: lanes twice as wide become lanes of
+ * `bits`. Vector forms fill a half register (write_narrowed); scalar forms
+ * one lane, zeroing the rest. */
+static uint64_t narrow_lane(InterpreterState *s, uint32_t op, uint64_t wide, uint32_t bits) {
+  switch (op) {
+    case A64_VEC2_SQXTN: return sat_signed(s, lane_signed(wide, 2u * bits), bits);
+    case A64_VEC2_SQXTUN: return sat_unsigned_from_signed(s, lane_signed(wide, 2u * bits), bits);
+    case A64_VEC2_UQXTN: return sat_unsigned(s, wide & lane_mask(2u * bits), bits);
+    default: return wide; /* XTN */
+  }
+}
+
+static Outcome write_narrow_result(InterpreterState *s, const A64_Insn *insn, const A64_Op_Info *info,
+                                   const uint8_t *half, bool scalar, bool upper) {
+  if (scalar) {
+    write_vec_result(s, insn->rd, half, info->datasize);
+  } else {
+    write_narrowed(s, insn->rd, half, upper);
+  }
+  return retire_sequential(s);
+}
+
 static Outcome exec_vec_arith1(InterpreterState *s, const A64_Insn *insn, const A64_Op_Info *info) {
   const uint32_t lane_bytes = vec_lane_bytes(insn->aux), bits = lane_bytes * BITS_PER_BYTE;
   const uint32_t total = info->datasize / BITS_PER_BYTE, op = vec_op(insn->aux);
-  uint8_t n[VEC_BYTES], r[VEC_BYTES] = {0};
+  const bool scalar = info->family == A64_FAMILY_VEC_ARITH1_SCALAR;
+  const bool upper = (insn->aux >> A64_AUX_VEC_UPPER_MISC_POS) & 1u;
+  uint8_t n[VEC_BYTES], d[VEC_BYTES], r[VEC_BYTES] = {0};
   memcpy(n, s->v[insn->rn], VEC_BYTES);
+  memcpy(d, s->v[insn->rd], VEC_BYTES);
   switch (op) {
     case A64_VEC2_REV16: reverse_lanes(r, n, lane_bytes, VEC_REV16_BYTES, total); break;
     case A64_VEC2_REV32: reverse_lanes(r, n, lane_bytes, VEC_REV32_BYTES, total); break;
     case A64_VEC2_REV64: reverse_lanes(r, n, lane_bytes, VEC_REV64_BYTES, total); break;
-    case A64_VEC2_XTN: {
-      uint8_t half[VEC_HALF_BYTES];
-      for (uint32_t i = 0; i < VEC_HALF_BYTES / lane_bytes; i++) {
-        lane_set(half, lane_bytes, i, lane_get(n, 2u * lane_bytes, i));
+    case A64_VEC2_XTN:
+    case A64_VEC2_SQXTN:
+    case A64_VEC2_UQXTN:
+    case A64_VEC2_SQXTUN: {
+      uint8_t half[VEC_HALF_BYTES] = {0};
+      const uint32_t lanes = scalar ? 1u : VEC_HALF_BYTES / lane_bytes;
+      for (uint32_t i = 0; i < lanes; i++) {
+        lane_set(half, lane_bytes, i, narrow_lane(s, op, lane_get(n, 2u * lane_bytes, i), bits));
       }
-      write_narrowed(s, insn->rd, half, (insn->aux >> A64_AUX_VEC_UPPER_MISC_POS) & 1u);
+      return write_narrow_result(s, insn, info, half, scalar, upper);
+    }
+    case A64_VEC2_SADDLP:
+    case A64_VEC2_UADDLP:
+    case A64_VEC2_SADALP:
+    case A64_VEC2_UADALP: { /* adjacent pairs, widened and summed (into Vd) */
+      const bool is_signed = op == A64_VEC2_SADDLP || op == A64_VEC2_SADALP;
+      const bool accumulate = op == A64_VEC2_SADALP || op == A64_VEC2_UADALP;
+      for (uint32_t i = 0; i < total / (2u * lane_bytes); i++) {
+        uint64_t sum = ext_lane(lane_get(n, lane_bytes, 2u * i), bits, is_signed) +
+                       ext_lane(lane_get(n, lane_bytes, 2u * i + 1u), bits, is_signed);
+        if (accumulate) sum += lane_get(d, 2u * lane_bytes, i);
+        lane_set(r, 2u * lane_bytes, i, sum);
+      }
+      break;
+    }
+    case A64_VEC2_SHLL: { /* the lower (upper) half widened, shifted by the element width */
+      const uint8_t *src = n + (upper ? VEC_HALF_BYTES : 0u);
+      for (uint32_t i = 0; i < VEC_HALF_BYTES / lane_bytes; i++) {
+        lane_set(r, 2u * lane_bytes, i, lane_get(src, lane_bytes, i) << bits);
+      }
+      memcpy(s->v[insn->rd], r, VEC_BYTES);
       return retire_sequential(s);
     }
     default:
@@ -1336,6 +1544,10 @@ static Outcome exec_vec_arith1(InterpreterState *s, const A64_Insn *insn, const 
           case A64_VEC2_CMLE_ZERO: value = all_ones_if(sx <= 0); break;
           case A64_VEC2_CMLT_ZERO: value = all_ones_if(sx < 0); break;
           case A64_VEC2_ABS: value = sx < 0 ? (uint64_t)0 - x : x; break;
+          case A64_VEC2_SQABS: value = sat_abs_neg(s, x, bits, false); break;
+          case A64_VEC2_SQNEG: value = sat_abs_neg(s, x, bits, true); break;
+          case A64_VEC2_SUQADD: value = sat_add_signed_unsigned(s, lane_get(d, lane_bytes, i), x, bits); break;
+          case A64_VEC2_USQADD: value = sat_add_unsigned_signed(s, lane_get(d, lane_bytes, i), x, bits); break;
           default: value = (uint64_t)0 - x; break; /* NEG */
         }
         lane_set(r, lane_bytes, i, value);
@@ -1349,22 +1561,46 @@ static Outcome exec_vec_arith1(InterpreterState *s, const A64_Insn *insn, const 
   return retire_sequential(s);
 }
 
+static inline bool vshift_is_narrow(uint32_t op) {
+  return op == A64_VSHIFT_SHRN || op == A64_VSHIFT_RSHRN || op == A64_VSHIFT_SQSHRN || op == A64_VSHIFT_UQSHRN ||
+         op == A64_VSHIFT_SQRSHRN || op == A64_VSHIFT_UQRSHRN || op == A64_VSHIFT_SQSHRUN ||
+         op == A64_VSHIFT_SQRSHRUN;
+}
+
+/* A narrowing right shift of a lane of 2 * bits into a lane of bits. */
+static uint64_t narrow_shift_lane(InterpreterState *s, uint32_t op, uint64_t wide, uint32_t shift, uint32_t bits) {
+  const bool round = op == A64_VSHIFT_RSHRN || op == A64_VSHIFT_SQRSHRN || op == A64_VSHIFT_UQRSHRN ||
+                     op == A64_VSHIFT_SQRSHRUN;
+  switch (op) {
+    case A64_VSHIFT_SQSHRN:
+    case A64_VSHIFT_SQRSHRN:
+      return sat_signed(s, (int64_t)shift_right(wide, shift, 2u * bits, true, round), bits);
+    case A64_VSHIFT_SQSHRUN:
+    case A64_VSHIFT_SQRSHRUN:
+      return sat_unsigned_from_signed(s, (int64_t)shift_right(wide, shift, 2u * bits, true, round), bits);
+    case A64_VSHIFT_UQSHRN:
+    case A64_VSHIFT_UQRSHRN:
+      return sat_unsigned(s, shift_right(wide, shift, 2u * bits, false, round), bits);
+    default: return shift_right(wide, shift, 2u * bits, false, round); /* SHRN, RSHRN */
+  }
+}
+
 static Outcome exec_vec_shift_imm(InterpreterState *s, const A64_Insn *insn, const A64_Op_Info *info) {
   const uint32_t lane_bytes = vec_lane_bytes(insn->aux), bits = lane_bytes * BITS_PER_BYTE;
   const uint32_t op = vec_op(insn->aux);
   const uint32_t shift = (insn->aux >> A64_AUX_VEC_SHIFT_POS) & A64_AUX_VEC_SHIFT_MASK;
   const bool upper = (insn->aux >> A64_AUX_VEC_UPPER_SHIFT_POS) & 1u;
+  const bool scalar = info->family == A64_FAMILY_VEC_SHIFT_IMM_SCALAR;
   uint8_t n[VEC_BYTES], d[VEC_BYTES], r[VEC_BYTES] = {0};
   memcpy(n, s->v[insn->rn], VEC_BYTES);
   memcpy(d, s->v[insn->rd], VEC_BYTES);
-  if (op == A64_VSHIFT_SHRN || op == A64_VSHIFT_RSHRN) {
-    uint8_t half[VEC_HALF_BYTES];
-    for (uint32_t i = 0; i < VEC_HALF_BYTES / lane_bytes; i++) {
-      const uint64_t wide = lane_get(n, 2u * lane_bytes, i);
-      lane_set(half, lane_bytes, i, shift_right(wide, shift, 2u * bits, false, op == A64_VSHIFT_RSHRN));
+  if (vshift_is_narrow(op)) {
+    uint8_t half[VEC_HALF_BYTES] = {0};
+    const uint32_t lanes = scalar ? 1u : VEC_HALF_BYTES / lane_bytes;
+    for (uint32_t i = 0; i < lanes; i++) {
+      lane_set(half, lane_bytes, i, narrow_shift_lane(s, op, lane_get(n, 2u * lane_bytes, i), shift, bits));
     }
-    write_narrowed(s, insn->rd, half, upper);
-    return retire_sequential(s);
+    return write_narrow_result(s, insn, info, half, scalar, upper);
   }
   if (op == A64_VSHIFT_SSHLL || op == A64_VSHIFT_USHLL) {
     const uint8_t *src = n + (upper ? VEC_HALF_BYTES : 0u);
@@ -1399,6 +1635,9 @@ static Outcome exec_vec_shift_imm(InterpreterState *s, const A64_Insn *insn, con
         value = (acc & ~inserted) | ((x << shift) & inserted);
         break;
       }
+      case A64_VSHIFT_SQSHL: value = sat_shift_left(s, x, shift, bits, true, true); break;
+      case A64_VSHIFT_UQSHL: value = sat_shift_left(s, x, shift, bits, false, false); break;
+      case A64_VSHIFT_SQSHLU: value = sat_shift_left(s, x, shift, bits, true, false); break;
       default: value = x << shift; break; /* SHL */
     }
     lane_set(r, lane_bytes, i, value);
@@ -1524,6 +1763,161 @@ static Outcome exec_vec_imm(InterpreterState *s, const A64_Insn *insn, const A64
       default: break;
     }
     memcpy(r + offset, &value, sizeof(value));
+  }
+  write_vec_result(s, insn->rd, r, info->datasize);
+  return retire_sequential(s);
+}
+
+/* ---- Advanced SIMD integer, second part (SIMD-4) ---- */
+
+static inline bool aux_bit(uint16_t aux, uint32_t pos) { return (aux >> pos) & 1u; }
+
+/* One long (widening) lane: x and y are already extended to the wide lane
+ * (2 * bits), acc is the wide Vd lane. op is an A64_VEC3D_* code. */
+static uint64_t long_lane(InterpreterState *s, uint32_t op, uint64_t x, uint64_t y, uint64_t acc, uint32_t bits) {
+  const uint32_t wide_bits = 2u * bits;
+  switch (op) {
+    case A64_VEC3D_SADDL: case A64_VEC3D_UADDL:
+    case A64_VEC3D_SADDW: case A64_VEC3D_UADDW: return x + y;
+    case A64_VEC3D_SSUBL: case A64_VEC3D_USUBL:
+    case A64_VEC3D_SSUBW: case A64_VEC3D_USUBW: return x - y;
+    case A64_VEC3D_SABDL: return (int64_t)x > (int64_t)y ? x - y : y - x;
+    case A64_VEC3D_UABDL: return x > y ? x - y : y - x;
+    case A64_VEC3D_SABAL: return acc + ((int64_t)x > (int64_t)y ? x - y : y - x);
+    case A64_VEC3D_UABAL: return acc + (x > y ? x - y : y - x);
+    case A64_VEC3D_SMLAL: case A64_VEC3D_UMLAL: return acc + x * y;
+    case A64_VEC3D_SMLSL: case A64_VEC3D_UMLSL: return acc - x * y;
+    case A64_VEC3D_SMULL: case A64_VEC3D_UMULL: return x * y;
+    case A64_VEC3D_PMULL: return poly_mul8(x, y);
+    case A64_VEC3D_SQDMULL: return sat_doubling_mul_long(s, x, y, bits);
+    case A64_VEC3D_SQDMLAL:
+      return sat_add(s, acc & lane_mask(wide_bits), sat_doubling_mul_long(s, x, y, bits), wide_bits, true);
+    case A64_VEC3D_SQDMLSL:
+      return sat_sub(s, acc & lane_mask(wide_bits), sat_doubling_mul_long(s, x, y, bits), wide_bits, true);
+    default: SWITCH_ASSERT(false, "long_lane: operation"); return 0;
+  }
+}
+
+static inline bool vec3d_is_signed(uint32_t op) { return !((op >> A64_VEC_U_POS) & 1u); }
+static inline bool vec3d_is_wide(uint32_t op) {
+  return op == A64_VEC3D_SADDW || op == A64_VEC3D_UADDW || op == A64_VEC3D_SSUBW || op == A64_VEC3D_USUBW;
+}
+static inline bool vec3d_is_narrow(uint32_t op) {
+  return op == A64_VEC3D_ADDHN || op == A64_VEC3D_RADDHN || op == A64_VEC3D_SUBHN || op == A64_VEC3D_RSUBHN;
+}
+
+/* Writes the wide result of a long operation: a whole register, or (scalar)
+ * one lane with the rest zeroed. */
+static void write_long_result(InterpreterState *s, uint8_t field, const uint8_t *r, const A64_Op_Info *info,
+                              bool scalar) {
+  write_vec_result(s, field, r, scalar ? info->datasize : VEC_BYTES * BITS_PER_BYTE);
+}
+
+static Outcome exec_vec_arith3_diff(InterpreterState *s, const A64_Insn *insn, const A64_Op_Info *info) {
+  const uint32_t lane_bytes = vec_lane_bytes(insn->aux), bits = lane_bytes * BITS_PER_BYTE;
+  const uint32_t op = vec_op(insn->aux), wide_bytes = 2u * lane_bytes;
+  const bool upper = aux_bit(insn->aux, A64_AUX_VEC_UPPER_POS), scalar = aux_bit(insn->aux, A64_AUX_VEC_SCALAR_POS);
+  const uint32_t lanes = scalar ? 1u : VEC_HALF_BYTES / lane_bytes;
+  const uint32_t half = upper ? VEC_HALF_BYTES : 0u;
+  uint8_t n[VEC_BYTES], m[VEC_BYTES], d[VEC_BYTES], r[VEC_BYTES] = {0};
+  memcpy(n, s->v[insn->rn], VEC_BYTES);
+  memcpy(m, s->v[insn->rm], VEC_BYTES);
+  memcpy(d, s->v[insn->rd], VEC_BYTES);
+  if (vec3d_is_narrow(op)) { /* ADDHN, SUBHN (R: rounding): the high half of each wide sum */
+    const bool round = op == A64_VEC3D_RADDHN || op == A64_VEC3D_RSUBHN;
+    const bool subtract = op == A64_VEC3D_SUBHN || op == A64_VEC3D_RSUBHN;
+    uint8_t narrow[VEC_HALF_BYTES];
+    for (uint32_t i = 0; i < lanes; i++) {
+      const uint64_t x = lane_get(n, wide_bytes, i), y = lane_get(m, wide_bytes, i);
+      const uint64_t sum = (subtract ? x - y : x + y) + (round ? (uint64_t)1 << (bits - 1u) : 0);
+      lane_set(narrow, lane_bytes, i, sum >> bits);
+    }
+    write_narrowed(s, insn->rd, narrow, upper);
+    return retire_sequential(s);
+  }
+  const bool is_signed = vec3d_is_signed(op) && op != A64_VEC3D_PMULL;
+  for (uint32_t i = 0; i < lanes; i++) {
+    const uint64_t x = vec3d_is_wide(op) ? lane_get(n, wide_bytes, i)
+                                         : ext_lane(lane_get(n + half, lane_bytes, i), bits, is_signed);
+    const uint64_t y = ext_lane(lane_get(m + half, lane_bytes, i), bits, is_signed);
+    lane_set(r, wide_bytes, i, long_lane(s, op, x, y, lane_get(d, wide_bytes, i), bits));
+  }
+  write_long_result(s, insn->rd, r, info, scalar);
+  return retire_sequential(s);
+}
+
+/* The A64_VEC3D_* operation of a long by-element form, or 0 with
+ * *same_width set for MLA, MLS, MUL, SQDMULH and SQRDMULH (returned as
+ * their A64_VEC3_* code instead). */
+static uint32_t velem_operation(uint32_t op, bool *same_width) {
+  *same_width = true;
+  switch (op) {
+    case A64_VELEM_MLA: return A64_VEC3_MLA;
+    case A64_VELEM_MLS: return A64_VEC3_MLS;
+    case A64_VELEM_MUL: return A64_VEC3_MUL;
+    case A64_VELEM_SQDMULH: return A64_VEC3_SQDMULH;
+    case A64_VELEM_SQRDMULH: return A64_VEC3_SQRDMULH;
+    default: break;
+  }
+  *same_width = false;
+  switch (op) {
+    case A64_VELEM_SMLAL: return A64_VEC3D_SMLAL;
+    case A64_VELEM_UMLAL: return A64_VEC3D_UMLAL;
+    case A64_VELEM_SMLSL: return A64_VEC3D_SMLSL;
+    case A64_VELEM_UMLSL: return A64_VEC3D_UMLSL;
+    case A64_VELEM_SMULL: return A64_VEC3D_SMULL;
+    case A64_VELEM_UMULL: return A64_VEC3D_UMULL;
+    case A64_VELEM_SQDMLAL: return A64_VEC3D_SQDMLAL;
+    case A64_VELEM_SQDMLSL: return A64_VEC3D_SQDMLSL;
+    default: return A64_VEC3D_SQDMULL;
+  }
+}
+
+static Outcome exec_vec_elem(InterpreterState *s, const A64_Insn *insn, const A64_Op_Info *info) {
+  const uint32_t lane_bytes = vec_lane_bytes(insn->aux), bits = lane_bytes * BITS_PER_BYTE;
+  const bool upper = aux_bit(insn->aux, A64_AUX_VEC_UPPER_POS), scalar = aux_bit(insn->aux, A64_AUX_VEC_SCALAR_POS);
+  const uint32_t index = (insn->aux >> A64_AUX_VELEM_INDEX_POS) & A64_AUX_VELEM_INDEX_MASK;
+  bool same_width;
+  const uint32_t op = velem_operation(vec_op(insn->aux), &same_width);
+  uint8_t n[VEC_BYTES], d[VEC_BYTES], r[VEC_BYTES] = {0};
+  memcpy(n, s->v[insn->rn], VEC_BYTES);
+  memcpy(d, s->v[insn->rd], VEC_BYTES);
+  const uint64_t element = lane_get(s->v[insn->rm], lane_bytes, index);
+  if (same_width) {
+    for (uint32_t i = 0; i < info->datasize / bits; i++) {
+      lane_set(r, lane_bytes, i, vec3_lane(s, op, lane_get(n, lane_bytes, i), element, lane_get(d, lane_bytes, i), bits));
+    }
+    write_vec_result(s, insn->rd, r, info->datasize);
+    return retire_sequential(s);
+  }
+  const bool is_signed = vec3d_is_signed(op);
+  const uint32_t lanes = scalar ? 1u : VEC_HALF_BYTES / lane_bytes, half = upper ? VEC_HALF_BYTES : 0u;
+  const uint64_t y = ext_lane(element, bits, is_signed);
+  for (uint32_t i = 0; i < lanes; i++) {
+    const uint64_t x = ext_lane(lane_get(n + half, lane_bytes, i), bits, is_signed);
+    lane_set(r, 2u * lane_bytes, i, long_lane(s, op, x, y, lane_get(d, 2u * lane_bytes, i), bits));
+  }
+  write_long_result(s, insn->rd, r, info, scalar);
+  return retire_sequential(s);
+}
+
+#define VTBL_MAX_REGS 4u
+
+static Outcome exec_vec_table(InterpreterState *s, const A64_Insn *insn, const A64_Op_Info *info) {
+  const uint32_t regs = (insn->aux & A64_AUX_VTBL_LEN_MASK) + 1u;
+  const bool tbx = aux_bit(insn->aux, A64_AUX_VTBL_TBX_POS);
+  uint8_t table[VTBL_MAX_REGS * VEC_BYTES], indices[VEC_BYTES], r[VEC_BYTES] = {0};
+  for (uint32_t k = 0; k < regs; k++) {
+    memcpy(table + k * VEC_BYTES, s->v[(insn->rn + k) % CPU_VECTOR_REGISTER_COUNT], VEC_BYTES);
+  }
+  memcpy(indices, s->v[insn->rm], VEC_BYTES);
+  memcpy(r, s->v[insn->rd], VEC_BYTES);
+  for (uint32_t i = 0; i < info->datasize / BITS_PER_BYTE; i++) {
+    if (indices[i] < regs * VEC_BYTES) {
+      r[i] = table[indices[i]];
+    } else if (!tbx) {
+      r[i] = 0; /* TBL: out of range gives 0; TBX keeps Vd's byte */
+    }
   }
   write_vec_result(s, insn->rd, r, info->datasize);
   return retire_sequential(s);
@@ -2057,11 +2451,17 @@ static Outcome execute_one(InterpreterState *s) {
     case A64_FAMILY_FP_ROUND_INT: return exec_fp_round_int(s, &insn, info);
     case A64_FAMILY_FP_TO_INT: return exec_fp_to_int(s, &insn, info);
     case A64_FAMILY_FP_FROM_INT: return exec_fp_from_int(s, &insn, info);
-    case A64_FAMILY_VEC_ARITH3: return exec_vec_arith3(s, &insn, info);
+    case A64_FAMILY_VEC_ARITH3:
+    case A64_FAMILY_VEC_ARITH3_SCALAR: return exec_vec_arith3(s, &insn, info);
     case A64_FAMILY_VEC_LOGIC: return exec_vec_logic(s, &insn, info);
-    case A64_FAMILY_VEC_ARITH1: return exec_vec_arith1(s, &insn, info);
+    case A64_FAMILY_VEC_ARITH1:
+    case A64_FAMILY_VEC_ARITH1_SCALAR: return exec_vec_arith1(s, &insn, info);
     case A64_FAMILY_VEC_REDUCE: return exec_vec_reduce(s, &insn, info);
-    case A64_FAMILY_VEC_SHIFT_IMM: return exec_vec_shift_imm(s, &insn, info);
+    case A64_FAMILY_VEC_SHIFT_IMM:
+    case A64_FAMILY_VEC_SHIFT_IMM_SCALAR: return exec_vec_shift_imm(s, &insn, info);
+    case A64_FAMILY_VEC_ARITH3_DIFF: return exec_vec_arith3_diff(s, &insn, info);
+    case A64_FAMILY_VEC_ELEM: return exec_vec_elem(s, &insn, info);
+    case A64_FAMILY_VEC_TABLE: return exec_vec_table(s, &insn, info);
     case A64_FAMILY_VEC_IMM: return exec_vec_imm(s, &insn, info);
     case A64_FAMILY_VEC_DUP_ELEM: return exec_vec_dup_elem(s, &insn, info);
     case A64_FAMILY_VEC_DUP_GPR: return exec_vec_dup_gpr(s, &insn, info);

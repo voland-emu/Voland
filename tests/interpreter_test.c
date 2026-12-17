@@ -107,7 +107,23 @@
 #define INSN_ST1X4_16B_V0_X2 0x4C002040u      /* st1 {v0.16b-v3.16b}, [x2] */
 #define INSN_LD1X4_16B_V0_X1_POST64 0x4CDF2020u /* ld1 {v0.16b-v3.16b}, [x1], #64 */
 #define INSN_ST1X4_16B_V0_X2_POST64 0x4C9F2040u /* st1 {v0.16b-v3.16b}, [x2], #64 */
-#define INSN_SQADD_V0_4S 0x4EA00C00u          /* sqadd v0.4s, v0.4s, v0.4s: not decoded yet */
+#define INSN_AESE_V0 0x4E284800u              /* aese v0.16b, v0.16b: not decoded yet */
+#define INSN_LD1X2_8H_V0_X1 0x4C40A420u       /* ld1 {v0.8h, v1.8h}, [x1] */
+#define INSN_LD1X2_8H_V2_X2 0x4C40A442u       /* ld1 {v2.8h, v3.8h}, [x2] */
+#define INSN_SQADD_V0_V0_V2_8H 0x4E620C00u    /* sqadd v0.8h, v0.8h, v2.8h */
+#define INSN_SQADD_V1_V1_V3_8H 0x4E630C21u    /* sqadd v1.8h, v1.8h, v3.8h */
+#define INSN_ST1X2_8H_V0_X3 0x4C00A460u       /* st1 {v0.8h, v1.8h}, [x3] */
+#define INSN_SQXTN_V4_V5_4H 0x0E6148A4u       /* sqxtn v4.4h, v5.4s */
+#define INSN_SQXTN2_V4_V6_8H 0x4E6148C4u      /* sqxtn2 v4.8h, v6.4s */
+#define INSN_SQADD_V7_V7_V7_8H 0x4E670CE7u    /* sqadd v7.8h, v7.8h, v7.8h */
+#define INSN_TBL2_V3_V0_V2 0x4E022003u        /* tbl v3.16b, {v0.16b, v1.16b}, v2.16b */
+#define INSN_TBX2_V4_V0_V2 0x4E023004u        /* tbx v4.16b, {v0.16b, v1.16b}, v2.16b */
+#define INSN_SMULL_V4_V0_V2_4H 0x0E62C004u    /* smull v4.4s, v0.4h, v2.4h */
+#define INSN_SMLAL2_V4_V0_V2_8H 0x4E628004u   /* smlal2 v4.4s, v0.8h, v2.8h */
+#define INSN_SMLAL_V4_V1_V3_4H 0x0E638024u    /* smlal v4.4s, v1.4h, v3.4h */
+#define INSN_SMLAL2_V4_V1_V3_8H 0x4E638024u   /* smlal2 v4.4s, v1.8h, v3.8h */
+#define INSN_ADDV_S4_V4_4S 0x4EB1B884u        /* addv s4, v4.4s */
+#define INSN_FMOV_W5_S4 0x1E260085u           /* fmov w5, s4 */
 #define INSN_FRECPE_V1_V0_4S 0x4EA1D801u      /* frecpe v1.4s, v0.4s */
 #define INSN_FRECPS_V2_V0_V1_4S 0x4E21FC02u   /* frecps v2.4s, v0.4s, v1.4s */
 #define INSN_FMUL_V1_V1_V2_4S 0x6E22DC21u     /* fmul v1.4s, v1.4s, v2.4s */
@@ -319,12 +335,12 @@ static void test_breakpoint_and_undefined(void) {
   CHECK(h.cpu->get_fault_address(state) == HARNESS_CODE_BASE);
   CHECK(h.cpu->get_cycles_consumed(state) == 0); /* an undefined instruction does not retire */
 
-  /* A real instruction that the decoder does not cover yet (sqadd v0.4s, v0.4s, v0.4s, SIMD-4) takes
+  /* A real instruction that the decoder does not cover yet (aese v0.16b, v0.16b, Crypto) takes
    * the same path. */
-  const uint32_t sqadd[] = {INSN_SQADD_V0_4S};
-  harness_write_code(&h, HARNESS_CODE_BASE, sqadd, 1);
+  const uint32_t aese[] = {INSN_AESE_V0};
+  harness_write_code(&h, HARNESS_CODE_BASE, aese, 1);
   regs->pc = HARNESS_CODE_BASE;
-  CHECK(h.cpu->step(state) == CPU_EXIT_FAULT && rec.undefined_word == INSN_SQADD_V0_4S);
+  CHECK(h.cpu->step(state) == CPU_EXIT_FAULT && rec.undefined_word == INSN_AESE_V0);
 
   /* Writing a read-only system register is undefined at EL0, not silently ignored. */
   const uint32_t msr_ro[] = {INSN_MSR_TPIDRRO};
@@ -1137,6 +1153,123 @@ static void test_simd_fp_dot(void) {
   check_vec(6, DOT_RESULT, 0); /* the scalar FADDP zeros the rest of V6 */
 }
 
+/* ---- SIMD-4 sequences ---- */
+
+#define MIX_SAMPLES 16u
+#define MIX_A (HARNESS_DATA_BASE + 0x400)
+#define MIX_B (HARNESS_DATA_BASE + 0x440)
+#define MIX_OUT (HARNESS_DATA_BASE + 0x480)
+#define I16_MAX 32767
+#define I16_MIN (-32768)
+
+static int16_t clamp16(int32_t value) {
+  return (int16_t)(value > I16_MAX ? I16_MAX : value < I16_MIN ? I16_MIN : value);
+}
+
+static uint64_t fpsr(void) { return h.cpu->get_sys_reg(h.state, CPU_SYSREG_FPSR); }
+
+/* Mixing two 16-bit audio buffers with SQADD clamps instead of wrapping
+ * and sets FPSR.QC; a mix that fits leaves QC alone, and nothing clears it.
+ * SQXTN narrows 32-bit accumulators the same way. */
+static void test_simd_saturating_mix(void) {
+  static const int16_t quiet_a[MIX_SAMPLES] = {1, -2, 300, -400, 5000, -6000, 70, -8,
+                                               9, 10, -11, 12, 1300, -1400, 15, 16};
+  static const int16_t loud_a[MIX_SAMPLES] = {30000, -30000, 32767, -32768, 100, -100, 20000, -20000,
+                                              1, 2, 3, 4, 16384, -16384, 0, -1};
+  static const int16_t loud_b[MIX_SAMPLES] = {5000, -5000, 1, -1, -100, 100, 12767, -12768,
+                                              5, 6, 7, 8, 16384, -16385, 0, -1};
+  const uint32_t code[] = {INSN_LD1X2_8H_V0_X1, INSN_LD1X2_8H_V2_X2, INSN_SQADD_V0_V0_V2_8H,
+                           INSN_SQADD_V1_V1_V3_8H, INSN_ST1X2_8H_V0_X3, INSN_SVC_1};
+  for (uint32_t pass = 0; pass < 2; pass++) {
+    const int16_t *a = pass ? loud_a : quiet_a, *b = pass ? loud_b : quiet_a;
+    load(code, sizeof(code) / sizeof(code[0]));
+    h.cpu->set_sys_reg(h.state, CPU_SYSREG_FPSR, 0);
+    CHECK_OK(vmm_write_block(h.vmm, MIX_A, a, MIX_SAMPLES * sizeof(int16_t)));
+    CHECK_OK(vmm_write_block(h.vmm, MIX_B, b, MIX_SAMPLES * sizeof(int16_t)));
+    h.regs->x[1] = MIX_A;
+    h.regs->x[2] = MIX_B;
+    h.regs->x[3] = MIX_OUT;
+    run_to_svc();
+    int16_t mixed[MIX_SAMPLES];
+    CHECK_OK(vmm_read_block(h.vmm, MIX_OUT, mixed, sizeof(mixed)));
+    for (uint32_t i = 0; i < MIX_SAMPLES; i++) CHECK(mixed[i] == clamp16((int32_t)a[i] + b[i]));
+    CHECK(fpsr() == (pass ? A64_FPSR_QC : 0u));
+  }
+  /* QC is sticky: a SQADD that does not saturate leaves it set. */
+  const uint32_t again[] = {INSN_SQADD_V7_V7_V7_8H, INSN_SVC_1};
+  load(again, 2);
+  harness_set_vec(&h, 7, 0x0001000200030004ull, 0x0005000600070008ull);
+  h.cpu->set_sys_reg(h.state, CPU_SYSREG_FPSR, A64_FPSR_QC);
+  run_to_svc();
+  check_vec(7, 0x0002000400060008ull, 0x000A000C000E0010ull);
+  CHECK(fpsr() == A64_FPSR_QC);
+  /* SQXTN, SQXTN2: 32-bit lanes clamped to 16 bits, the second into the upper half. */
+  const uint32_t narrow[] = {INSN_SQXTN_V4_V5_4H, INSN_SQXTN2_V4_V6_8H, INSN_SVC_1};
+  load(narrow, 3);
+  h.cpu->set_sys_reg(h.state, CPU_SYSREG_FPSR, 0);
+  harness_set_vec(&h, 5, 0xFFFF800000007FFFull, 0x0001000000000001ull); /* {32767, -32768, 1, 65536} */
+  harness_set_vec(&h, 6, 0xFFFFFFFF80000000ull, 0x7FFFFFFF00001234ull); /* {INT32_MIN, -1, 0x1234, INT32_MAX} */
+  run_to_svc();
+  check_vec(4, 0x7FFF000180007FFFull, 0x7FFF1234FFFF8000ull);
+  CHECK(fpsr() == A64_FPSR_QC);
+}
+
+/* TBL with a two-register table gathers bytes; an index past the table
+ * gives 0 (TBL) or keeps the destination's byte (TBX). */
+#define TBL_TABLE_BYTES 32u
+#define TBL_OUT_OF_RANGE 0x40u
+#define TBX_BACKGROUND 0xEEu
+
+static void test_simd_table_shuffle(void) {
+  const uint32_t code[] = {INSN_TBL2_V3_V0_V2, INSN_TBX2_V4_V0_V2, INSN_SVC_1};
+  load(code, sizeof(code) / sizeof(code[0]));
+  uint8_t table[TBL_TABLE_BYTES], index[CPU_VECTOR_REGISTER_BYTES], background[CPU_VECTOR_REGISTER_BYTES];
+  for (uint32_t i = 0; i < TBL_TABLE_BYTES; i++) table[i] = (uint8_t)(0xA0u + i);
+  for (uint32_t i = 0; i < CPU_VECTOR_REGISTER_BYTES; i++) {
+    index[i] = (uint8_t)(i % 4u == 3u ? TBL_OUT_OF_RANGE + i : TBL_TABLE_BYTES - 1u - 2u * i);
+    background[i] = TBX_BACKGROUND;
+  }
+  h.cpu->set_vector_register(h.state, 0, table);
+  h.cpu->set_vector_register(h.state, 1, table + CPU_VECTOR_REGISTER_BYTES);
+  h.cpu->set_vector_register(h.state, 2, index);
+  h.cpu->set_vector_register(h.state, 4, background);
+  run_to_svc();
+  uint8_t tbl[CPU_VECTOR_REGISTER_BYTES], tbx[CPU_VECTOR_REGISTER_BYTES];
+  h.cpu->get_vector_register(h.state, 3, tbl);
+  h.cpu->get_vector_register(h.state, 4, tbx);
+  for (uint32_t i = 0; i < CPU_VECTOR_REGISTER_BYTES; i++) {
+    const bool in_range = index[i] < TBL_TABLE_BYTES;
+    CHECK(tbl[i] == (in_range ? table[index[i]] : 0u));
+    CHECK(tbx[i] == (in_range ? table[index[i]] : TBX_BACKGROUND));
+  }
+}
+
+/* A 16-element int16 dot product as compilers vectorise it: SMULL, SMLAL2,
+ * SMLAL, SMLAL2 into 32-bit accumulators, then ADDV. */
+#define DOT_ELEMENTS 16u
+
+static void test_simd_long_dot(void) {
+  const uint32_t code[] = {INSN_LD1X2_8H_V0_X1,     INSN_LD1X2_8H_V2_X2,   INSN_SMULL_V4_V0_V2_4H,
+                           INSN_SMLAL2_V4_V0_V2_8H, INSN_SMLAL_V4_V1_V3_4H, INSN_SMLAL2_V4_V1_V3_8H,
+                           INSN_ADDV_S4_V4_4S,      INSN_FMOV_W5_S4,        INSN_SVC_1};
+  load(code, sizeof(code) / sizeof(code[0]));
+  int16_t a[DOT_ELEMENTS], b[DOT_ELEMENTS];
+  int32_t expected = 0;
+  for (uint32_t i = 0; i < DOT_ELEMENTS; i++) {
+    a[i] = (int16_t)(i % 3u == 0 ? -(int32_t)(i * 997u) : (int32_t)(i * 1201u));
+    b[i] = (int16_t)(i % 2u == 0 ? (int32_t)(i * 503u + 7u) : -(int32_t)(i * 311u));
+    expected += (int32_t)a[i] * b[i];
+  }
+  CHECK_OK(vmm_write_block(h.vmm, MIX_A, a, sizeof(a)));
+  CHECK_OK(vmm_write_block(h.vmm, MIX_B, b, sizeof(b)));
+  h.regs->x[1] = MIX_A;
+  h.regs->x[2] = MIX_B;
+  h.cpu->set_sys_reg(h.state, CPU_SYSREG_FPSR, 0);
+  run_to_svc();
+  CHECK((int32_t)(uint32_t)h.regs->x[5] == expected);
+  CHECK(fpsr() == 0); /* SMLAL wraps, it never saturates */
+}
+
 /* General registers through a Q register and memory, and back. */
 static void test_vector_fmov_round_trip(void) {
   const uint32_t code[] = {INSN_FMOV_D0_X0, INSN_FMOV_V0D1_X1, INSN_STR_Q0_X2, INSN_LDR_Q1_X2,
@@ -1214,6 +1347,9 @@ int main(void) {
   test_simd_popcount();
   test_simd_fp_newton();
   test_simd_fp_dot();
+  test_simd_saturating_mix();
+  test_simd_table_shuffle();
+  test_simd_long_dot();
   test_vector_pair_same_register();
   test_backend_identity();
   harness_destroy(&h);

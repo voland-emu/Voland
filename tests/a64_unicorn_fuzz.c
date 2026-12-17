@@ -20,9 +20,9 @@
  * only the families this file models (form_is_modelled). Of FP/SIMD, the
  * SIMD&FP loads/stores and FMOV (FP-1), scalar FP arithmetic (FP-2), FP
  * conversions (FP-3), Advanced SIMD integer (SIMD-1), Advanced SIMD
- * floating point (SIMD-2) and the structure loads and stores (SIMD-3) are
- * modelled; the rest of Advanced SIMD and the Crypto Extension are not
- * decoded yet. A family that lands later stays
+ * floating point (SIMD-2), the structure loads and stores (SIMD-3) and
+ * the saturating, long, by-element, scalar integer and table forms (SIMD-4)
+ * are modelled; the Crypto Extension is not decoded yet. A family that lands later stays
  * skipped, and is listed in the summary, until the state and comparison
  * below learn about it.
  *
@@ -57,7 +57,10 @@
  *     A third of the V registers instead hold integer lane edges
  *     (gen_lane_half), for the SIMD-1 integer forms, and a third FP edge
  *     values in every lane (gen_fp_lanes_half), for SIMD-2; some equal
- *     their neighbour, so compares see equal lanes.
+ *     their neighbour, so compares see equal lanes. A quarter of the
+ *     integer halves are SIMD-4 patterns (gen_lane_pattern): every lane the
+ *     signed minimum, shift counts around the lane width, or table indices.
+ *     FPSR.QC is generated either way and compared after every instruction.
  *     General registers include integers that round exactly halfway when
  *     converted to binary32 or binary64 (gen_tie_integer).
  *   - Four Unicorn differences are tolerated, in results_match. A faulting
@@ -282,6 +285,12 @@ static bool form_is_modelled(uint16_t op) {
     case A64_FAMILY_VEC_INS_ELEM:
     case A64_FAMILY_VEC_PERMUTE:
     case A64_FAMILY_VEC_EXT:
+    case A64_FAMILY_VEC_ARITH3_SCALAR:
+    case A64_FAMILY_VEC_ARITH1_SCALAR:
+    case A64_FAMILY_VEC_SHIFT_IMM_SCALAR:
+    case A64_FAMILY_VEC_ARITH3_DIFF:
+    case A64_FAMILY_VEC_ELEM:
+    case A64_FAMILY_VEC_TABLE:
       return true;
     case A64_FAMILY_WAIT:
       /* YIELD is a hint; WFE and WFI halt a Unicorn CPU with no wake-up. */
@@ -519,6 +528,10 @@ static uint64_t gen_fp_low_half(Rng *r) {
  * width (8, 16, 32 or 64 bits) holds 0, 1, -1, the signed limits and their
  * neighbours, a small value or random bits, so wrap-around, sign and
  * saturation-free boundaries are met in every lane position. */
+static uint64_t lane_bits_mask(uint32_t bits) {
+  return bits >= 64u ? ~(uint64_t)0 : (((uint64_t)1 << bits) - 1u);
+}
+
 static uint64_t gen_lane_edge(Rng *r, uint32_t bits) {
   const uint64_t mask = bits >= 64u ? ~(uint64_t)0 : (((uint64_t)1 << bits) - 1u);
   const uint64_t sign = (uint64_t)1 << (bits - 1u);
@@ -535,8 +548,35 @@ static uint64_t gen_lane_edge(Rng *r, uint32_t bits) {
   }
 }
 
+/* Whole-half patterns for SIMD-4: every lane the signed minimum (so
+ * SQDMULH, SQDMULL and SQRDMULH meet min * min in every lane and by-element
+ * index), signed shift counts around the lane width in each lane's low byte
+ * (SQSHL, UQSHL, SQRSHL, UQRSHL), or table indices mostly within a
+ * four-register table (TBL, TBX). */
+#define TABLE_INDEX_MASK 0x3F3F3F3F3F3F3F3Full
+#define TABLE_INDEX_SPILL 0x4040404040404040ull
+
+static uint64_t gen_lane_pattern(Rng *r, uint32_t bits) {
+  uint64_t value = 0;
+  switch (rng_below(r, 3)) {
+    case 0:
+      for (uint32_t pos = 0; pos < 64u; pos += bits) value |= ((uint64_t)1 << (bits - 1u)) << pos;
+      return value;
+    case 1:
+      for (uint32_t pos = 0; pos < 64u; pos += bits) {
+        const int32_t count = (int32_t)rng_below(r, 2u * bits + 5u) - (int32_t)bits - 2;
+        value |= ((uint64_t)(uint8_t)count | (bits > 8u ? (rng_next(r) & ~(uint64_t)0xFF) & lane_bits_mask(bits) : 0))
+                 << pos;
+      }
+      return value;
+    default:
+      return (rng_next(r) & TABLE_INDEX_MASK) | (rng_below(r, 4) ? 0 : rng_next(r) & TABLE_INDEX_SPILL);
+  }
+}
+
 static uint64_t gen_lane_half(Rng *r) {
   const uint32_t bits = 8u << rng_below(r, 4);
+  if (rng_below(r, 4) == 0) return gen_lane_pattern(r, bits);
   uint64_t value = 0;
   for (uint32_t pos = 0; pos < 64u; pos += bits) value |= gen_lane_edge(r, bits) << pos;
   return value;
