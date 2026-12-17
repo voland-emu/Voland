@@ -19,9 +19,10 @@
  * Scope. The generator derives words from whatever forms exist, then keeps
  * only the families this file models (form_is_modelled). Of FP/SIMD, the
  * SIMD&FP loads/stores and FMOV (FP-1), scalar FP arithmetic (FP-2), FP
- * conversions (FP-3), Advanced SIMD integer (SIMD-1) and Advanced SIMD
- * floating point (SIMD-2) are modelled; structure loads/stores, the rest
- * of Advanced SIMD and the Crypto Extension are not decoded yet. A family that lands later stays
+ * conversions (FP-3), Advanced SIMD integer (SIMD-1), Advanced SIMD
+ * floating point (SIMD-2) and the structure loads and stores (SIMD-3) are
+ * modelled; the rest of Advanced SIMD and the Crypto Extension are not
+ * decoded yet. A family that lands later stays
  * skipped, and is listed in the summary, until the state and comparison
  * below learn about it.
  *
@@ -77,6 +78,8 @@
  *     into the register file, so a fault on the second element has already
  *     written Vt. After a fault of a SIMD&FP load, Vt and Vt2 are therefore
  *     not compared (vec_is_unknown_after_fault); every other register is.
+ *     The structure loads (SIMD-3) are the same in QEMU, element by element,
+ *     so after one faults no register of its list is compared.
  *   - Each side keeps its exclusive monitor from one iteration to the next
  *     (Unicorn always; Voland's step() too), so a CLREX before each run puts
  *     both in the same closed state (unicorn_close_monitor, voland_close_monitor).
@@ -268,6 +271,9 @@ static bool form_is_modelled(uint16_t op) {
     case A64_FAMILY_VEC_FP_CVT_PREC:
     case A64_FAMILY_VEC_FP_REDUCE:
     case A64_FAMILY_VEC_FP_ELEM:
+    case A64_FAMILY_VEC_LDST_MULTI:
+    case A64_FAMILY_VEC_LDST_LANE:
+    case A64_FAMILY_VEC_LD_REPL:
     case A64_FAMILY_VEC_IMM:
     case A64_FAMILY_VEC_DUP_ELEM:
     case A64_FAMILY_VEC_DUP_GPR:
@@ -1008,6 +1014,10 @@ static bool vec_is_unknown_after_fault(uint32_t word, const Fuzz_Result *voland,
   const bool vec_load = info->mem_kind == A64_MEM_LOAD && (info->vec_writes & A64_VEC_RD) != 0 &&
                         (info->family == A64_FAMILY_LDST_VEC_SINGLE || info->family == A64_FAMILY_LDST_VEC_PAIR ||
                          info->family == A64_FAMILY_LDST_VEC_LITERAL);
+  if ((info->vec_writes & A64_VEC_LIST) != 0 && info->mem_kind == A64_MEM_LOAD) {
+    /* A structure load (SIMD-3): every register of the list. */
+    return ((index + CPU_VECTOR_REGISTER_COUNT - insn.rd) % CPU_VECTOR_REGISTER_COUNT) < info->mem_count;
+  }
   if (!vec_load) return false;
   return index == insn.rd || ((info->vec_writes & A64_VEC_RA) != 0 && index == insn.ra);
 }

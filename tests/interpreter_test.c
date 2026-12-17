@@ -98,6 +98,16 @@
 #define INSN_CNT_V4_8B 0x0E205884u            /* cnt v4.8b, v4.8b */
 #define INSN_ADDV_B4_V4_8B 0x0E31B884u        /* addv b4, v4.8b */
 #define INSN_UMOV_W5_V4_B0 0x0E013C85u        /* umov w5, v4.b[0] */
+#define INSN_LD4_16B_V0_X1_POST64 0x4CDF0020u /* ld4 {v0.16b-v3.16b}, [x1], #64 */
+#define INSN_LD4_4S_V30_X1 0x4C40083Eu        /* ld4 {v30.4s, v31.4s, v0.4s, v1.4s}, [x1] */
+#define INSN_ST4_16B_V0_X1 0x4C000020u        /* st4 {v0.16b-v3.16b}, [x1] */
+#define INSN_ST1_16B_V0_X1_POST_X2 0x4C827020u /* st1 {v0.16b}, [x1], x2 */
+#define INSN_LD3_S1_V0_X1_POST12 0x0DDFB020u  /* ld3 {v0.s, v1.s, v2.s}[1], [x1], #12 */
+#define INSN_LD4R_4H_V0_X1 0x0D60E420u        /* ld4r {v0.4h-v3.4h}, [x1] */
+#define INSN_ST1X4_16B_V0_X2 0x4C002040u      /* st1 {v0.16b-v3.16b}, [x2] */
+#define INSN_LD1X4_16B_V0_X1_POST64 0x4CDF2020u /* ld1 {v0.16b-v3.16b}, [x1], #64 */
+#define INSN_ST1X4_16B_V0_X2_POST64 0x4C9F2040u /* st1 {v0.16b-v3.16b}, [x2], #64 */
+#define INSN_SQADD_V0_4S 0x4EA00C00u          /* sqadd v0.4s, v0.4s, v0.4s: not decoded yet */
 #define INSN_FRECPE_V1_V0_4S 0x4EA1D801u      /* frecpe v1.4s, v0.4s */
 #define INSN_FRECPS_V2_V0_V1_4S 0x4E21FC02u   /* frecps v2.4s, v0.4s, v1.4s */
 #define INSN_FMUL_V1_V1_V2_4S 0x6E22DC21u     /* fmul v1.4s, v1.4s, v2.4s */
@@ -309,11 +319,12 @@ static void test_breakpoint_and_undefined(void) {
   CHECK(h.cpu->get_fault_address(state) == HARNESS_CODE_BASE);
   CHECK(h.cpu->get_cycles_consumed(state) == 0); /* an undefined instruction does not retire */
 
-  /* A real instruction that the decoder does not cover yet (ld1 {v0.4s}, [x0], SIMD) takes the same path. */
-  const uint32_t ld1[] = {0x4C407800u};
-  harness_write_code(&h, HARNESS_CODE_BASE, ld1, 1);
+  /* A real instruction that the decoder does not cover yet (sqadd v0.4s, v0.4s, v0.4s, SIMD-4) takes
+   * the same path. */
+  const uint32_t sqadd[] = {INSN_SQADD_V0_4S};
+  harness_write_code(&h, HARNESS_CODE_BASE, sqadd, 1);
   regs->pc = HARNESS_CODE_BASE;
-  CHECK(h.cpu->step(state) == CPU_EXIT_FAULT && rec.undefined_word == 0x4C407800u);
+  CHECK(h.cpu->step(state) == CPU_EXIT_FAULT && rec.undefined_word == INSN_SQADD_V0_4S);
 
   /* Writing a read-only system register is undefined at EL0, not silently ignored. */
   const uint32_t msr_ro[] = {INSN_MSR_TPIDRRO};
@@ -826,6 +837,115 @@ static void test_vector_faults_are_precise(void) {
   CHECK(harness_read_u64(&h, HARNESS_RODATA_BASE + 8) == 0);
 }
 
+/* Structure loads and stores (SIMD-3) are one access: a fault anywhere in
+ * the transfer changes no register of the list, no base and no memory. */
+#define VSTRUCT_Q4_BYTES 64u /* four Q registers */
+
+static void test_vstruct_faults_are_precise(void) {
+  const uint64_t end = HARNESS_DATA_BASE + HARNESS_DATA_BYTES;
+
+  /* LD4 of four Q registers straddling into the unmapped page: the first
+   * 32 bytes are mapped, yet no register and no base changes. */
+  const uint32_t ld4[] = {INSN_LD4_16B_V0_X1_POST64};
+  load(ld4, 1);
+  h.regs->x[1] = end - VSTRUCT_Q4_BYTES / 2u;
+  CHECK(h.cpu->step(h.state) == CPU_EXIT_FAULT);
+  CHECK(h.cpu->get_fault_address(h.state) == end);
+  CHECK(h.regs->pc == HARNESS_CODE_BASE && h.cpu->get_cycles_consumed(h.state) == 0);
+  CHECK(h.regs->x[1] == end - VSTRUCT_Q4_BYTES / 2u);
+  for (uint8_t i = 0; i < 4; i++) check_vec_background(i);
+
+  /* A list that wraps past V31 (V30, V31, V0, V1) faults just as cleanly. */
+  const uint32_t ld4_wrap[] = {INSN_LD4_4S_V30_X1};
+  load(ld4_wrap, 1);
+  h.regs->x[1] = end - 8;
+  CHECK(h.cpu->step(h.state) == CPU_EXIT_FAULT);
+  check_vec_background(30);
+  check_vec_background(31);
+  check_vec_background(0);
+  check_vec_background(1);
+
+  /* ST4 straddling the end writes none of its mapped part. */
+  const uint32_t st4[] = {INSN_ST4_16B_V0_X1};
+  load(st4, 1);
+  h.regs->x[1] = end - 48;
+  CHECK(h.cpu->step(h.state) == CPU_EXIT_FAULT);
+  CHECK(h.cpu->get_fault_address(h.state) == end);
+  for (uint64_t a = end - 48; a < end; a += 8) CHECK(harness_read_u64(&h, a) == 0);
+
+  /* A post-indexed store to a read-only page neither writes nor writes back. */
+  const uint32_t st1[] = {INSN_ST1_16B_V0_X1_POST_X2};
+  load(st1, 1);
+  h.regs->x[1] = HARNESS_RODATA_BASE;
+  h.regs->x[2] = CPU_VECTOR_REGISTER_BYTES;
+  CHECK(h.cpu->step(h.state) == CPU_EXIT_FAULT);
+  CHECK(h.cpu->get_fault_address(h.state) == HARNESS_RODATA_BASE);
+  CHECK(h.regs->x[1] == HARNESS_RODATA_BASE);
+  CHECK(harness_read_u64(&h, HARNESS_RODATA_BASE) == 0);
+
+  /* A lane load whose third element is unmapped changes no lane. */
+  const uint32_t ld3[] = {INSN_LD3_S1_V0_X1_POST12};
+  load(ld3, 1);
+  h.regs->x[1] = end - 8;
+  CHECK(h.cpu->step(h.state) == CPU_EXIT_FAULT);
+  CHECK(h.regs->x[1] == end - 8);
+  for (uint8_t i = 0; i < 3; i++) check_vec_background(i);
+
+  /* So does a replicating load. */
+  const uint32_t ld4r[] = {INSN_LD4R_4H_V0_X1};
+  load(ld4r, 1);
+  h.regs->x[1] = end - 6;
+  CHECK(h.cpu->step(h.state) == CPU_EXIT_FAULT);
+  for (uint8_t i = 0; i < 4; i++) check_vec_background(i);
+}
+
+/* Interleaved RGBA pixels to planes: LD4 splits the channels, ST1 of four
+ * registers writes them out one plane after another. Both transfers cross
+ * a page boundary between two mapped pages, at odd addresses. */
+#define RGBA_PIXELS 16u
+#define RGBA_CHANNELS 4u
+#define RGBA_SRC (HARNESS_DATA_BASE + HARNESS_PAGE - 21u)
+#define RGBA_DST (HARNESS_DATA_BASE + 2u * HARNESS_PAGE - 37u)
+
+static void test_vstruct_rgba_planes(void) {
+  const uint32_t code[] = {INSN_LD4_16B_V0_X1_POST64, INSN_ST1X4_16B_V0_X2, INSN_SVC_1};
+  load(code, sizeof(code) / sizeof(code[0]));
+  uint8_t pixels[RGBA_PIXELS * RGBA_CHANNELS];
+  for (uint32_t i = 0; i < sizeof(pixels); i++) pixels[i] = (uint8_t)(i * 13u + 5u);
+  CHECK_OK(vmm_write_block(h.vmm, RGBA_SRC, pixels, sizeof(pixels)));
+  h.regs->x[1] = RGBA_SRC;
+  h.regs->x[2] = RGBA_DST;
+  run_to_svc();
+  CHECK(h.regs->x[1] == RGBA_SRC + sizeof(pixels));
+  CHECK(h.regs->x[2] == RGBA_DST);
+  uint8_t planes[sizeof(pixels)];
+  CHECK_OK(vmm_read_block(h.vmm, RGBA_DST, planes, sizeof(planes)));
+  for (uint32_t c = 0; c < RGBA_CHANNELS; c++) {
+    for (uint32_t p = 0; p < RGBA_PIXELS; p++) CHECK(planes[c * RGBA_PIXELS + p] == pixels[p * RGBA_CHANNELS + c]);
+  }
+}
+
+/* A copy loop on LD1/ST1 of four Q registers with post-increment. */
+#define VSTRUCT_COPY_CHUNKS 3u
+
+static void test_vstruct_copy_loop(void) {
+  const uint32_t code[] = {INSN_LD1X4_16B_V0_X1_POST64, INSN_ST1X4_16B_V0_X2_POST64, INSN_SUBS_X3_X3_1,
+                           INSN_BNE_BACK_12, INSN_SVC_1};
+  load(code, sizeof(code) / sizeof(code[0]));
+  uint8_t source[VSTRUCT_COPY_CHUNKS * VSTRUCT_Q4_BYTES];
+  for (uint32_t i = 0; i < sizeof(source); i++) source[i] = (uint8_t)(i * 11u + 1u);
+  CHECK_OK(vmm_write_block(h.vmm, MEMCPY_SRC, source, sizeof(source)));
+  h.regs->x[1] = MEMCPY_SRC;
+  h.regs->x[2] = MEMCPY_DST;
+  h.regs->x[3] = VSTRUCT_COPY_CHUNKS;
+  run_to_svc();
+  uint8_t copied[sizeof(source)];
+  CHECK_OK(vmm_read_block(h.vmm, MEMCPY_DST, copied, sizeof(copied)));
+  CHECK(memcmp(copied, source, sizeof(source)) == 0);
+  CHECK(h.regs->x[1] == MEMCPY_SRC + sizeof(source) && h.regs->x[2] == MEMCPY_DST + sizeof(source));
+  CHECK(harness_read_u64(&h, MEMCPY_DST + sizeof(source)) == 0); /* nothing past the end */
+}
+
 /* Unaligned and page-crossing accesses between two mapped pages succeed. */
 static void test_vector_page_crossing(void) {
   const uint64_t boundary = HARNESS_DATA_BASE + HARNESS_PAGE;
@@ -1083,6 +1203,9 @@ int main(void) {
   test_vector_register_accessors();
   test_vector_faults_are_precise();
   test_vector_page_crossing();
+  test_vstruct_faults_are_precise();
+  test_vstruct_rgba_planes();
+  test_vstruct_copy_loop();
   test_vector_copy_loop();
   test_vector_fmov_round_trip();
   test_fp_accumulate_loop();
