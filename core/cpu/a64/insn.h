@@ -749,6 +749,42 @@ typedef struct A64_Op_Info {
 #define A64_AUX_VTBL(length, is_tbx) \
   ((uint32_t)((length) - 1u) | ((uint32_t)(is_tbx) << A64_AUX_VTBL_TBX_POS))
 
+/* ---- Cryptographic Extension and CRC32 (crypto_ext.h; DESIGN.md 1.6) ----
+ *
+ * Family                  aux
+ *   CRYPTO_AES              A64_CRYPTO_AES*: AESE, AESD, AESMC, AESIMC (the
+ *                           opcode field [16:12] minus 4). Vd is read by
+ *                           AESE and AESD (the state), Vn is the key or the
+ *                           input.
+ *   CRYPTO_SHA3             A64_CRYPTO_SHA3_*: the opcode field [14:12] of
+ *                           SHA1C, SHA1P, SHA1M, SHA1SU0, SHA256H, SHA256H2,
+ *                           SHA256SU1 (three registers; every form reads Vd).
+ *   CRYPTO_SHA2             A64_CRYPTO_SHA2_*: the opcode field [16:12] of
+ *                           SHA1H, SHA1SU1, SHA256SU0 (two registers; the
+ *                           SU forms read Vd).
+ *   CRC32                   A64_AUX_CRC32: [1:0] log2 of the bytes taken
+ *                           from Rm, [2] CRC32C (Castagnoli polynomial).
+ * PMULL and PMULL2 of 64-bit elements are VEC_ARITH3_DIFF with size 3 and
+ * A64_VEC3D_PMULL: one 128-bit product. Every form here is interpreter-only
+ * (jit_tier 0; WASM_JIT.md J7.9 gives them no helper). */
+#define A64_CRYPTO_AESE 0u
+#define A64_CRYPTO_AESD 1u
+#define A64_CRYPTO_AESMC 2u
+#define A64_CRYPTO_AESIMC 3u
+#define A64_CRYPTO_SHA3_SHA1C 0u
+#define A64_CRYPTO_SHA3_SHA1P 1u
+#define A64_CRYPTO_SHA3_SHA1M 2u
+#define A64_CRYPTO_SHA3_SHA1SU0 3u
+#define A64_CRYPTO_SHA3_SHA256H 4u
+#define A64_CRYPTO_SHA3_SHA256H2 5u
+#define A64_CRYPTO_SHA3_SHA256SU1 6u
+#define A64_CRYPTO_SHA2_SHA1H 0u
+#define A64_CRYPTO_SHA2_SHA1SU1 1u
+#define A64_CRYPTO_SHA2_SHA256SU0 2u
+#define A64_AUX_CRC32_SIZE_MASK 0x3u
+#define A64_AUX_CRC32_C_POS 2u
+#define A64_AUX_CRC32(sz, c) ((uint32_t)(sz) | ((uint32_t)(c) << A64_AUX_CRC32_C_POS))
+
 /* SVC, BRK: aux is the 16-bit immediate. HINT: aux is CRm:op2 (7 bits).
  * BARRIER: aux is CRm. MRS, MSR: imm is the system register's encoding
  * (instruction bits [20:5], as CPU_SYSREG_ENCODE in cpu.h). SYSTEM_OP:

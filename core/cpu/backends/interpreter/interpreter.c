@@ -42,6 +42,7 @@
 #include "common/assert.h"
 #include "common/virtual_time.h"
 #include "cpu/a64/decode_support.h"
+#include "cpu/a64/crypto_ext.h"
 #include "cpu/a64/decoder.h"
 #include "cpu/a64/fp.h"
 
@@ -1823,6 +1824,14 @@ static Outcome exec_vec_arith3_diff(InterpreterState *s, const A64_Insn *insn, c
   memcpy(n, s->v[insn->rn], VEC_BYTES);
   memcpy(m, s->v[insn->rm], VEC_BYTES);
   memcpy(d, s->v[insn->rd], VEC_BYTES);
+  if (op == A64_VEC3D_PMULL && lane_bytes == VEC_HALF_BYTES) { /* 1Q (Crypto): one 128-bit product */
+    uint64_t product[2];
+    a64_pmull64(lane_get(n + half, VEC_HALF_BYTES, 0), lane_get(m + half, VEC_HALF_BYTES, 0), product);
+    lane_set(r, VEC_HALF_BYTES, 0, product[0]);
+    lane_set(r, VEC_HALF_BYTES, 1, product[1]);
+    write_vec_result(s, insn->rd, r, VEC_BYTES * BITS_PER_BYTE);
+    return retire_sequential(s);
+  }
   if (vec3d_is_narrow(op)) { /* ADDHN, SUBHN (R: rounding): the high half of each wide sum */
     const bool round = op == A64_VEC3D_RADDHN || op == A64_VEC3D_RSUBHN;
     const bool subtract = op == A64_VEC3D_SUBHN || op == A64_VEC3D_RSUBHN;
@@ -2327,6 +2336,77 @@ static Outcome exec_vec_ld_repl(InterpreterState *s, const A64_Insn *insn, const
 
 /* ---- System ---- */
 
+/* ------------------------------------------------------------------ */
+/* Cryptographic Extension and CRC32 (crypto_ext.h; DESIGN.md 1.6).    */
+/* ------------------------------------------------------------------ */
+
+static void vec_words(const InterpreterState *s, uint8_t field, uint32_t w[A64_CRYPTO_WORDS]) {
+  for (uint32_t i = 0; i < A64_CRYPTO_WORDS; i++) w[i] = (uint32_t)lane_get(s->v[field], sizeof(uint32_t), i);
+}
+
+static void write_vec_words(InterpreterState *s, uint8_t field, const uint32_t w[A64_CRYPTO_WORDS]) {
+  uint8_t r[VEC_BYTES];
+  for (uint32_t i = 0; i < A64_CRYPTO_WORDS; i++) lane_set(r, sizeof(uint32_t), i, w[i]);
+  write_vec_result(s, field, r, VEC_BYTES * BITS_PER_BYTE);
+}
+
+static Outcome exec_crypto_aes(InterpreterState *s, const A64_Insn *insn) {
+  uint8_t r[VEC_BYTES];
+  switch (insn->aux) {
+    case A64_CRYPTO_AESE: a64_aese(r, s->v[insn->rd], s->v[insn->rn]); break;
+    case A64_CRYPTO_AESD: a64_aesd(r, s->v[insn->rd], s->v[insn->rn]); break;
+    case A64_CRYPTO_AESMC: a64_aesmc(r, s->v[insn->rn]); break;
+    default: a64_aesimc(r, s->v[insn->rn]); break;
+  }
+  write_vec_result(s, insn->rd, r, VEC_BYTES * BITS_PER_BYTE);
+  return retire_sequential(s);
+}
+
+static Outcome exec_crypto_sha3(InterpreterState *s, const A64_Insn *insn) {
+  uint32_t d[A64_CRYPTO_WORDS], n[A64_CRYPTO_WORDS], m[A64_CRYPTO_WORDS], r[A64_CRYPTO_WORDS];
+  vec_words(s, insn->rd, d);
+  vec_words(s, insn->rn, n);
+  vec_words(s, insn->rm, m);
+  switch (insn->aux) {
+    case A64_CRYPTO_SHA3_SHA1C: a64_sha1_hash(d, n[0], m, A64_SHA1_CHOOSE); break;
+    case A64_CRYPTO_SHA3_SHA1P: a64_sha1_hash(d, n[0], m, A64_SHA1_PARITY); break;
+    case A64_CRYPTO_SHA3_SHA1M: a64_sha1_hash(d, n[0], m, A64_SHA1_MAJORITY); break;
+    case A64_CRYPTO_SHA3_SHA1SU0: a64_sha1su0(d, n, m); break;
+    case A64_CRYPTO_SHA3_SHA256H: a64_sha256_hash(r, d, n, m, true); memcpy(d, r, sizeof(d)); break;
+    case A64_CRYPTO_SHA3_SHA256H2: a64_sha256_hash(r, n, d, m, false); memcpy(d, r, sizeof(d)); break;
+    default: a64_sha256su1(d, n, m); break;
+  }
+  write_vec_words(s, insn->rd, d);
+  return retire_sequential(s);
+}
+
+static Outcome exec_crypto_sha2(InterpreterState *s, const A64_Insn *insn) {
+  uint32_t d[A64_CRYPTO_WORDS], n[A64_CRYPTO_WORDS];
+  vec_words(s, insn->rd, d);
+  vec_words(s, insn->rn, n);
+  if (insn->aux == A64_CRYPTO_SHA2_SHA1H) {
+    const uint32_t value = a64_sha1h(n[0]);
+    write_vec_scalar(s, insn->rd, &value, sizeof(value));
+    return retire_sequential(s);
+  }
+  if (insn->aux == A64_CRYPTO_SHA2_SHA1SU1) {
+    a64_sha1su1(d, n);
+  } else {
+    a64_sha256su0(d, n);
+  }
+  write_vec_words(s, insn->rd, d);
+  return retire_sequential(s);
+}
+
+static Outcome exec_crc32(InterpreterState *s, const A64_Insn *insn) {
+  const uint32_t bytes = 1u << (insn->aux & A64_AUX_CRC32_SIZE_MASK);
+  const bool castagnoli = aux_bit(insn->aux, A64_AUX_CRC32_C_POS);
+  const uint32_t acc = (uint32_t)read_gpr(s, insn->rn, false);
+  const uint32_t result = a64_crc32(acc, read_gpr(s, insn->rm, false), bytes, castagnoli);
+  write_gpr(s, insn->rd, false, result); /* a W result zeros bits 63:32 */
+  return retire_sequential(s);
+}
+
 static bool sysreg_read(const InterpreterState *s, uint32_t encoding, uint64_t *value) {
   switch (encoding) {
     case CPU_SYSREG_TPIDRRO_EL0: *value = s->tpidrro_el0; return true;
@@ -2462,6 +2542,10 @@ static Outcome execute_one(InterpreterState *s) {
     case A64_FAMILY_VEC_ARITH3_DIFF: return exec_vec_arith3_diff(s, &insn, info);
     case A64_FAMILY_VEC_ELEM: return exec_vec_elem(s, &insn, info);
     case A64_FAMILY_VEC_TABLE: return exec_vec_table(s, &insn, info);
+    case A64_FAMILY_CRYPTO_AES: return exec_crypto_aes(s, &insn);
+    case A64_FAMILY_CRYPTO_SHA3: return exec_crypto_sha3(s, &insn);
+    case A64_FAMILY_CRYPTO_SHA2: return exec_crypto_sha2(s, &insn);
+    case A64_FAMILY_CRC32: return exec_crc32(s, &insn);
     case A64_FAMILY_VEC_IMM: return exec_vec_imm(s, &insn, info);
     case A64_FAMILY_VEC_DUP_ELEM: return exec_vec_dup_elem(s, &insn, info);
     case A64_FAMILY_VEC_DUP_GPR: return exec_vec_dup_gpr(s, &insn, info);
