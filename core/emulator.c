@@ -127,7 +127,18 @@ static Error start_main_thread(Emulator* emulator) {
   main_thread->run_state = THREAD_CREATED;
   err = scheduler_add_thread(&emulator->scheduler, main_thread);
   if (error_is_ok(err)) err = scheduler_start_thread(&emulator->scheduler, main_thread);
-  return err;
+  if (!error_is_ok(err)) return err;
+
+  /* v3.49: the process's first handle names the main thread, as the entry
+   * ABI has already told the guest (X1, process.h). */
+  uint32_t handle = HANDLE_INVALID;
+  err = handle_table_add(&emulator->hle.handles, KERNEL_OBJECT_THREAD, 0, &handle);
+  if (!error_is_ok(err)) return err;
+  if (handle != PROCESS_MAIN_THREAD_HANDLE) {
+    return ERR(RESULT_INVALID_ARGUMENT,
+               "start_main_thread: the main thread's handle is not the entry ABI's");
+  }
+  return OK;
 }
 
 /* Steps 2-4 for either input: bootstrap the process, then arm the main
@@ -144,6 +155,7 @@ static Error bootstrap_and_enter(Emulator* emulator, const Process_Bootstrap_Par
   if (error_is_ok(err)) err = start_main_thread(emulator);
   if (!error_is_ok(err)) {
     scheduler_reset(&emulator->scheduler);
+    hle_reset_process_state(&emulator->hle);
     process_teardown(&emulator->process, emulator->vmm, &emulator->pages);
     page_allocator_reset(&emulator->pages);
   }

@@ -27,6 +27,7 @@
 
 #include "common/vmm.h"
 #include "cpu/cpu.h"
+#include "hle/kernel/handle_table.h"
 #include "hle/kernel/ipc.h"
 #include "hle/kernel/page_allocator.h"
 #include "hle/kernel/process.h"
@@ -60,6 +61,9 @@
 #define HLE_RESULT_INVALID_SIZE 0xCA01u          /* KernelError_InvalidSize=101 */
 #define HLE_RESULT_INVALID_MEMORY_STATE 0xD401u  /* KernelError_InvalidMemoryState=106, aka InvalidCurrentMemory */
 #define HLE_RESULT_INVALID_MEMORY_RANGE 0xDC01u  /* KernelError_InvalidMemoryRange=110 */
+/* Added for the handle table (handle_table.h, v3.49); same libnx
+ * result.h source. */
+#define HLE_RESULT_OUT_OF_HANDLES 0xD201u      /* KernelError_OutOfHandles=105 */
 
 #define HLE_MAKE_RESULT(module, description) \
   ((uint32_t)(((description) << 9) | ((module) & 0x1FF)))
@@ -72,11 +76,14 @@ typedef struct HLE_Context
   VMM_Context *vmm;      /* softmmu (§5); the only guest-memory gateway memory SVCs use */
   Process *process;      /* the loaded process (§12); valid once emulator_load_program() has run */
   Page_Allocator *pages; /* guest physical pages (§4), shared with the bootstrap */
-  /* Phase 1 handle-table stand-in for IPC sessions only (ipc.h's "KNOWN
-   * SIMPLIFICATION"); discarded whole when the Phase 2 generic handle
-   * table (process.h) lands. Per-process: emptied by hle_context_init and
-   * by hle_reset_process_state, which the program unload path must call so
-   * one program's handles never reach the next. */
+  /* The process's handle table (handle_table.h, v3.49): every handle
+   * the guest holds, whatever it names. Per-process: emptied by
+   * hle_context_init and by hle_reset_process_state, which the program
+   * unload path must call so one program's handles never reach the
+   * next. */
+  Handle_Table handles;
+  /* Storage for IPC sessions (ipc.h); a session's handle lives in
+   * `handles`, which names a slot here. Per-process, like `handles`. */
   IPC_Session_Table sessions;
   /* The object ConnectToNamedPort("sm:") binds a new session to - see
    * svc_ipc.c. hle_context_init leaves it unbound (NULL interface); the
@@ -96,7 +103,8 @@ typedef struct HLE_Context
 void hle_context_init(HLE_Context *context, const CPU_Backend *backend,
                       VMM_Context *vmm, Process *process, Page_Allocator *pages);
 
-/* Drops every per-process HLE object (today: the IPC session table).
+/* Drops every per-process HLE object held here (the handle table and the
+ * session storage).
  * Called on program unload; the next program starts with no handles. */
 void hle_reset_process_state(HLE_Context *context);
 

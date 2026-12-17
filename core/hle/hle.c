@@ -27,6 +27,7 @@ void hle_context_init(HLE_Context *context, const CPU_Backend *backend,
 void hle_reset_process_state(HLE_Context *context)
 {
   SWITCH_ASSERT_ALWAYS(context != NULL, "hle_reset_process_state: context is NULL");
+  handle_table_init(&context->handles);
   ipc_session_table_init(&context->sessions);
 }
 
@@ -56,6 +57,14 @@ static const char *svc_name(uint32_t swi)
     return "SleepThread";
   case 0x0C:
     return "GetThreadPriority";
+  case 0x0D:
+    return "SetThreadPriority";
+  case 0x0E:
+    return "GetThreadCoreMask";
+  case 0x0F:
+    return "SetThreadCoreMask";
+  case 0x10:
+    return "GetCurrentProcessorNumber";
   case 0x11:
     return "SignalEvent";
   case 0x12:
@@ -88,6 +97,8 @@ static const char *svc_name(uint32_t swi)
     return "SendSyncRequestWithUserBuffer";
   case 0x26:
     return "Break";
+  case 0x25:
+    return "GetThreadId";
   case 0x29:
     return "GetInfo";
   default:
@@ -117,9 +128,8 @@ void hle_on_svc(CPU_State *cpu_state, uint32_t swi, void *userdata)
    * each call keeps at most one borrow live at a time regardless of how
    * many pages a handler walks. */
 
-  /* §12's dispatch table, Phase 1 slice: the four memory SVCs
-   * (hle/kernel/svc_memory.h) plus the three IPC SVCs this checkbox
-   * implements (hle/kernel/svc_ipc.h), plus the §12 unimplemented-surface
+  /* §12's dispatch table: the four memory SVCs (hle/kernel/svc_memory.h),
+   * the IPC SVCs and CloseHandle (hle/kernel/svc_ipc.h), plus the §12 unimplemented-surface
    * policy default arm for everything else: log, then
    * HLE_RESULT_NOT_IMPLEMENTED in W0. */
   switch (swi)
