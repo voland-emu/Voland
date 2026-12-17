@@ -201,7 +201,7 @@ game runs them on its own data, as on hardware; Voland's host code never
 calls them. Hits under `core/cpu/` that name or implement them need no
 justification. Expect them in the generated decoder tables in
 `core/cpu/a64/` and in the one file, shared by every backend, that
-implements them. Any other `aes` or `decrypt` hit still needs its
+implements them: `core/cpu/a64/crypto_ext.{h,c}`. Any other `aes` or `decrypt` hit still needs its
 justification.
 
 ## Where to start
