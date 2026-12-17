@@ -1,0 +1,82 @@
+# Cryptographic Extension and CRC32 (Arm ARM: "Cryptographic AES",
+# "Cryptographic three-register SHA", "Cryptographic two-register SHA",
+# "Data-processing (2 source)" CRC32). The Cortex-A57 implements all of
+# them. Semantics live in crypto_ext.{h,c}: guest CPU operations, allowed by
+# DESIGN.md section 1.6. SHA512, SHA3, SM3 and SM4 are Armv8.2
+# and stay undefined.
+#
+# Record layout: rd, rn, rm as in the encoding; aux per insn.h ("Cryptographic
+# Extension and CRC32"). Vector forms: datasize is the width written to Vd.
+
+# ---- AES: 01001110 size=00 10100 opcode 10 Rn Rd ---------------------------
+# AESE and AESD combine the state in Vd with the round key in Vn.
+form {OP}
+  vary OP: AESE(opc=4,aux=A64_CRYPTO_AESE,acc=rd) AESD(opc=5,aux=A64_CRYPTO_AESD,acc=rd) AESMC(opc=6,aux=A64_CRYPTO_AESMC,acc=-) AESIMC(opc=7,aux=A64_CRYPTO_AESIMC,acc=-)
+  family CRYPTO_AES
+  enc 01001110 00 10100 $opc:5 10 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  aux $aux
+  datasize 128
+  vreads $acc rn
+  vwrites rd
+
+# ---- Three-register SHA: 01011110 size=00 0 Rm 0 opcode 00 Rn Rd -----------
+# SHA1C/P/M: Qd (abcd), Sn (e), Vm.4S. SHA256H/H2: Qd, Qn, Vm.4S. The schedule
+# updates SHA1SU0 and SHA256SU1: Vd.4S, Vn.4S, Vm.4S. Opcode 7 is unallocated.
+form {OP}
+  vary OP: SHA1C(opc=0) SHA1P(opc=1) SHA1M(opc=2) SHA1SU0(opc=3) SHA256H(opc=4) SHA256H2(opc=5) SHA256SU1(opc=6)
+  family CRYPTO_SHA3
+  enc 01011110 00 0 Rm:5 0 $opc:3 00 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  rm Rm
+  aux $opc
+  datasize 128
+  vreads rd rn rm
+  vwrites rd
+
+# ---- Two-register SHA: 01011110 size=00 10100 opcode 10 Rn Rd --------------
+# SHA1H Sd, Sn (a scalar write: the rest of Vd is zeroed); SHA1SU1 and
+# SHA256SU0 Vd.4S, Vn.4S read Vd.
+form {OP}
+  vary OP: SHA1H(opc=0,dsz=32,acc=-) SHA1SU1(opc=1,dsz=128,acc=rd) SHA256SU0(opc=2,dsz=128,acc=rd)
+  family CRYPTO_SHA2
+  enc 01011110 00 10100 $opc:5 10 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  aux $opc
+  datasize $dsz
+  vreads $acc rn
+  vwrites rd
+
+# ---- PMULL and PMULL2 of 64-bit elements (1Q) ------------------------------
+# The size 11 slot of PMULL (73_simd_int2.forms has size 00): Vd.1Q is the
+# carry-less product of Vn.D[Q] and Vm.D[Q]. Sizes 01 and 10 stay unallocated.
+form PMULL_1Q_{Q}
+  vary Q @VQ
+  family VEC_ARITH3_DIFF
+  enc 0 $q 0 01110 11 1 Rm:5 1110 00 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  rm Rm
+  aux A64_AUX_VEC_LONG(3, A64_VEC3D_PMULL, $q, 0)
+  datasize $dsz
+  vreads rn rm
+  vwrites rd
+
+# ---- CRC32: sf 0 0 11010110 Rm 010 C sz Rn Rd ------------------------------
+# Wd = CRC of the accumulator Wn updated with the low 8 << sz bits of Rm
+# (Xm for the X forms). sf must be 1 exactly when sz = 3.
+form {OP}{SZ}
+  vary OP: CRC32(c=0) CRC32C(c=1)
+  vary SZ: B(sz=0,sf=0) H(sz=1,sf=0) W(sz=2,sf=0) X(sz=3,sf=1)
+  family CRC32
+  enc $sf 0 0 11010110 Rm:5 010 $c $sz:2 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  rm Rm
+  aux A64_AUX_CRC32($sz, $c)
+  datasize 32
+  reads rn:zr rm:zr
+  writes rd:zr

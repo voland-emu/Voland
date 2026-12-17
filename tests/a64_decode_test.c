@@ -118,6 +118,36 @@ static void test_metadata(void) {
   CHECK(ldnp->gpr_writes == (A64_GPR_RD | A64_GPR_RA) && ldnp->gpr_reads == A64_GPR_RN);
   CHECK(info_of(A64_OP_STNPW)->gpr_reads == (A64_GPR_RD | A64_GPR_RA | A64_GPR_RN));
   CHECK(info_of(A64_OP_STNPW)->gpr_writes == 0 && info_of(A64_OP_STNPW)->mem_bytes == 4);
+  /* Cryptographic Extension and CRC32. AESE/AESD and every three-register
+   * SHA form read Vd; AESMC/AESIMC and SHA1H do not. SHA1H writes a scalar
+   * S result. CRC32 reads Wn and Rm and writes Wd (zero register, not SP). */
+  CHECK(info_of(A64_OP_AESE)->vec_reads == (A64_VEC_RD | A64_VEC_RN));
+  CHECK(info_of(A64_OP_AESD)->vec_reads == (A64_VEC_RD | A64_VEC_RN));
+  CHECK(info_of(A64_OP_AESMC)->vec_reads == A64_VEC_RN && info_of(A64_OP_AESIMC)->vec_reads == A64_VEC_RN);
+  CHECK(info_of(A64_OP_AESE)->family == A64_FAMILY_CRYPTO_AES && info_of(A64_OP_AESE)->datasize == 128);
+  static const A64_Op sha3_ops[] = {A64_OP_SHA1C, A64_OP_SHA1P, A64_OP_SHA1M, A64_OP_SHA1SU0,
+                                    A64_OP_SHA256H, A64_OP_SHA256H2, A64_OP_SHA256SU1};
+  for (size_t i = 0; i < sizeof(sha3_ops) / sizeof(sha3_ops[0]); i++) {
+    const A64_Op_Info *sha = info_of(sha3_ops[i]);
+    CHECK(sha->family == A64_FAMILY_CRYPTO_SHA3 && sha->datasize == 128);
+    CHECK(sha->vec_reads == (A64_VEC_RD | A64_VEC_RN | A64_VEC_RM) && sha->vec_writes == A64_VEC_RD);
+    CHECK(sha->gpr_reads == 0 && sha->gpr_writes == 0 && sha->jit_tier == 0);
+  }
+  CHECK(info_of(A64_OP_SHA1H)->vec_reads == A64_VEC_RN && info_of(A64_OP_SHA1H)->datasize == 32);
+  CHECK(info_of(A64_OP_SHA1SU1)->vec_reads == (A64_VEC_RD | A64_VEC_RN));
+  CHECK(info_of(A64_OP_SHA256SU0)->vec_reads == (A64_VEC_RD | A64_VEC_RN));
+  CHECK(info_of(A64_OP_SHA256SU0)->family == A64_FAMILY_CRYPTO_SHA2);
+  CHECK(info_of(A64_OP_PMULL_1Q_V128)->family == A64_FAMILY_VEC_ARITH3_DIFF);
+  CHECK(info_of(A64_OP_PMULL_1Q_V64)->vec_reads == (A64_VEC_RN | A64_VEC_RM));
+  static const A64_Op crc_ops[] = {A64_OP_CRC32B, A64_OP_CRC32H, A64_OP_CRC32W, A64_OP_CRC32X,
+                                   A64_OP_CRC32CB, A64_OP_CRC32CH, A64_OP_CRC32CW, A64_OP_CRC32CX};
+  for (size_t i = 0; i < sizeof(crc_ops) / sizeof(crc_ops[0]); i++) {
+    const A64_Op_Info *crc = info_of(crc_ops[i]);
+    CHECK(crc->family == A64_FAMILY_CRC32 && crc->datasize == 32 && crc->sp_operands == 0);
+    CHECK(crc->gpr_reads == (A64_GPR_RN | A64_GPR_RM) && crc->gpr_writes == A64_GPR_RD);
+    CHECK(crc->vec_reads == 0 && crc->vec_writes == 0 && crc->mem_kind == A64_MEM_NONE);
+  }
+
   /* LDTR/STTR run as the unscaled offset at EL0: same metadata as LDUR/STUR. */
   const A64_Op_Info *ldtrsw = info_of(A64_OP_LDRSW_UNPRIV);
   const A64_Op_Info *ldursw = info_of(A64_OP_LDRSW_UNSC);
@@ -430,10 +460,24 @@ static void test_rejections(void) {
   expect_rejected(0xFA420034u, "ccmp with bit 4 set");
   expect_rejected(0xD5204BABu, "mrs with op0 < 2");
   /* Not decoded yet: each is a Phase 2 follow-up and must reach the undefined exit. */
-  expect_rejected(0x4E284820u, "aese v0.16b, v1.16b (Crypto)");
-  expect_rejected(0x5E020020u, "sha1c q0, s1, v2.4s (Crypto)");
-  expect_rejected(0x0EE2E020u, "pmull v0.1q, v1.1d, v2.1d (Crypto)");
-  expect_rejected(0x1AC24020u, "crc32b w0, w1, w2 (Crypto)");
+  /* Cryptographic Extension and CRC32: reserved sizes and opcodes, the sf/size
+   * pairings, and the Armv8.2 SHA512/SHA3/SM4 instructions the A57 lacks. */
+  expect_rejected(0x4E684820u, "aese: size 01");
+  expect_rejected(0x4E288820u, "aes: opcode 01000 unallocated");
+  expect_rejected(0x5E027020u, "sha three-register: opcode 7 unallocated");
+  expect_rejected(0x5E420020u, "sha1c: size 01");
+  expect_rejected(0x5E283820u, "sha two-register: opcode 00011 unallocated");
+  expect_rejected(0x5E680820u, "sha1h: size 01");
+  expect_rejected(0x0EA2E020u, "pmull: S elements (size 10)");
+  expect_rejected(0x4EA2E020u, "pmull2: S elements (size 10)");
+  expect_rejected(0x1AC24C20u, "crc32x with sf = 0");
+  expect_rejected(0x9AC24020u, "crc32b with sf = 1");
+  expect_rejected(0x9AC25820u, "crc32cw with sf = 1");
+  expect_rejected(0x1AC25C20u, "crc32cx with sf = 0");
+  expect_rejected(0x1AC26020u, "data-processing 2-source opcode 011000 (next to CRC32)");
+  expect_rejected(0xCE628020u, "sha512h (Armv8.2)");
+  expect_rejected(0xCEC08420u, "sm4e (Armv8.2)");
+  expect_rejected(0xCE020020u, "eor3 (SHA3, Armv8.2)");
   expect_rejected(0x4F03FE00u, "fmov v0.8h, #1.0: ARMv8.2 FP16");
   expect_rejected(0x4E829420u, "sdot v0.4s, v1.16b, v2.16b: ARMv8.2 dot product");
   /* Advanced SIMD integer (SIMD-1): reserved arrangements and fields. */
