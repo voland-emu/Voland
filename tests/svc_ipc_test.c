@@ -38,6 +38,7 @@
 #define EXPECT_KERNEL_OUT_OF_SESSIONS 0x0E01u    /* (7 << 9) | 1 */
 #define EXPECT_KERNEL_NOT_IMPLEMENTED 0x4201u    /* (33 << 9) | 1 */
 #define EXPECT_KERNEL_INVALID_ADDRESS 0xCC01u    /* (102 << 9) | 1 */
+#define EXPECT_KERNEL_OUT_OF_HANDLES 0xD201u     /* (105 << 9) | 1 */
 #define EXPECT_KERNEL_INVALID_HANDLE 0xE401u     /* (114 << 9) | 1 */
 #define EXPECT_KERNEL_OUT_OF_RANGE 0xEE01u       /* (119 << 9) | 1 */
 #define EXPECT_KERNEL_NOT_FOUND 0xF201u          /* (121 << 9) | 1 */
@@ -124,6 +125,16 @@ static uint32_t sessions_in_use(const Emulator *emu) {
 
 static void svc(Test_Env *env, uint32_t id) { hle_on_svc(env->emu.cpu_state, id, &env->emu.hle); }
 
+/* The session `handle` names; NULL if it names none (v3.49: the handle
+ * table names a slot of the session storage). */
+static IPC_Session *session_of(Test_Env *env, uint32_t handle) {
+  uint32_t slot = 0;
+  if (!handle_table_get(&env->emu.hle.handles, handle, KERNEL_OBJECT_SESSION, NULL, &slot)) {
+    return NULL;
+  }
+  return ipc_session_at(&env->emu.hle.sessions, slot);
+}
+
 static uint32_t connect_port(Test_Env *env, const char *name) {
   CHECK_OK(vmm_write_block(env->emu.vmm, env->scratch_gva, name, strlen(name) + 1));
   env->regs->x[1] = env->scratch_gva;
@@ -134,7 +145,7 @@ static uint32_t connect_port(Test_Env *env, const char *name) {
 static uint32_t connect_sm(Test_Env *env) {
   CHECK(connect_port(env, "sm:") == HLE_RESULT_SUCCESS);
   const uint32_t handle = (uint32_t)env->regs->x[1];
-  CHECK(handle != IPC_INVALID_HANDLE);
+  CHECK(handle != HANDLE_INVALID && handle != PROCESS_MAIN_THREAD_HANDLE);
   return handle;
 }
 
@@ -233,7 +244,7 @@ static void test_libnx_sm_session(Test_Env *env) {
   CHECK(view.result == HLE_RESULT_SUCCESS);
   CHECK(view.num_move_handles == 1);
   const uint32_t fsp_handle = view.move_handles[0];
-  IPC_Session *fsp_session = ipc_session_table_get(&env->emu.hle.sessions, fsp_handle);
+  IPC_Session *fsp_session = session_of(env, fsp_handle);
   CHECK(fsp_session != NULL);
   CHECK(fsp_session->object.interface == &k_fake_fsp_interface);
   CHECK(fsp_session->object.instance == &g_fake_instance_marker);
@@ -252,11 +263,11 @@ static void test_libnx_sm_session(Test_Env *env) {
   uint8_t after[TLS_IPC_COMMAND_BUFFER_BYTES];
   read_tls(env, after);
   CHECK(memcmp(before, after, sizeof(before)) == 0);
-  CHECK(ipc_session_table_get(&env->emu.hle.sessions, fsp_handle) != NULL);
+  CHECK(session_of(env, fsp_handle) != NULL);
   CHECK(send_fixture(env, fsp_handle, &k_fixture_get_service_fsp) ==
         EXPECT_KERNEL_CONNECTION_CLOSED);
   CHECK(close_handle(env, fsp_handle) == HLE_RESULT_SUCCESS);
-  CHECK(ipc_session_table_get(&env->emu.hle.sessions, fsp_handle) == NULL);
+  CHECK(session_of(env, fsp_handle) == NULL);
   CHECK(close_handle(env, fsp_handle) == EXPECT_KERNEL_INVALID_HANDLE);
 
   /* GetServiceHandle, unregistered name: the service's failure is in the
@@ -322,6 +333,20 @@ static void test_write_back_fault_closes_new_session(Test_Env *env) {
   CHECK(close_handle(env, sm_handle) == HLE_RESULT_SUCCESS);
 }
 
+/* v3.49: a full handle table is OutOfHandles, and the session the
+ * handle was for does not stay allocated - for ConnectToNamedPort and for
+ * a response's out object alike. Leaves the table full: reload after. */
+static void test_full_handle_table(Test_Env *env) {
+  const uint32_t sm_handle = connect_sm(env);
+  uint32_t filler = 0;
+  while (error_is_ok(handle_table_add(&env->emu.hle.handles, KERNEL_OBJECT_THREAD, 0, &filler))) {
+  }
+  CHECK(connect_port(env, "sm:") == EXPECT_KERNEL_OUT_OF_HANDLES);
+  CHECK(sessions_in_use(&env->emu) == 1);
+  CHECK(send_fixture(env, sm_handle, &k_fixture_get_service_fsp) == EXPECT_KERNEL_OUT_OF_HANDLES);
+  CHECK(sessions_in_use(&env->emu) == 1);
+}
+
 /* --- Program lifecycle --- */
 
 static void test_sessions_do_not_survive_unload(Test_Env *env, const Byte_Source *nca) {
@@ -349,6 +374,9 @@ int main(void) {
   test_libnx_sm_session(&env);
   test_out_object_without_free_slot(&env);
   test_write_back_fault_closes_new_session(&env);
+  test_full_handle_table(&env);
+  emulator_unload_program(&env.emu);
+  load(&env, &nca);
   test_sessions_do_not_survive_unload(&env, &nca);
 
   emulator_destroy(&env.emu);

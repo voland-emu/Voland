@@ -54,8 +54,9 @@
  * libnx's smInitialize retries on exactly that Result, so it must stay
  * the kernel's NotFound.
  *
- * Session results: a full session table is HLE_RESULT_OUT_OF_SESSIONS,
- * both for ConnectToNamedPort and for a response's out objects. If a
+ * Session results: a full session table is HLE_RESULT_OUT_OF_SESSIONS and
+ * a full handle table HLE_RESULT_OUT_OF_HANDLES, both for
+ * ConnectToNamedPort and for a response's out objects. If a
  * response cannot be delivered (table exhausted part-way, or the write
  * back to TLS faults), every session that response opened is closed
  * again before the SVC returns. A Close message (libnx's serviceClose)
@@ -63,10 +64,16 @@
  * requests on it return HLE_RESULT_CONNECTION_CLOSED, and CloseHandle
  * still releases the handle.
  *
- * Session storage: HLE_Context::sessions (ipc.h's IPC_Session_Table, the
- * Phase 1 handle-table stand-in - see that header's "KNOWN
- * SIMPLIFICATION"), emptied by hle_context_init and on program unload by
- * hle_reset_process_state (hle.h). The "sm:" port resolves to
+ * Session storage: HLE_Context::sessions (ipc.h's IPC_Session_Table) holds
+ * the sessions; each is named by a KERNEL_OBJECT_SESSION entry in
+ * HLE_Context::handles (handle_table.h, v3.49). Both are emptied by
+ * hle_context_init and on program unload by hle_reset_process_state
+ * (hle.h).
+ *
+ * The command buffer is the CALLING thread's TLS block
+ * (scheduler_current_thread's tls_gva); with no scheduler bound, or no
+ * thread running, it is the main thread's (Process::main_thread_tls_gva),
+ * which keeps the Phase 1 tests that call the handler directly valid. The "sm:" port resolves to
  * HLE_Context::sm_object, which emulator.c binds at emulator_create().
  */
 #ifndef SWITCH_HLE_KERNEL_SVC_IPC_H

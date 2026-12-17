@@ -119,6 +119,13 @@ target_link_libraries(svc_ipc_test PRIVATE switch_core loader_fixtures)
 add_test(NAME svc_ipc_test COMMAND svc_ipc_test)
 
 #
+# core/hle/kernel/handle_table (§12): the per-process handle table.
+#
+add_executable(handle_table_test handle_table_test.c)
+target_link_libraries(handle_table_test PRIVATE switch_core)
+add_test(NAME handle_table_test COMMAND handle_table_test)
+
+#
 # core/cpu/a64 + core/cpu/backends/interpreter (§25 Phase 2, §10): the
 # generated decoder (a64_decode_test), data-driven instruction vectors
 # (a64_vector_test) and backend behaviour that vectors cannot express -
