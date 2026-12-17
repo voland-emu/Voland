@@ -4,7 +4,7 @@ A Nintendo Switch emulator targeting the web as a primary platform, with native 
 
 Play Switch games in your browser. No installation. No setup beyond providing your own keys and games.
 
-> **Status:** Coding guest scheduler (Sched-2: web driver), completed: interpreter (FP1/2/3, SIMD-1/2/3/4, Crypto), NRO loader, scheduler core (Sched-1)
+> **Status:** Coding threading + sync HLE, completed: interpreter (FP1/2/3, SIMD-1/2/3/4, Crypto), NRO loader, guest scheduler (Sched-1/2)
 ---
 
 ## Why web-first

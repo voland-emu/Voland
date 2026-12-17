@@ -84,6 +84,39 @@ static void put_word(uint8_t *at, uint32_t word) {
 
 /* emulator_load_program sniffs the NRO0 magic and runs the homebrew
  * path; on the interpreter the program runs to its SVC. */
+/* Slices run at one fixed host time until the pacer reports IDLE; how
+ * many it took (capped). */
+static uint32_t slices_until_idle(Emulator *emu, uint64_t host_now_ns, uint32_t cap) {
+  for (uint32_t n = 1; n <= cap; n++) {
+    const Scheduler_Slice slice = emulator_run_slice(emu, 4, host_now_ns);
+    if (slice.kind == SCHEDULER_SLICE_IDLE) return n;
+    CHECK(slice.kind == SCHEDULER_SLICE_RUNNING);
+  }
+  return cap + 1;
+}
+
+/* §6 pause/resume under real pacing: after a long pause the scheduler
+ * does not race to catch up the paused wall time - the pacing origin
+ * restarts at resume, so it idles again within one frame's lead. */
+static void test_pause_resume_pacing(const Byte_Source *source) {
+  Emulator emu;
+  CHECK_OK(emulator_create(&emu));
+  CHECK(!emu.deterministic_time && !emu.paused);
+  CHECK_OK(emulator_load_program(&emu, source, 0));
+  const uint64_t ns_per_s = 1000000000u;
+  const uint32_t frame_slices = 8; /* > one 1/60 s lead in 4 ms slices */
+  CHECK(slices_until_idle(&emu, 0, frame_slices) <= frame_slices);
+  emulator_pause(&emu);
+  CHECK(emulator_run_slice(&emu, 4, 10 * ns_per_s).kind == SCHEDULER_SLICE_IDLE);
+  emulator_resume(&emu);
+  CHECK(slices_until_idle(&emu, 10 * ns_per_s, frame_slices) <= frame_slices);
+  /* Resume without a pause is a no-op: the origin stays, so later wall
+   * time is still owed. */
+  emulator_resume(&emu);
+  CHECK(slices_until_idle(&emu, 10 * ns_per_s + ns_per_s / 10, 2 * frame_slices) > frame_slices);
+  emulator_destroy(&emu);
+}
+
 static void test_nro_end_to_end(void) {
   static uint8_t text[0x100];
   memset(text, 0, sizeof(text));
@@ -157,6 +190,19 @@ static void test_nro_end_to_end(void) {
     CHECK_OK(vmm_read_block(emu.vmm, data_gva + 32, &info, sizeof(info)));
     CHECK(info.addr == base && info.size == VMM_PAGE_SIZE && info.perm == VMM_PERM_RX);
   }
+  /* §6 host pause: nothing runs, the driver is told to wait forever; a
+   * stop still wins once the program is gone (below). */
+  emulator_pause(&emu);
+  emulator_pause(&emu); /* idempotent */
+  {
+    const uint64_t vt_before = emu.scheduler.vt;
+    const Scheduler_Slice paused = emulator_run_slice(&emu, 4, 0);
+    CHECK(paused.kind == SCHEDULER_SLICE_IDLE && paused.timeout_ms == SCHEDULER_SLICE_WAIT_FOREVER);
+    CHECK(emu.scheduler.vt == vt_before);
+  }
+  emulator_resume(&emu);
+  CHECK(!emu.paused);
+  CHECK(emulator_run_slice(&emu, 4, 0).kind == SCHEDULER_SLICE_RUNNING);
   /* .text is not writable by the guest. */
   VMM_Region_Info region;
   CHECK_OK(vmm_query(emu.vmm, base, &region));
@@ -171,6 +217,8 @@ static void test_nro_end_to_end(void) {
   CHECK_OK(vmm_query(emu.vmm, base, &region));
   CHECK(!region.is_mapped);
   emulator_destroy(&emu);
+  image.bytes[0x14] = 0; /* valid again, for a fresh Emulator (one at a time) */
+  test_pause_resume_pacing(&source);
   fixture_buffer_free(&image);
 }
 
@@ -347,6 +395,10 @@ int main(void) {
   CHECK(!emu.program_loaded);
   CHECK(emu.scheduler.thread_count == 0 && !emu.scheduler.stopped);
   CHECK(emulator_run_slice(&emu, 4, 0).stop_reason == SCHEDULER_STOP_ALL_EXITED);
+  /* Paused with nothing loaded: still STOPPED, never a silent idle. */
+  emulator_pause(&emu);
+  CHECK(emulator_run_slice(&emu, 4, 0).kind == SCHEDULER_SLICE_STOPPED);
+  emulator_resume(&emu);
   CHECK_OK(vmm_query(emu.vmm, ADDRESS_SPACE_39_START, &info));
   CHECK(!info.is_mapped);
   CHECK(emu.pages.used_bytes == 0);

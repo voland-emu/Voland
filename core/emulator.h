@@ -59,6 +59,9 @@ typedef struct Emulator
   Scheduler scheduler;
   Guest_Thread main_thread;
   bool deterministic_time;
+  /* emulator_pause / emulator_resume (§6). Survives load and unload: a
+   * pause is the host's state (hidden tab, user), not the program's. */
+  bool paused;
 } Emulator;
 
 /* Reserves the linear memory layout (§4), creates the softmmu (§5), and
@@ -87,6 +90,14 @@ Error emulator_load_program(Emulator *emulator, const Byte_Source *nca, uint64_t
  * threads (scheduler.h). host_now_ns is the driver's monotonic clock.
  * With no program loaded the slice is STOPPED (SCHEDULER_STOP_ALL_EXITED). */
 Scheduler_Slice emulator_run_slice(Emulator *emulator, uint32_t slice_ms, uint64_t host_now_ns);
+
+/* Host pause (§6): while paused, emulator_run_slice runs nothing and
+ * reports IDLE with SCHEDULER_SLICE_WAIT_FOREVER, so the driver sleeps on
+ * the wake word until something changes. emulator_resume clears it and
+ * restarts the pacing origin (scheduler_resume), so the paused wall time
+ * is not caught up afterwards. Both are idempotent; NULL is a no-op. */
+void emulator_pause(Emulator *emulator);
+void emulator_resume(Emulator *emulator);
 
 /* Unmaps the process and resets the page allocator. No-op if nothing is
  * loaded. */
