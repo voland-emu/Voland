@@ -28,6 +28,15 @@
  * do not receive. The emulator wraps that state in a Guest_Thread it
  * owns (emulator.c) and hands it to the scheduler like any other.
  *
+ * Thread objects (v3.49): a process's threads live in a Thread_Pool,
+ * fixed slots so CreateThread never allocates. The main thread is
+ * adopted into slot 0 (its storage stays the emulator's); every other
+ * thread is created into a slot's own storage. A slot lives while its
+ * thread can still run or a handle names it: ExitThread only marks the
+ * thread DEAD (its CPU_State is still inside run()), and a DEAD thread
+ * whose last handle is closed is reclaimed by the next sweep that is not
+ * running it.
+ *
  * Stacks are the caller's: CreateThread receives an SP the guest already
  * mapped (its own heap or stack region), so thread_create takes a stack
  * top and maps nothing. This unit performs no guest memory access at
@@ -72,11 +81,16 @@ typedef enum Thread_Run_State {
 /* How the thread's last wait ended. */
 typedef enum Thread_Wait_Status {
   THREAD_WAIT_NONE = 0,
-  THREAD_WAIT_SIGNALED,  /* wait_index names the object */
+  THREAD_WAIT_SIGNALED,  /* wait_index names the object; also an explicit wake */
   THREAD_WAIT_TIMED_OUT, /* the deadline passed first; also a finished sleep */
+  THREAD_WAIT_CANCELLED, /* scheduler_wake_thread with this status (CancelSynchronization) */
 } Thread_Wait_Status;
 
-struct Wait_Object; /* scheduler.h */
+/* Something a thread can wait on (scheduler.h wait_object_signal / clear).
+ * A thread is one: signaled when it exits. */
+typedef struct Wait_Object {
+  bool signaled;
+} Wait_Object;
 
 /* What every thread needs from the process it belongs to. Borrowed
  * pointers; all outlive the threads. */
@@ -117,6 +131,11 @@ typedef struct Guest_Thread {
   uint64_t last_round;     /* scheduler round it last ran in (0 = never) */
   uint64_t clock_vt;       /* its virtual-time clock when it last stopped: a thread's
                             * CNTVCT_EL0 never goes back, even across cores */
+
+  /* Kernel object fields (v3.49; written by the thread pool and the
+   * threading SVCs). */
+  uint64_t thread_id;      /* GetThreadId; unique within the pool's life, never 0 */
+  Wait_Object exit_signal; /* signaled when the thread exits */
 } Guest_Thread;
 
 /* Allocates a TLS block, creates a CPU_State bound to env->vmm with the
@@ -135,5 +154,61 @@ Error thread_create(const Thread_Env *env, const Thread_Create_Params *params,
 /* Destroys the state and frees the TLS block; zeroes `thread`. Safe on a
  * zeroed Guest_Thread. */
 void thread_destroy(const Thread_Env *env, Guest_Thread *thread);
+
+/* ------------------------------------------------------------------ */
+/* Thread pool                                                          */
+/* ------------------------------------------------------------------ */
+
+/* Threads per process. Equal to the scheduler's table (scheduler.h
+ * SCHEDULER_MAX_THREADS), which static-asserts it. */
+#define THREAD_POOL_CAPACITY 128u
+#define THREAD_POOL_NO_SLOT ((uint32_t)0xFFFFFFFF)
+#define THREAD_ID_FIRST ((uint64_t)1)
+
+typedef struct Thread_Pool_Slot {
+  Guest_Thread *thread;  /* &storage, or the adopted thread; NULL when free */
+  Guest_Thread storage;  /* stays zeroed for an adopted thread */
+  uint32_t handle_refs;  /* open handles naming this slot */
+} Thread_Pool_Slot;
+
+typedef struct Thread_Pool {
+  Thread_Pool_Slot slots[THREAD_POOL_CAPACITY];
+  uint64_t next_thread_id;
+} Thread_Pool;
+
+/* Empties the pool without destroying anything (a fresh pool). */
+void thread_pool_init(Thread_Pool *pool);
+
+/* Takes `thread` (owned elsewhere, e.g. the emulator's main thread) into
+ * the lowest free slot and gives it the next thread id.
+ *   RESULT_INVALID_ARGUMENT NULL
+ *   RESULT_OUT_OF_MEMORY    no free slot */
+Error thread_pool_adopt(Thread_Pool *pool, Guest_Thread *thread, uint32_t *out_slot);
+
+/* thread_create into the lowest free slot's storage, with the next
+ * thread id. On failure the slot stays free.
+ *   RESULT_OUT_OF_MEMORY    no free slot (the SVC reports OutOfResource)
+ *   anything thread_create returns */
+Error thread_pool_create(Thread_Pool *pool, const Thread_Env *env,
+                         const Thread_Create_Params *params, uint32_t *out_slot);
+
+/* The thread in `slot`; NULL if out of range or free. */
+Guest_Thread *thread_pool_get(Thread_Pool *pool, uint32_t slot);
+/* The slot holding `thread`; THREAD_POOL_NO_SLOT if none. */
+uint32_t thread_pool_slot_of(const Thread_Pool *pool, const Guest_Thread *thread);
+
+/* A handle to `slot` was opened / closed. Closing never frees: see
+ * thread_pool_sweep. */
+void thread_pool_ref(Thread_Pool *pool, uint32_t slot);
+void thread_pool_unref(Thread_Pool *pool, uint32_t slot);
+
+/* Reclaims every slot whose thread is DEAD with no handle left, except
+ * `running` (the thread inside run() now, or NULL): created threads are
+ * thread_destroy'd, adopted ones just released. Returns how many. */
+uint32_t thread_pool_sweep(Thread_Pool *pool, const Thread_Env *env, const Guest_Thread *running);
+
+/* Program unload: destroys every created thread and releases every slot,
+ * whatever its state; the pool is fresh afterwards. */
+void thread_pool_reset(Thread_Pool *pool, const Thread_Env *env);
 
 #endif /* SWITCH_HLE_KERNEL_THREAD_H */

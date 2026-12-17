@@ -17,7 +17,9 @@
 #include "common/arena.h"
 #include "emulator.h"
 #include "hle/hle.h"
+#include "hle/kernel/scheduler.h"
 #include "hle/kernel/svc_ipc.h"
+#include "hle/kernel/thread.h"
 #include "hle/loader/nca_parse.h"
 #include "ipc_fixtures.h"
 #include "loader_fixtures.h"
@@ -347,6 +349,47 @@ static void test_full_handle_table(Test_Env *env) {
   CHECK(sessions_in_use(&env->emu) == 1);
 }
 
+/* v3.49: the command buffer is the calling thread's TLS block, not the
+ * main thread's. */
+static void test_request_from_another_thread(Test_Env *env) {
+  const uint32_t sm_handle = connect_sm(env);
+  env->regs->x[1] = 0x1000000; /* entry: never run here */
+  env->regs->x[2] = 0;
+  env->regs->x[3] = env->emu.process.main_thread_stack.base + STACK_BYTES;
+  env->regs->x[4] = 40;
+  env->regs->x[5] = 0;
+  svc(env, 0x08u /* CreateThread */);
+  CHECK(env->regs->x[0] == HLE_RESULT_SUCCESS);
+  uint32_t slot = 0;
+  CHECK(handle_table_get(&env->emu.hle.handles, (uint32_t)env->regs->x[1], KERNEL_OBJECT_THREAD,
+                         NULL, &slot));
+  Guest_Thread *worker = thread_pool_get(&env->emu.threads, slot);
+  CHECK(worker != NULL && worker->tls_gva != env->emu.process.main_thread_tls_gva);
+
+  uint8_t main_before[TLS_IPC_COMMAND_BUFFER_BYTES];
+  memset(main_before, 0xEE, sizeof(main_before));
+  CHECK_OK(vmm_write_block(env->emu.vmm, env->emu.process.main_thread_tls_gva, main_before,
+                           sizeof(main_before)));
+  uint8_t buf[TLS_IPC_COMMAND_BUFFER_BYTES];
+  fixture_ipc_load(buf, &k_fixture_get_service_fsp);
+  CHECK_OK(vmm_write_block(env->emu.vmm, worker->tls_gva, buf, sizeof(buf)));
+
+  CPU_Register_File *worker_regs = env->emu.cpu_backend->get_register_file(worker->cpu_state);
+  worker_regs->x[0] = sm_handle;
+  env->emu.scheduler.current = worker;
+  hle_on_svc(worker->cpu_state, SVC_SEND_SYNC_REQUEST, &env->emu.hle);
+  env->emu.scheduler.current = NULL;
+  CHECK(worker_regs->x[0] == HLE_RESULT_SUCCESS);
+
+  CHECK_OK(vmm_read_block(env->emu.vmm, worker->tls_gva, buf, sizeof(buf)));
+  Fixture_Libnx_Response view;
+  CHECK(fixture_libnx_read_response(buf, &view));
+  CHECK(view.result == HLE_RESULT_SUCCESS && view.num_move_handles == 1);
+  uint8_t main_after[TLS_IPC_COMMAND_BUFFER_BYTES];
+  read_tls(env, main_after);
+  CHECK(memcmp(main_before, main_after, sizeof(main_after)) == 0);
+}
+
 /* --- Program lifecycle --- */
 
 static void test_sessions_do_not_survive_unload(Test_Env *env, const Byte_Source *nca) {
@@ -374,6 +417,9 @@ int main(void) {
   test_libnx_sm_session(&env);
   test_out_object_without_free_slot(&env);
   test_write_back_fault_closes_new_session(&env);
+  test_request_from_another_thread(&env);
+  emulator_unload_program(&env.emu);
+  load(&env, &nca);
   test_full_handle_table(&env);
   emulator_unload_program(&env.emu);
   load(&env, &nca);

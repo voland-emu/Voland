@@ -56,6 +56,8 @@ Error emulator_create(Emulator* out) {
    * hle_context_init() has even run (see hle.h's doc comment). */
   hle_context_init(&out->hle, out->cpu_backend, out->vmm, &out->process, &out->pages);
   out->hle.scheduler = &out->scheduler;
+  thread_pool_init(&out->threads);
+  out->hle.threads = &out->threads;
   out->cpu_backend->set_svc_handler(out->cpu_state, hle_on_svc);
   out->cpu_backend->set_undefined_handler(out->cpu_state, hle_on_undefined);
 
@@ -129,16 +131,37 @@ static Error start_main_thread(Emulator* emulator) {
   if (error_is_ok(err)) err = scheduler_start_thread(&emulator->scheduler, main_thread);
   if (!error_is_ok(err)) return err;
 
-  /* v3.49: the process's first handle names the main thread, as the entry
-   * ABI has already told the guest (X1, process.h). */
+  /* v3.49: the main thread is a kernel object like any other - slot 0 of
+   * the pool, and the process's first handle, which the entry ABI has
+   * already put in X1 (process.h). */
+  uint32_t slot = 0;
+  err = thread_pool_adopt(&emulator->threads, main_thread, &slot);
+  if (!error_is_ok(err)) return err;
   uint32_t handle = HANDLE_INVALID;
-  err = handle_table_add(&emulator->hle.handles, KERNEL_OBJECT_THREAD, 0, &handle);
+  err = handle_table_add(&emulator->hle.handles, KERNEL_OBJECT_THREAD, slot, &handle);
   if (!error_is_ok(err)) return err;
   if (handle != PROCESS_MAIN_THREAD_HANDLE) {
     return ERR(RESULT_INVALID_ARGUMENT,
                "start_main_thread: the main thread's handle is not the entry ABI's");
   }
+  thread_pool_ref(&emulator->threads, slot);
   return OK;
+}
+
+/* Every per-process thread object and handle goes: the scheduler first
+ * (it points into the pool), then the pool (its threads' TLS blocks and
+ * CPU states), then the handle table. */
+static void reset_threads(Emulator* emulator) {
+  scheduler_reset(&emulator->scheduler);
+  const Thread_Env env = {
+      .backend = emulator->cpu_backend,
+      .vmm = emulator->vmm,
+      .tls = &emulator->process.tls,
+      .hle = &emulator->hle,
+  };
+  thread_pool_reset(&emulator->threads, &env);
+  hle_reset_process_state(&emulator->hle);
+  memset(&emulator->main_thread, 0, sizeof(emulator->main_thread));
 }
 
 /* Steps 2-4 for either input: bootstrap the process, then arm the main
@@ -154,8 +177,7 @@ static Error bootstrap_and_enter(Emulator* emulator, const Process_Bootstrap_Par
   err = process_enter_main_thread(&emulator->process, emulator->cpu_backend, emulator->cpu_state);
   if (error_is_ok(err)) err = start_main_thread(emulator);
   if (!error_is_ok(err)) {
-    scheduler_reset(&emulator->scheduler);
-    hle_reset_process_state(&emulator->hle);
+    reset_threads(emulator);
     process_teardown(&emulator->process, emulator->vmm, &emulator->pages);
     page_allocator_reset(&emulator->pages);
   }
@@ -270,11 +292,9 @@ Error emulator_load_program(Emulator* emulator, const Byte_Source* nca_source,
 
 void emulator_unload_program(Emulator* emulator) {
   if (!emulator || !emulator->program_loaded) return;
+  reset_threads(emulator);
   process_teardown(&emulator->process, emulator->vmm, &emulator->pages);
   page_allocator_reset(&emulator->pages);
-  hle_reset_process_state(&emulator->hle);
-  scheduler_reset(&emulator->scheduler);
-  memset(&emulator->main_thread, 0, sizeof(emulator->main_thread));
   emulator->program_loaded = false;
 }
 

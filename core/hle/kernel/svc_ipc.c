@@ -182,19 +182,3 @@ void hle_svc_send_sync_request(HLE_Context *context, CPU_State *cpu_state) {
 
   regs->x[0] = HLE_RESULT_SUCCESS;
 }
-
-void hle_svc_close_handle(HLE_Context *context, CPU_State *cpu_state) {
-  CPU_Register_File *regs = context->cpu_backend->get_register_file(cpu_state);
-  uint32_t slot = 0;
-  /* Sessions are the only kind a guest can close yet; the main thread's
-   * handle stays open. */
-  if (!handle_table_get(&context->handles, (uint32_t)regs->x[0], KERNEL_OBJECT_SESSION, NULL,
-                        &slot)) {
-    regs->x[0] = HLE_RESULT_INVALID_HANDLE;
-    return;
-  }
-  (void)handle_table_remove(&context->handles, (uint32_t)regs->x[0], NULL, NULL);
-  const bool freed = ipc_session_free(&context->sessions, slot);
-  SWITCH_ASSERT_ALWAYS(freed, "CloseHandle: a session handle named a free slot");
-  regs->x[0] = HLE_RESULT_SUCCESS;
-}

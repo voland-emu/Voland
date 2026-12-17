@@ -391,7 +391,7 @@ void scheduler_yield_current(Scheduler *sched, Scheduler_Yield kind) {
 
 int32_t scheduler_wait_current(Scheduler *sched, Wait_Object *const *objects, uint32_t count,
                                uint64_t timeout_ns) {
-  if (!sched || !sched->current || !objects || count == 0 || count > THREAD_MAX_WAIT_OBJECTS) {
+  if (!sched || !sched->current || (!objects && count > 0) || count > THREAD_MAX_WAIT_OBJECTS) {
     return SCHEDULER_WAIT_INVALID;
   }
   for (uint32_t i = 0; i < count; i++) {
@@ -423,6 +423,14 @@ void wait_object_signal(Scheduler *sched, Wait_Object *object) {
       }
     }
   }
+}
+
+bool scheduler_wake_thread(Scheduler *sched, Guest_Thread *thread, Thread_Wait_Status status) {
+  if (!sched || !thread || thread->run_state != THREAD_WAITING || status == THREAD_WAIT_NONE) {
+    return false;
+  }
+  wake(sched, thread, status, 0);
+  return true;
 }
 
 void wait_object_clear(Wait_Object *object) {

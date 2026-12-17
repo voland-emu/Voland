@@ -81,16 +81,12 @@
 #define SCHEDULER_FRAMES_PER_SECOND 60u
 #define SCHEDULER_PACING_LEAD_CYCLES (VT_CPU_HZ / SCHEDULER_FRAMES_PER_SECOND)
 
-#define SCHEDULER_MAX_THREADS 128u
+#define SCHEDULER_MAX_THREADS THREAD_POOL_CAPACITY /* one entry per pool slot */
 #define SCHEDULER_NO_DEADLINE UINT64_MAX
 /* scheduler_sleep_current / scheduler_wait_current: no timeout. */
 #define SCHEDULER_TIMEOUT_INFINITE UINT64_MAX
 /* Scheduler_Slice.timeout_ms when the core waits for the host, not a time. */
 #define SCHEDULER_SLICE_WAIT_FOREVER UINT32_MAX
-
-typedef struct Wait_Object {
-  bool signaled;
-} Wait_Object;
 
 typedef enum Scheduler_Yield {
   SCHEDULER_YIELD_NO_MIGRATION = 0,   /* SleepThread(0): back of its priority */
@@ -199,12 +195,15 @@ uint64_t scheduler_now(const Scheduler *sched);
  * cycles); ns 0 is not a sleep (see scheduler_yield_current). */
 void scheduler_sleep_current(Scheduler *sched, uint64_t ns);
 void scheduler_yield_current(Scheduler *sched, Scheduler_Yield kind);
-/* The current thread waits on `objects` (1..THREAD_MAX_WAIT_OBJECTS).
+/* The current thread waits on `objects` (0..THREAD_MAX_WAIT_OBJECTS).
  * Returns the index of the first object already signaled, without
  * blocking; else, with timeout_ns 0, SCHEDULER_WAIT_TIMED_OUT; else
- * SCHEDULER_WAIT_BLOCKED: the thread is WAITING until a signal or
- * timeout_ns (SCHEDULER_TIMEOUT_INFINITE: none). SCHEDULER_WAIT_INVALID
- * for no current thread or a bad count. */
+ * SCHEDULER_WAIT_BLOCKED: the thread is WAITING until a signal,
+ * scheduler_wake_thread, or timeout_ns (SCHEDULER_TIMEOUT_INFINITE:
+ * none). With count 0 (objects may be NULL) only a wake or the timeout
+ * ends the wait: the kernel's own queues (mutexes, condition variables)
+ * wait this way. SCHEDULER_WAIT_INVALID for no current thread, a bad
+ * count, or a NULL object. */
 #define SCHEDULER_WAIT_BLOCKED (-1)
 #define SCHEDULER_WAIT_TIMED_OUT (-2)
 #define SCHEDULER_WAIT_INVALID (-3)
@@ -212,6 +211,11 @@ int32_t scheduler_wait_current(Scheduler *sched, Wait_Object *const *objects, ui
                                uint64_t timeout_ns);
 
 void wait_object_signal(Scheduler *sched, Wait_Object *object);
+/* Ends `thread`'s wait now with `status` (SIGNALED with index 0, or
+ * CANCELLED; TIMED_OUT is the deadline's), through the wake handler like
+ * any wake. False, nothing changed, if it is not WAITING (a sleep is not
+ * a wait) or `status` is NONE. */
+bool scheduler_wake_thread(Scheduler *sched, Guest_Thread *thread, Thread_Wait_Status status);
 void wait_object_clear(Wait_Object *object);
 
 /* Priority 0..63 and the affinity mask (non-empty within the usable
