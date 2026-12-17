@@ -465,6 +465,148 @@ static unsigned test_conversions(void) {
   return failures;
 }
 
+
+/* ------------------------------------------------------------------ */
+/* SIMD-2: FMULX, the fused steps, the estimates, FRECPX, FCVTXN.        */
+/* ------------------------------------------------------------------ */
+
+typedef enum Simd_Op { MULX, RECPS, RSQRTS, RECPE, RSQRTE, RECPX, URECPE, URSQRTE, CVTXN } Simd_Op;
+
+typedef struct Simd_Case {
+  int line;
+  Simd_Op op;
+  bool dbl;
+  uint32_t fpcr;
+  uint64_t a, b;
+  uint64_t expect;
+  uint32_t flags;
+} Simd_Case;
+
+#define S2(op, fpcr, a, b, expect, flags) {__LINE__, op, false, fpcr, a, b, expect, flags}
+#define D2(op, fpcr, a, b, expect, flags) {__LINE__, op, true, fpcr, a, b, expect, flags}
+
+/* Known anchors: FRECPE(1.0) = FRSQRTE(1.0) = 0.998046875 (0x3F7F8000),
+ * URECPE(0.5) = 0xFF800000. The rest were produced by an independent model
+ * of the Arm ARM pseudocode (Python Fractions) and checked by hand where the
+ * comment states a value. */
+static const Simd_Case SIMD_CASES[] = {
+  S2(MULX, RN, UINT64_C(0x00000000), UINT64_C(0x7F800000), UINT64_C(0x40000000), 0), /* 0 * inf = +2 */
+  S2(MULX, RN, UINT64_C(0x80000000), UINT64_C(0x7F800000), UINT64_C(0xC0000000), 0), /* -0 * inf = -2 */
+  D2(MULX, RN, UINT64_C(0xFFF0000000000000), UINT64_C(0x0000000000000000), UINT64_C(0xC000000000000000), 0), /* -inf * 0 = -2 */
+  S2(MULX, RN, UINT64_C(0x40400000), UINT64_C(0x3F000000), UINT64_C(0x3FC00000), 0), /* a plain product otherwise */
+  S2(MULX, RN, UINT64_C(0x7F800001), UINT64_C(0x00000000), UINT64_C(0x7FC00001), IOC), /* NaN first: quieted */
+  S2(MULX, RN | FZ, UINT64_C(0x00000001), UINT64_C(0x7F800000), UINT64_C(0x40000000), IDC), /* FZ: a denormal is zero, so 2.0 */
+  D2(MULX, RZ, UINT64_C(0x7FEFFFFFFFFFFFFF), UINT64_C(0x4000000000000000), UINT64_C(0x7FEFFFFFFFFFFFFF), OFC | IXC), /* overflow toward zero: max normal */
+  S2(RECPS, RN, UINT64_C(0x40000000), UINT64_C(0x3F000000), UINT64_C(0x3F800000), 0), /* 2 - 2*0.5 = 1 */
+  S2(RECPS, RN, UINT64_C(0x3F800000), UINT64_C(0x40000000), UINT64_C(0x00000000), 0), /* 2 - 1*2 = 0: +0 */
+  S2(RECPS, RM, UINT64_C(0x3F800000), UINT64_C(0x40000000), UINT64_C(0x80000000), 0), /* 2 - 1*2 = 0: -0 toward minus infinity */
+  S2(RECPS, RN, UINT64_C(0x00000000), UINT64_C(0x7F800000), UINT64_C(0x40000000), 0), /* 0 * inf: +2 */
+  D2(RECPS, RN, UINT64_C(0x7FF0000000000000), UINT64_C(0x4000000000000000), UINT64_C(0xFFF0000000000000), 0), /* inf * 2: 2 - inf = -inf */
+  S2(RECPS, RN, UINT64_C(0x7FC00001), UINT64_C(0x3F800000), UINT64_C(0xFFC00001), 0), /* a NaN in the first operand comes back negated */
+  S2(RECPS, RN | DN, UINT64_C(0x7FC00001), UINT64_C(0x3F800000), UINT64_C(0x7FC00000), 0), /* DN: the default NaN */
+  D2(RECPS, RN, UINT64_C(0x3FF0000000000001), UINT64_C(0x3FEFFFFFFFFFFFFE), UINT64_C(0x3FF0000000000000), IXC), /* fused: 2 - (1+u)(1-2u) keeps every bit */
+  S2(RECPS, RN, UINT64_C(0x3F800001), UINT64_C(0x3F7FFFFE), UINT64_C(0x3F800000), IXC), /* fused, single */
+  S2(RSQRTS, RN, UINT64_C(0x3F800000), UINT64_C(0x3F800000), UINT64_C(0x3F800000), 0), /* (3 - 1) / 2 = 1 */
+  S2(RSQRTS, RN, UINT64_C(0x40400000), UINT64_C(0x3F800000), UINT64_C(0x00000000), 0), /* (3 - 3) / 2 = +0 */
+  S2(RSQRTS, RN, UINT64_C(0x00000000), UINT64_C(0xFF800000), UINT64_C(0x3FC00000), 0), /* 0 * -inf: +1.5 */
+  D2(RSQRTS, RN, UINT64_C(0x3FF0000000000000), UINT64_C(0x4000000000000000), UINT64_C(0x3FE0000000000000), 0), /* (3 - 2) / 2 = 0.5 */
+  D2(RSQRTS, RN, UINT64_C(0x3FF0000000000001), UINT64_C(0x4007FFFFFFFFFFFE), UINT64_C(0x3CA0000000000004), 0), /* fused and halved once */
+  S2(RSQRTS, RN, UINT64_C(0x7F800001), UINT64_C(0x3F800000), UINT64_C(0xFFC00001), IOC), /* a signaling NaN: quieted and negated */
+  S2(RECPE, RN, UINT64_C(0x3F800000), UINT64_C(0x00000000), UINT64_C(0x3F7F8000), 0), /* 1.0: 0.998046875 */
+  S2(RECPE, RN, UINT64_C(0x40000000), UINT64_C(0x00000000), UINT64_C(0x3EFF8000), 0), /* 2.0 */
+  S2(RECPE, RN, UINT64_C(0x3FC00000), UINT64_C(0x00000000), UINT64_C(0x3F2A8000), 0), /* 1.5 */
+  D2(RECPE, RN, UINT64_C(0x3FF0000000000000), UINT64_C(0x0000000000000000), UINT64_C(0x3FEFF00000000000), 0), /* 1.0 */
+  D2(RECPE, RN, UINT64_C(0xC00921FB54442D18), UINT64_C(0x0000000000000000), UINT64_C(0xBFD4600000000000), 0), /* -pi */
+  S2(RECPE, RN, UINT64_C(0x00000000), UINT64_C(0x00000000), UINT64_C(0x7F800000), DZC), /* +0: +inf, DZC */
+  S2(RECPE, RN, UINT64_C(0x80000000), UINT64_C(0x00000000), UINT64_C(0xFF800000), DZC), /* -0: -inf */
+  S2(RECPE, RN, UINT64_C(0xFF800000), UINT64_C(0x00000000), UINT64_C(0x80000000), 0), /* -inf: -0 */
+  S2(RECPE, RN, UINT64_C(0x7F800001), UINT64_C(0x00000000), UINT64_C(0x7FC00001), IOC), /* signaling NaN */
+  S2(RECPE, RN, UINT64_C(0x00000001), UINT64_C(0x00000000), UINT64_C(0x7F800000), OFC | IXC), /* smallest denormal: overflows to inf */
+  S2(RECPE, RZ, UINT64_C(0x00000001), UINT64_C(0x00000000), UINT64_C(0x7F7FFFFF), OFC | IXC), /* ...or to the largest normal toward zero */
+  S2(RECPE, RP, UINT64_C(0x80000001), UINT64_C(0x00000000), UINT64_C(0xFF7FFFFF), OFC | IXC), /* -denormal toward plus infinity: -max */
+  S2(RECPE, RM, UINT64_C(0x80000001), UINT64_C(0x00000000), UINT64_C(0xFF800000), OFC | IXC), /* -denormal toward minus infinity: -inf */
+  D2(RECPE, RN, UINT64_C(0x0000000000000001), UINT64_C(0x0000000000000000), UINT64_C(0x7FF0000000000000), OFC | IXC), /* double, smallest denormal */
+  S2(RECPE, RN, UINT64_C(0x00200000), UINT64_C(0x00000000), UINT64_C(0x7F7F8000), 0), /* denormal 2^-128: 2^128 overflows */
+  S2(RECPE, RN, UINT64_C(0x00400000), UINT64_C(0x00000000), UINT64_C(0x7EFF8000), 0), /* denormal 2^-127: estimate from fraction<50:0> */
+  S2(RECPE, RN, UINT64_C(0x00300000), UINT64_C(0x00000000), UINT64_C(0x7F2A8000), 0), /* denormal with fraction<51> clear: exp -1 */
+  D2(RECPE, RN, UINT64_C(0x0008000000000000), UINT64_C(0x0000000000000000), UINT64_C(0x7FDFF00000000000), 0), /* double denormal 2^-1023 */
+  S2(RECPE, RN, UINT64_C(0x7E800000), UINT64_C(0x00000000), UINT64_C(0x007FC000), 0), /* 2^126: result is a denormal */
+  S2(RECPE, RN | FZ, UINT64_C(0x7E800000), UINT64_C(0x00000000), UINT64_C(0x00000000), UFC), /* FZ: that denormal is flushed, UFC */
+  S2(RECPE, RN, UINT64_C(0x7F7FFFFF), UINT64_C(0x00000000), UINT64_C(0x00200000), 0), /* largest normal: result_exp -1 */
+  S2(RECPE, RN | FZ, UINT64_C(0x00000001), UINT64_C(0x00000000), UINT64_C(0x7F800000), DZC | IDC), /* FZ: a denormal input is zero: inf, DZC */
+  S2(RSQRTE, RN, UINT64_C(0x3F800000), UINT64_C(0x00000000), UINT64_C(0x3F7F8000), 0), /* 1.0 (odd exponent) */
+  S2(RSQRTE, RN, UINT64_C(0x40800000), UINT64_C(0x00000000), UINT64_C(0x3EFF8000), 0), /* 4.0 */
+  S2(RSQRTE, RN, UINT64_C(0x40000000), UINT64_C(0x00000000), UINT64_C(0x3F348000), 0), /* 2.0 (even exponent) */
+  D2(RSQRTE, RN, UINT64_C(0x4000000000000000), UINT64_C(0x0000000000000000), UINT64_C(0x3FE6900000000000), 0), /* double 2.0 */
+  D2(RSQRTE, RN, UINT64_C(0x400921FB54442D18), UINT64_C(0x0000000000000000), UINT64_C(0x3FE2100000000000), 0), /* pi */
+  S2(RSQRTE, RN, UINT64_C(0x00000000), UINT64_C(0x00000000), UINT64_C(0x7F800000), DZC), /* +0: +inf, DZC */
+  S2(RSQRTE, RN, UINT64_C(0x80000000), UINT64_C(0x00000000), UINT64_C(0xFF800000), DZC), /* -0: -inf, DZC */
+  S2(RSQRTE, RN, UINT64_C(0xBF800000), UINT64_C(0x00000000), UINT64_C(0x7FC00000), IOC), /* negative: invalid */
+  S2(RSQRTE, RN, UINT64_C(0x7F800000), UINT64_C(0x00000000), UINT64_C(0x00000000), 0), /* +inf: +0 */
+  S2(RSQRTE, RN, UINT64_C(0x00000001), UINT64_C(0x00000000), UINT64_C(0x64B48000), 0), /* smallest denormal: normalized */
+  S2(RSQRTE, RN, UINT64_C(0x00000003), UINT64_C(0x00000000), UINT64_C(0x64510000), 0), /* denormal, odd count */
+  D2(RSQRTE, RN, UINT64_C(0x0000000000000001), UINT64_C(0x0000000000000000), UINT64_C(0x617FF00000000000), 0), /* double, smallest denormal */
+  S2(RSQRTE, RN | FZ, UINT64_C(0x00000001), UINT64_C(0x00000000), UINT64_C(0x7F800000), DZC | IDC), /* FZ: a denormal is zero */
+  S2(RSQRTE, RN, UINT64_C(0x7FC00002), UINT64_C(0x00000000), UINT64_C(0x7FC00002), 0), /* quiet NaN kept */
+  S2(RECPX, RN, UINT64_C(0x3F800000), UINT64_C(0x00000000), UINT64_C(0x40000000), 0), /* 1.0: 2.0 */
+  S2(RECPX, RN, UINT64_C(0xC0490FDB), UINT64_C(0x00000000), UINT64_C(0xBF800000), 0), /* -pi: exponent inverted, fraction dropped */
+  S2(RECPX, RN, UINT64_C(0x00000000), UINT64_C(0x00000000), UINT64_C(0x7F000000), 0), /* +0: largest finite exponent */
+  S2(RECPX, RN, UINT64_C(0x80000001), UINT64_C(0x00000000), UINT64_C(0xFF000000), 0), /* -denormal: the same */
+  S2(RECPX, RN | FZ, UINT64_C(0x00000001), UINT64_C(0x00000000), UINT64_C(0x7F000000), IDC), /* FZ: flushed (IDC), same result */
+  S2(RECPX, RN, UINT64_C(0x7F800000), UINT64_C(0x00000000), UINT64_C(0x00000000), 0), /* inf: exponent 0 */
+  D2(RECPX, RN, UINT64_C(0x7FEFFFFFFFFFFFFF), UINT64_C(0x0000000000000000), UINT64_C(0x0010000000000000), 0), /* double max */
+  D2(RECPX, RN, UINT64_C(0x7FF0000000000001), UINT64_C(0x0000000000000000), UINT64_C(0x7FF8000000000001), IOC), /* signaling NaN */
+  S2(URECPE, RN, UINT64_C(0x80000000), UINT64_C(0x00000000), UINT64_C(0xFF800000), 0), /* 0.5 */
+  S2(URECPE, RN, UINT64_C(0xFFFFFFFF), UINT64_C(0x00000000), UINT64_C(0x80000000), 0), /* just under 1 */
+  S2(URECPE, RN, UINT64_C(0x7FFFFFFF), UINT64_C(0x00000000), UINT64_C(0xFFFFFFFF), 0), /* below 0.5: all ones */
+  S2(URECPE, RN, UINT64_C(0xC0000000), UINT64_C(0x00000000), UINT64_C(0xAA800000), 0), /* 0.75 */
+  S2(URSQRTE, RN, UINT64_C(0x40000000), UINT64_C(0x00000000), UINT64_C(0xFF800000), 0), /* 0.25 */
+  S2(URSQRTE, RN, UINT64_C(0x3FFFFFFF), UINT64_C(0x00000000), UINT64_C(0xFFFFFFFF), 0), /* below 0.25: all ones */
+  S2(URSQRTE, RN, UINT64_C(0x80000000), UINT64_C(0x00000000), UINT64_C(0xB4800000), 0), /* 0.5 */
+  S2(URSQRTE, RN, UINT64_C(0xFFFFFFFF), UINT64_C(0x00000000), UINT64_C(0x80000000), 0), /* just under 1 */
+  D2(CVTXN, RN, UINT64_C(0x3FF0000000000000), UINT64_C(0x0000000000000000), UINT64_C(0x3F800000), 0), /* 1.0: exact */
+  D2(CVTXN, RN, UINT64_C(0x3FF0000010000000), UINT64_C(0x0000000000000000), UINT64_C(0x3F800001), IXC), /* 1 + 2^-24: a tie, rounds to odd */
+  D2(CVTXN, RN, UINT64_C(0x3FF0000030000000), UINT64_C(0x0000000000000000), UINT64_C(0x3F800001), IXC), /* lsb already 1: truncated */
+  D2(CVTXN, RP, UINT64_C(0xBFF0000000000001), UINT64_C(0x0000000000000000), UINT64_C(0xBF800001), IXC), /* FPCR.RMode is ignored */
+  D2(CVTXN, RN, UINT64_C(0x47F0000000000000), UINT64_C(0x0000000000000000), UINT64_C(0x7F7FFFFF), OFC | IXC), /* 2^128 overflows to the largest normal */
+  D2(CVTXN, RN, UINT64_C(0x3690000000000001), UINT64_C(0x0000000000000000), UINT64_C(0x00000001), UFC | IXC), /* tiny: denormal with lsb forced */
+  D2(CVTXN, RN | FZ, UINT64_C(0x3690000000000001), UINT64_C(0x0000000000000000), UINT64_C(0x00000000), UFC), /* FZ: flushed to zero, UFC */
+  D2(CVTXN, RN, UINT64_C(0x7FF0000000000001), UINT64_C(0x0000000000000000), UINT64_C(0x7FC00000), IOC), /* signaling NaN: quieted, payload truncated */
+  D2(CVTXN, RN | DN, UINT64_C(0x7FF8000000000001), UINT64_C(0x0000000000000000), UINT64_C(0x7FC00000), 0), /* DN */
+};
+
+static uint64_t run_simd(const Simd_Case *c, A64_FP_Env *env) {
+  const uint32_t a = (uint32_t)c->a, b = (uint32_t)c->b;
+  switch (c->op) {
+    case MULX: return c->dbl ? a64_fp64_mulx(c->a, c->b, env) : a64_fp32_mulx(a, b, env);
+    case RECPS: return c->dbl ? a64_fp64_recip_step(c->a, c->b, env) : a64_fp32_recip_step(a, b, env);
+    case RSQRTS: return c->dbl ? a64_fp64_rsqrt_step(c->a, c->b, env) : a64_fp32_rsqrt_step(a, b, env);
+    case RECPE: return c->dbl ? a64_fp64_recip_estimate(c->a, env) : a64_fp32_recip_estimate(a, env);
+    case RSQRTE: return c->dbl ? a64_fp64_rsqrt_estimate(c->a, env) : a64_fp32_rsqrt_estimate(a, env);
+    case RECPX: return c->dbl ? a64_fp64_recpx(c->a, env) : a64_fp32_recpx(a, env);
+    case URECPE: return a64_unsigned_recip_estimate(a);
+    case URSQRTE: return a64_unsigned_rsqrt_estimate(a);
+    case CVTXN: return a64_fp64_to_fp32_round_odd(c->a, env);
+  }
+  return 0;
+}
+
+static unsigned test_simd(void) {
+  unsigned failed = 0;
+  for (size_t i = 0; i < sizeof(SIMD_CASES) / sizeof(SIMD_CASES[0]); i++) {
+    const Simd_Case *c = &SIMD_CASES[i];
+    A64_FP_Env env = {c->fpcr, 0};
+    const uint64_t got = run_simd(c, &env);
+    if (got != c->expect || env.flags != c->flags) {
+      fprintf(stderr,
+              "[" CHECK_NAME "] FAIL line %d: got %#" PRIx64 " flags %#x, expected %#" PRIx64 " flags %#x\n",
+              c->line, got, env.flags, c->expect, c->flags);
+      failed++;
+    }
+  }
+  return failed;
+}
+
 int main(void) {
   unsigned failures = 0;
   const size_t count = sizeof(CASES) / sizeof(CASES[0]);
@@ -481,9 +623,10 @@ int main(void) {
     }
   }
   failures += test_conversions();
+  failures += test_simd();
   CHECK(failures == 0);
   test_env_contract();
-  printf("[" CHECK_NAME "] ok (%zu vectors, %zu conversion vectors)\n", count,
-         sizeof(CVT_CASES) / sizeof(CVT_CASES[0]));
+  printf("[" CHECK_NAME "] ok (%zu vectors, %zu conversion vectors, %zu SIMD-2 vectors)\n", count,
+         sizeof(CVT_CASES) / sizeof(CVT_CASES[0]), sizeof(SIMD_CASES) / sizeof(SIMD_CASES[0]));
   return 0;
 }

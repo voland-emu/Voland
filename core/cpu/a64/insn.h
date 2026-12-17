@@ -490,6 +490,104 @@ typedef struct A64_Op_Info {
 #define A64_VIMM_ORR 1u /* ORR (vector, immediate) */
 #define A64_VIMM_AND 2u /* BIC (vector, immediate), with the pattern inverted */
 
+/* Advanced SIMD floating point (SIMD-2). Lanes are single (is_double 0) or
+ * double (1) precision. datasize is the register width for a vector form
+ * (64 or 128), the element width for a scalar form (one lane), and the
+ * source width for a reduction (VEC_FP_REDUCE) and for the narrow side of
+ * VEC_FP_CVT_PREC.
+ *
+ *   VEC_FP_ARITH3, VEC_FP_ARITH1, VEC_FP_REDUCE: aux = A64_AUX_VFP(is_double, op),
+ *     op one of the A64_VFP3_*, A64_VFP2_* or A64_VFPRED_* codes below.
+ *   VEC_FP_ELEM: A64_AUX_VFP_ELEM(is_double, op, index), op an A64_VFPE_* code;
+ *     rm is the full M:Rm register number.
+ *   VEC_FP_ROUND_INT, VEC_FP_TO_INT, VEC_FP_FROM_INT: the scalar layouts
+ *     (A64_AUX_FP_RINT, A64_AUX_FP_INT, whose 64-bit integer bit equals the
+ *     lane width here) widened by A64_AUX_VFP_WIDE with the lane width.
+ *   VEC_FP_CVT_PREC: A64_AUX_VFP_CVT(kind, wide_is_double, upper). */
+#define A64_AUX_VFP_DOUBLE_MASK 0x1u
+#define A64_AUX_VFP_OP_POS 1u
+#define A64_AUX_VFP_OP_MASK 0x7Fu
+#define A64_AUX_VFP_INDEX_POS 8u
+#define A64_AUX_VFP_INDEX_MASK 0x3u
+#define A64_AUX_VFP_DOUBLE_POS 15u
+#define A64_AUX_VFP(is_double, op) ((uint32_t)(is_double) | ((uint32_t)(op) << A64_AUX_VFP_OP_POS))
+#define A64_AUX_VFP_ELEM(is_double, op, index) \
+  (A64_AUX_VFP(is_double, op) | ((uint32_t)(index) << A64_AUX_VFP_INDEX_POS))
+#define A64_AUX_VFP_WIDE(aux, is_double) ((uint32_t)(aux) | ((uint32_t)(is_double) << A64_AUX_VFP_DOUBLE_POS))
+
+/* Operation codes: the encodings' U, a (size<1>) and opcode bits. */
+#define A64_VFP_OP3(u, a, opc) (((uint32_t)(u) << 4) | ((uint32_t)(a) << 3) | (uint32_t)(opc))
+#define A64_VFP_OP2(u, a, opc) (((uint32_t)(u) << 6) | ((uint32_t)(a) << 5) | (uint32_t)(opc))
+#define A64_VFP_OPE(u, opc) (((uint32_t)(u) << 4) | (uint32_t)(opc))
+
+/* Three-same (opcode 11xxx, its low three bits here). */
+#define A64_VFP3_FMAXNM A64_VFP_OP3(0, 0, 0)
+#define A64_VFP3_FMLA A64_VFP_OP3(0, 0, 1)
+#define A64_VFP3_FADD A64_VFP_OP3(0, 0, 2)
+#define A64_VFP3_FMULX A64_VFP_OP3(0, 0, 3)
+#define A64_VFP3_FCMEQ A64_VFP_OP3(0, 0, 4)
+#define A64_VFP3_FMAX A64_VFP_OP3(0, 0, 6)
+#define A64_VFP3_FRECPS A64_VFP_OP3(0, 0, 7)
+#define A64_VFP3_FMINNM A64_VFP_OP3(0, 1, 0)
+#define A64_VFP3_FMLS A64_VFP_OP3(0, 1, 1)
+#define A64_VFP3_FSUB A64_VFP_OP3(0, 1, 2)
+#define A64_VFP3_FMIN A64_VFP_OP3(0, 1, 6)
+#define A64_VFP3_FRSQRTS A64_VFP_OP3(0, 1, 7)
+#define A64_VFP3_FMAXNMP A64_VFP_OP3(1, 0, 0)
+#define A64_VFP3_FADDP A64_VFP_OP3(1, 0, 2)
+#define A64_VFP3_FMUL A64_VFP_OP3(1, 0, 3)
+#define A64_VFP3_FCMGE A64_VFP_OP3(1, 0, 4)
+#define A64_VFP3_FACGE A64_VFP_OP3(1, 0, 5)
+#define A64_VFP3_FMAXP A64_VFP_OP3(1, 0, 6)
+#define A64_VFP3_FDIV A64_VFP_OP3(1, 0, 7)
+#define A64_VFP3_FMINNMP A64_VFP_OP3(1, 1, 0)
+#define A64_VFP3_FABD A64_VFP_OP3(1, 1, 2)
+#define A64_VFP3_FCMGT A64_VFP_OP3(1, 1, 4)
+#define A64_VFP3_FACGT A64_VFP_OP3(1, 1, 5)
+#define A64_VFP3_FMINP A64_VFP_OP3(1, 1, 6)
+
+/* Two-register miscellaneous, other than rounding and conversions. */
+#define A64_VFP2_FCMGT_ZERO A64_VFP_OP2(0, 1, 12)
+#define A64_VFP2_FCMEQ_ZERO A64_VFP_OP2(0, 1, 13)
+#define A64_VFP2_FCMLT_ZERO A64_VFP_OP2(0, 1, 14)
+#define A64_VFP2_FABS A64_VFP_OP2(0, 1, 15)
+#define A64_VFP2_URECPE A64_VFP_OP2(0, 1, 28)
+#define A64_VFP2_FRECPE A64_VFP_OP2(0, 1, 29)
+#define A64_VFP2_FRECPX A64_VFP_OP2(0, 1, 31)
+#define A64_VFP2_FCMGE_ZERO A64_VFP_OP2(1, 1, 12)
+#define A64_VFP2_FCMLE_ZERO A64_VFP_OP2(1, 1, 13)
+#define A64_VFP2_FNEG A64_VFP_OP2(1, 1, 15)
+#define A64_VFP2_URSQRTE A64_VFP_OP2(1, 1, 28)
+#define A64_VFP2_FRSQRTE A64_VFP_OP2(1, 1, 29)
+#define A64_VFP2_FSQRT A64_VFP_OP2(1, 1, 31)
+
+/* Reductions: across lanes (FMAXNMV ...) and scalar pairwise (FADDP ...),
+ * which share their operation. */
+#define A64_VFPRED_MAXNUM A64_VFP_OP2(1, 0, 12)
+#define A64_VFPRED_ADD A64_VFP_OP2(1, 0, 13)
+#define A64_VFPRED_MAX A64_VFP_OP2(1, 0, 15)
+#define A64_VFPRED_MINNUM A64_VFP_OP2(1, 1, 12)
+#define A64_VFPRED_MIN A64_VFP_OP2(1, 1, 15)
+
+/* By element. */
+#define A64_VFPE_FMLA A64_VFP_OPE(0, 1)
+#define A64_VFPE_FMLS A64_VFP_OPE(0, 5)
+#define A64_VFPE_FMUL A64_VFP_OPE(0, 9)
+#define A64_VFPE_FMULX A64_VFP_OPE(1, 9)
+
+/* VEC_FP_CVT_PREC: FCVTL(2) widens the lower (upper) half's lanes; FCVTN(2)
+ * and FCVTXN(2) narrow into the lower half, zeroing the upper, or into the
+ * upper half, keeping the lower. wide_is_double: S<->D, else H<->S. */
+#define A64_VFPCVT_LONG 0u
+#define A64_VFPCVT_NARROW 1u
+#define A64_VFPCVT_NARROW_ODD 2u
+#define A64_AUX_VFPCVT_KIND_MASK 0x3u
+#define A64_AUX_VFPCVT_DOUBLE_POS 2u
+#define A64_AUX_VFPCVT_UPPER_POS 3u
+#define A64_AUX_VFP_CVT(kind, wide_is_double, upper)                                \
+  ((uint32_t)(kind) | ((uint32_t)(wide_is_double) << A64_AUX_VFPCVT_DOUBLE_POS) | \
+   ((uint32_t)(upper) << A64_AUX_VFPCVT_UPPER_POS))
+
 /* SVC, BRK: aux is the 16-bit immediate. HINT: aux is CRm:op2 (7 bits).
  * BARRIER: aux is CRm. MRS, MSR: imm is the system register's encoding
  * (instruction bits [20:5], as CPU_SYSREG_ENCODE in cpu.h). SYSTEM_OP:
