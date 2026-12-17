@@ -23,6 +23,9 @@ export type CPUToMainMessage =
   | { readonly type: "ready"; readonly backendName: string; readonly backendVersion: string }
   | { readonly type: "log"; readonly level: LogLevel; readonly message: string }
   | { readonly type: "halted" }
+  /* The driver ended because the core stopped (§6): reason is a StopReason
+   * (src/driver.ts), pc the stopping thread's PC or 0. */
+  | { readonly type: "stopped"; readonly reason: number; readonly pc: number }
   | { readonly type: "load-result"; readonly code: number; readonly message: string }
   | { readonly type: "error"; readonly message: string };
 

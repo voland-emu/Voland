@@ -16,6 +16,7 @@
 export interface SwitchCoreExports {
   readonly _emulator_create_ffi:  () => number;
   readonly _emulator_destroy_ffi: () => void;
+  /* Deprecated (v3.48): bypasses the scheduler; use the slice FFI below. */
   readonly _emulator_run_ffi:     (cycleBudget: bigint) => number; /* CPU_ExitReason */
   readonly _emulator_step_ffi:    () => number;                    /* CPU_ExitReason */
 
@@ -31,6 +32,16 @@ export interface SwitchCoreExports {
   readonly _emulator_load_program_ffi: (size: number, aslrSeed: number) => number;
   /* Pointer to the NUL-terminated message for the last failed load. */
   readonly _emulator_last_error_ffi:   () => number;
+
+  /* §6 driver (src/driver.ts): one scheduler slice; returns a SliceKind.
+   * hostNowMs is performance.now(). The rest of that slice is read back
+   * with the getters. The timeout is an unsigned i32: read it `>>> 0`. */
+  readonly _emulator_run_slice_ffi:         (sliceMs: number, hostNowMs: number) => number;
+  readonly _emulator_slice_timeout_ms_ffi:  () => number;
+  readonly _emulator_slice_stop_reason_ffi: () => number; /* StopReason */
+  readonly _emulator_slice_stop_pc_ffi:     () => number; /* a double: exact below 2^53 */
+  readonly _emulator_pause_ffi:  () => void;
+  readonly _emulator_resume_ffi: () => void;
 
   /* Read by the core's EM_JS voland_source_read (core/stubs/wasm_entry.c):
    * copy `size` bytes at `offset` of the selected file into linear memory
