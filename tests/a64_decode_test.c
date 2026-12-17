@@ -220,6 +220,43 @@ static void test_metadata(void) {
       CHECK(info->vec_writes == A64_VEC_RD && info->gpr_writes == 0);
     }
   }
+  /* SIMD-2: forms that accumulate or keep half of Vd read it; the rest do not. */
+  static const A64_Op vfp_reads_vd[] = {A64_OP_FMLA_V2S,         A64_OP_FMLS_V2D,          A64_OP_FMLA_ELEM_V4S,
+                                        A64_OP_FMLS_ELEM_SCALAR_D, A64_OP_FCVTN2_8H,       A64_OP_FCVTXN2_4S,
+                                        A64_OP_FMLA_ELEM_V2D,      A64_OP_FCVTN2_4S};
+  for (size_t i = 0; i < sizeof(vfp_reads_vd) / sizeof(vfp_reads_vd[0]); i++) {
+    CHECK(info_of(vfp_reads_vd[i])->vec_reads & A64_VEC_RD);
+  }
+  static const A64_Op vfp_keeps_no_vd[] = {A64_OP_FADD_V4S,  A64_OP_FCVTN_4H,       A64_OP_FCVTL2_4S,
+                                           A64_OP_FMUL_ELEM_V2D, A64_OP_FMAXNMV_V4S, A64_OP_FCVTXN_SCALAR,
+                                           A64_OP_FRECPS_SCALAR_D, A64_OP_FADDP_SCALAR_S};
+  for (size_t i = 0; i < sizeof(vfp_keeps_no_vd) / sizeof(vfp_keeps_no_vd[0]); i++) {
+    CHECK(!(info_of(vfp_keeps_no_vd[i])->vec_reads & A64_VEC_RD));
+  }
+  CHECK(info_of(A64_OP_FMLA_ELEM_V4S)->vec_reads == (A64_VEC_RN | A64_VEC_RM | A64_VEC_RD));
+  CHECK(info_of(A64_OP_FADD_V2S)->datasize == 64 && info_of(A64_OP_FADD_V2D)->datasize == 128);
+  CHECK(info_of(A64_OP_FABD_SCALAR_S)->datasize == 32 && info_of(A64_OP_FCVTXN_SCALAR)->datasize == 32);
+  CHECK(info_of(A64_OP_FADDP_SCALAR_D)->datasize == 128 && info_of(A64_OP_FCVTL2_2D)->datasize == 64);
+  /* Only bit operations, the unsigned estimates and round-toward-zero
+   * conversions ignore FPCR's mode bits. */
+  static const A64_Op vfp_mode_free[] = {A64_OP_FABS_V2S, A64_OP_FNEG_V2D, A64_OP_URECPE_V4S, A64_OP_URSQRTE_V2S,
+                                         A64_OP_FCVTZS_V4S, A64_OP_FCVTZU_SCALAR_D, A64_OP_FCVTZS_FIXED_V2D,
+                                         A64_OP_FCVTZU_FIXED_SCALAR_S};
+  for (size_t i = 0; i < sizeof(vfp_mode_free) / sizeof(vfp_mode_free[0]); i++) {
+    CHECK(!info_of(vfp_mode_free[i])->fp_mode_dependent);
+  }
+  CHECK(info_of(A64_OP_FCVTNS_SCALAR_S)->fp_mode_dependent && info_of(A64_OP_SCVTF_FIXED_V2S)->fp_mode_dependent);
+  CHECK(info_of(A64_OP_FRECPE_V4S)->fp_mode_dependent && info_of(A64_OP_FCVTL_4S)->fp_mode_dependent);
+  for (uint32_t op = 1; op < A64_OP_COUNT; op++) {
+    const A64_Op_Info *info = info_of((A64_Op)op);
+    if (info->family < A64_FAMILY_VEC_FP_ARITH3 || info->family > A64_FAMILY_VEC_FP_ELEM) continue;
+    CHECK(info->sp_operands == 0 && info->flags_read == 0 && info->flags_written == 0);
+    CHECK(info->mem_kind == A64_MEM_NONE && info->kind == A64_KIND_SEQ);
+    CHECK(info->gpr_reads == 0 && info->gpr_writes == 0);
+    CHECK(info->vec_writes == A64_VEC_RD && (info->vec_reads & A64_VEC_RN));
+    const bool two_sources = info->family == A64_FAMILY_VEC_FP_ARITH3 || info->family == A64_FAMILY_VEC_FP_ELEM;
+    CHECK(((info->vec_reads & A64_VEC_RM) != 0) == two_sources);
+  }
   /* Every FP-3 form: one FP operand and one result, no SP, no flags, no memory. */
   for (uint32_t op = 1; op < A64_OP_COUNT; op++) {
     const A64_Op_Info *info = info_of((A64_Op)op);
@@ -243,7 +280,8 @@ static void test_metadata(void) {
     CHECK(info->jit_tier == 0);
     CHECK(!info->fp_mode_dependent ||
           (info->family >= A64_FAMILY_FP_ARITH1 && info->family <= A64_FAMILY_FP_CCMP) ||
-          (info->family >= A64_FAMILY_FP_CVT_PREC && info->family <= A64_FAMILY_FP_FROM_INT));
+          (info->family >= A64_FAMILY_FP_CVT_PREC && info->family <= A64_FAMILY_FP_FROM_INT) ||
+          (info->family >= A64_FAMILY_VEC_FP_ARITH3 && info->family <= A64_FAMILY_VEC_FP_ELEM));
     CHECK(info->kind <= A64_KIND_WAIT);
     CHECK(a64_op_name((uint16_t)op) != NULL && a64_op_name((uint16_t)op)[0] != '\0');
     CHECK(info->mem_kind == A64_MEM_NONE ? info->mem_count == 0 : info->mem_count >= 1);
@@ -298,8 +336,6 @@ static void test_rejections(void) {
   expect_rejected(0x0E614820u, "sqxtn v0.4h, v1.4s (SIMD-4)");
   expect_rejected(0x6E602820u, "uaddlp v0.4s, v1.8h (SIMD-4)");
   expect_rejected(0x4F237420u, "sqshl v0.4s, v1.4s, #3 (SIMD-4)");
-  expect_rejected(0x4E22D420u, "fadd v0.4s, v1.4s, v2.4s (SIMD-2)");
-  expect_rejected(0x4F3DE420u, "scvtf v0.4s, v1.4s, #3 (SIMD-2)");
   expect_rejected(0x4F03FE00u, "fmov v0.8h, #1.0: ARMv8.2 FP16");
   expect_rejected(0x4E829420u, "sdot v0.4s, v1.16b, v2.16b: ARMv8.2 dot product");
   /* Advanced SIMD integer (SIMD-1): reserved arrangements and fields. */
@@ -333,6 +369,29 @@ static void test_rejections(void) {
   expect_rejected(0x0EC23820u, "zip1 with 64-bit lanes and Q = 0");
   expect_rejected(0x4E020820u, "permute opcode 000");
   expect_rejected(0x2E024020u, "ext with Q = 0 and imm4 = 8");
+  /* Advanced SIMD floating point (SIMD-2): reserved arrangements, unallocated
+   * opcodes, and the half-precision and later-architecture neighbours. */
+  expect_rejected(0x0E62D420u, "fadd with sz = 1 and Q = 0 (.1d)");
+  expect_rejected(0x4EA2DC20u, "fp three-same, U 0, a 1, opcode 11011 (unallocated)");
+  expect_rejected(0x0E22EC20u, "fmlal v0.2s, v1.2h, v2.2h: ARMv8.2 FHM");
+  expect_rejected(0x4E421420u, "fadd v0.8h, v1.8h, v2.8h: ARMv8.2 FP16");
+  expect_rejected(0x0EE1D820u, "frecpe with sz = 1 and Q = 0");
+  expect_rejected(0x2E216820u, "fcvtxn with sz = 0");
+  expect_rejected(0x4EE1C820u, "urecpe with sz = 1");
+  expect_rejected(0x4EA1F820u, "frecpx v0.4s: scalar only");
+  expect_rejected(0x5EA0F820u, "fabs in the AdvSIMD scalar class");
+  expect_rejected(0x2E30C820u, "fmaxnmv with Q = 0");
+  expect_rejected(0x6E70C820u, "fmaxnmv with sz = 1");
+  expect_rejected(0x4E30C820u, "fmaxnmv h0, v1.8h: ARMv8.2 FP16");
+  expect_rejected(0x5E30D820u, "faddp h0, v1.2h: ARMv8.2 FP16");
+  expect_rejected(0x4FE21020u, "fmla v0.2d by element with L = 1");
+  expect_rejected(0x0FC21020u, "fmla .2d by element with Q = 0");
+  expect_rejected(0x4F021020u, "fmla v0.8h, v1.8h, v2.h[0]: ARMv8.2 FP16");
+  expect_rejected(0x4F15FC20u, "fcvtzs v0.8h, v1.8h, #11: ARMv8.2 FP16");
+  expect_rejected(0x4F08FC20u, "fcvtzs fixed point with immh = 0001");
+  expect_rejected(0x0F40E420u, "scvtf fixed point .2d with Q = 0");
+  expect_rejected(0x6E82C420u, "fcmla v0.4s, v1.4s, v2.4s, #0: ARMv8.3");
+  expect_rejected(0x6E21E820u, "frint32x v0.4s, v1.4s: ARMv8.5");
   /* SIMD&FP loads/stores (FP-1): unallocated members of the classes. */
   expect_rejected(0xEC400440u, "ldnp with opc 3 and V = 1");
   expect_rejected(0xEC000440u, "stnp with opc 3 and V = 1");
