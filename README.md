@@ -4,7 +4,7 @@ A Nintendo Switch emulator targeting the web as a primary platform, with native 
 
 Play Switch games in your browser. No installation. No setup beyond providing your own keys and games.
 
-> **Status:** Utilized some AI to make voland-full, complete with interpreter
+> **Status:** Coding SIMD-2, completed: SIMD-1, FP1/2/3
 ---
 
 ## Why web-first
