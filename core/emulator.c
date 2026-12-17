@@ -6,6 +6,7 @@
 #include "hle/loader/exefs.h"
 #include "hle/loader/nca_parse.h"
 #include "hle/loader/npdm.h"
+#include "hle/loader/nro.h"
 
 #include <string.h>
 
@@ -82,19 +83,57 @@ void emulator_destroy(Emulator* emulator) {
   memset(emulator, 0, sizeof(*emulator));
 }
 
-/* §12 "what load a game actually does", step 1 through 4, with the §1.6
- * encrypted-input diagnosis surfaced before any structural parse. */
-Error emulator_load_program(Emulator* emulator, const Byte_Source* nca_source,
-                            uint64_t aslr_seed) {
-  if (!emulator || !nca_source) {
-    return ERR(RESULT_INVALID_ARGUMENT, "emulator_load_program: NULL argument");
-  }
-  if (emulator->program_loaded) {
-    return ERR(RESULT_INVALID_ARGUMENT,
-               "emulator_load_program: a program is already loaded; unload it first");
-  }
+/* An NRO needs no staging (segments are a raw copy), but the bootstrap
+ * takes a scratch arena; one page is ample. */
+#define EMULATOR_NRO_SCRATCH_BYTES ((size_t)4096)
 
-  /* Step 1: NCA -> ExeFS -> npdm. */
+/* Steps 2-4 for either input: bootstrap the process, then arm the main
+ * thread. On failure nothing stays mapped and the page allocator is
+ * reset (nothing else has allocated from it yet). */
+static Error bootstrap_and_enter(Emulator* emulator, const Process_Bootstrap_Params* params) {
+  Error err = process_bootstrap(params, &emulator->process);
+  if (!error_is_ok(err)) {
+    page_allocator_reset(&emulator->pages);
+    return err;
+  }
+  err = process_enter_main_thread(&emulator->process, emulator->cpu_backend, emulator->cpu_state);
+  if (!error_is_ok(err)) {
+    process_teardown(&emulator->process, emulator->vmm, &emulator->pages);
+    page_allocator_reset(&emulator->pages);
+  }
+  return err;
+}
+
+/* Homebrew: an NRO is its own step 1 (no NCA, no ExeFS, no npdm), run
+ * under npdm_homebrew_default. */
+static Error load_nro(Emulator* emulator, const Byte_Source* source, uint64_t aslr_seed) {
+  NRO nro;
+  Error err = nro_open(source, &nro);
+  if (!error_is_ok(err)) return err;
+  NPDM npdm;
+  npdm_homebrew_default(&npdm);
+
+  Arena scratch;
+  if (!arena_create(&scratch, EMULATOR_NRO_SCRATCH_BYTES)) {
+    return ERR(RESULT_OUT_OF_MEMORY, "emulator_load_program: loader arena");
+  }
+  const Process_Bootstrap_Params params = {
+      .exefs = NULL,
+      .nro = &nro,
+      .npdm = &npdm,
+      .vmm = emulator->vmm,
+      .pages = &emulator->pages,
+      .scratch = &scratch,
+      .aslr_seed = aslr_seed,
+  };
+  err = bootstrap_and_enter(emulator, &params);
+  arena_destroy(&scratch);
+  return err;
+}
+
+/* A title: NCA -> ExeFS -> npdm, with the §1.6 encrypted-input diagnosis
+ * surfaced by nca_open before any structural parse. */
+static Error load_nca(Emulator* emulator, const Byte_Source* nca_source, uint64_t aslr_seed) {
   NCA_File nca;
   Error err = nca_open(nca_source, &nca);
   if (!error_is_ok(err)) return err;
@@ -135,32 +174,36 @@ Error emulator_load_program(Emulator* emulator, const Byte_Source* nca_source,
     }
   }
 
-  /* Steps 2-4: the process. */
   if (error_is_ok(err)) {
     const Process_Bootstrap_Params params = {
         .exefs = &exefs,
+        .nro = NULL,
         .npdm = &npdm,
         .vmm = emulator->vmm,
         .pages = &emulator->pages,
         .scratch = &scratch,
         .aslr_seed = aslr_seed,
     };
-    err = process_bootstrap(&params, &emulator->process);
-    if (!error_is_ok(err)) {
-      /* The bootstrap unmapped its own; the pages it consumed come back
-       * with the allocator (nothing else has allocated yet). */
-      page_allocator_reset(&emulator->pages);
-    }
+    err = bootstrap_and_enter(emulator, &params);
   }
   arena_destroy(&scratch);
-  if (!error_is_ok(err)) return err;
+  return err;
+}
 
-  err = process_enter_main_thread(&emulator->process, emulator->cpu_backend, emulator->cpu_state);
-  if (!error_is_ok(err)) {
-    process_teardown(&emulator->process, emulator->vmm, &emulator->pages);
-    page_allocator_reset(&emulator->pages);
-    return err;
+/* §12 "what load a game actually does", step 1 through 4. The input is
+ * an NRO when it carries the NRO0 magic, else a PROGRAM NCA. */
+Error emulator_load_program(Emulator* emulator, const Byte_Source* nca_source,
+                            uint64_t aslr_seed) {
+  if (!emulator || !nca_source) {
+    return ERR(RESULT_INVALID_ARGUMENT, "emulator_load_program: NULL argument");
   }
+  if (emulator->program_loaded) {
+    return ERR(RESULT_INVALID_ARGUMENT,
+               "emulator_load_program: a program is already loaded; unload it first");
+  }
+  const Error err = nro_is_nro(nca_source) ? load_nro(emulator, nca_source, aslr_seed)
+                                           : load_nca(emulator, nca_source, aslr_seed);
+  if (!error_is_ok(err)) return err;
   emulator->program_loaded = true;
   log_info("[emulator] program '%s' loaded; main thread armed at pc=0x%010llx",
            emulator->process.npdm.name, (unsigned long long)emulator->process.entry_point);

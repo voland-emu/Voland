@@ -190,4 +190,20 @@ Error npdm_parse(const uint8_t *bytes, uint64_t size, NPDM *out);
  * false for svc_id >= NPDM_SVC_COUNT. */
 bool npdm_svc_allowed(const NPDM *npdm, uint32_t svc_id);
 
+/* The process description an NRO runs under, since an NRO carries no
+ * npdm. Values follow a homebrew loader's usual grant: 64-bit
+ * instructions in the 39-bit address space, the main thread at
+ * NPDM_HOMEBREW_MAIN_THREAD_PRIORITY on core 0 with a
+ * NPDM_HOMEBREW_STACK_SIZE stack, thread info allowing priorities
+ * [NPDM_HOMEBREW_HIGHEST_PRIORITY, NPDM_PRIORITY_MAX] on cores
+ * [0, NPDM_HOMEBREW_MAX_CORE], every SVC allowed, and an application
+ * program type. Program id 0 and name NPDM_HOMEBREW_NAME. The ACID set
+ * mirrors the ACI0 set. */
+#define NPDM_HOMEBREW_MAIN_THREAD_PRIORITY 44u
+#define NPDM_HOMEBREW_HIGHEST_PRIORITY 24u
+#define NPDM_HOMEBREW_MAX_CORE 2u
+#define NPDM_HOMEBREW_STACK_SIZE 0x100000u
+#define NPDM_HOMEBREW_NAME "homebrew"
+void npdm_homebrew_default(NPDM *out);
+
 #endif /* SWITCH_HLE_LOADER_NPDM_H */

@@ -538,3 +538,55 @@ void fixture_build_nca(uint32_t magic, uint8_t content_type, uint64_t program_id
   header = out->bytes;
   fixture_put_le64(header + FIXTURE_NCA_OFFSET_CONTENT_SIZE, out->size);
 }
+
+/* ------------------------------------------------------------------ */
+/* NRO                                                                 */
+/* ------------------------------------------------------------------ */
+
+static void nro_place(Fixture_Buffer *out, const Fixture_NRO_Segment *segment) {
+  if (segment->size > 0) memcpy(out->bytes + segment->offset, segment->data, segment->size);
+}
+
+void fixture_build_nro(const Fixture_NRO_Params *params, Fixture_Buffer *out) {
+  fixture_buffer_init(out);
+  const uint32_t data_end = params->data.offset + params->data.size;
+  fixture_append_zeros(out, data_end < FIXTURE_NRO_HEADER_SIZE ? FIXTURE_NRO_HEADER_SIZE : data_end);
+  nro_place(out, &params->text);
+  nro_place(out, &params->rodata);
+  nro_place(out, &params->data);
+
+  const uint32_t size = params->size_override ? params->size_override : data_end;
+  uint8_t *h = out->bytes;
+  fixture_put_le32(h + FIXTURE_NRO_OFFSET_MOD0, params->mod0_offset);
+  memset(h + FIXTURE_NRO_OFFSET_MAGIC, 0, FIXTURE_NRO_HEADER_SIZE - FIXTURE_NRO_OFFSET_MAGIC);
+  memcpy(h + FIXTURE_NRO_OFFSET_MAGIC, "NRO0", 4);
+  fixture_put_le32(h + FIXTURE_NRO_OFFSET_VERSION, params->version);
+  fixture_put_le32(h + FIXTURE_NRO_OFFSET_SIZE, size);
+  const Fixture_NRO_Segment *segments[3] = {&params->text, &params->rodata, &params->data};
+  const uint32_t at[3] = {FIXTURE_NRO_OFFSET_TEXT, FIXTURE_NRO_OFFSET_RODATA, FIXTURE_NRO_OFFSET_DATA};
+  for (uint32_t i = 0; i < 3; i++) {
+    fixture_put_le32(h + at[i], segments[i]->offset);
+    fixture_put_le32(h + at[i] + 4, segments[i]->size);
+  }
+  fixture_put_le32(h + FIXTURE_NRO_OFFSET_BSS_SIZE, params->bss_size);
+  if (params->module_id) memcpy(h + FIXTURE_NRO_OFFSET_MODULE_ID, params->module_id, 0x20);
+
+  if (!params->with_assets) return;
+  /* The asset header sits at `size` (data_end unless overridden). */
+  while (out->size < size) fixture_append_zeros(out, 1);
+  const size_t base = fixture_append_zeros(out, FIXTURE_NRO_ASSETS_HEADER_SIZE);
+  const struct {
+    const void *bytes;
+    uint32_t size;
+    uint32_t field;
+  } parts[3] = {{params->icon, params->icon_size, FIXTURE_NRO_ASSETS_OFFSET_ICON},
+                {params->nacp, params->nacp_size, FIXTURE_NRO_ASSETS_OFFSET_NACP},
+                {params->romfs, params->romfs_size, FIXTURE_NRO_ASSETS_OFFSET_ROMFS}};
+  memcpy(out->bytes + base, "ASET", 4);
+  fixture_put_le32(out->bytes + base + FIXTURE_NRO_ASSETS_OFFSET_VERSION, params->assets_version);
+  for (uint32_t i = 0; i < 3; i++) {
+    const size_t landed = parts[i].size ? fixture_append(out, parts[i].bytes, parts[i].size) : base;
+    fixture_put_le64(out->bytes + base + parts[i].field, parts[i].size ? (uint64_t)(landed - base) : 0);
+    fixture_put_le64(out->bytes + base + parts[i].field + 8, parts[i].size);
+  }
+}

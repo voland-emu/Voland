@@ -4,8 +4,9 @@
  *
  *   2. npdm supplies the address-space type, main-thread priority/core/
  *      stack size and the capability list.
- *   3. Map the ExeFS's NSOs at an ASLR'd base in the 39-bit space
- *      (address_space.h); carve alias/heap/stack/TLS regions.
+ *   3. Map the ExeFS's NSOs (or one homebrew NRO) at an ASLR'd base in
+ *      the 39-bit space (address_space.h); carve alias/heap/stack/TLS
+ *      regions.
  *   4. Allocate the main thread: a TLS block, a stack, and the Horizon
  *      entry ABI - X0 = 0, X1 = main thread handle, PC = rtld entry,
  *      SP = stack top, tpidrro_el0 = TLS block.
@@ -23,6 +24,13 @@
  * mandatory; every other module is optional. The entry point is rtld's
  * .text base when rtld is present, else main's (system modules and
  * some homebrew ship without rtld).
+ *
+ * Homebrew NRO (nro.h): the image is the only module, named `main`,
+ * mapped at the code region base with the same segment permissions and
+ * entered at its .text base with the same entry ABI as an NSO-only
+ * process (X0 = 0, X1 = main thread handle). libnx's crt0 relocates
+ * itself, so the loader applies no relocations. The caller supplies the
+ * npdm (npdm_homebrew_default) since an NRO carries none.
  *
  * Segment permissions: .text RX, .rodata R, .data + .bss RW. An NSO's
  * execute-only-text flag (firmware 20.0.0+) is honored as RX, not X:
@@ -69,6 +77,7 @@
 #include "hle/kernel/page_allocator.h"
 #include "hle/kernel/tls.h"
 #include "hle/loader/exefs.h"
+#include "hle/loader/nro.h"
 #include "hle/loader/npdm.h"
 #include "hle/loader/nso.h"
 
@@ -101,9 +110,9 @@ typedef struct Memory_Borrow {
 } Memory_Borrow;
 
 typedef struct Process_Module {
-  char name[PROCESS_MODULE_NAME_BYTES]; /* ExeFS file name */
+  char name[PROCESS_MODULE_NAME_BYTES]; /* ExeFS file name; `main` for an NRO */
   uint64_t base_gva;                    /* image base; page-aligned */
-  uint64_t image_size;                  /* NSO image_size: through .bss */
+  uint64_t image_size;                  /* NSO/NRO image_size: through .bss */
   Address_Region text;                  /* [base + memory_offset, + size) */
   Address_Region rodata;
   Address_Region data;                  /* .data + .bss, page-rounded */
@@ -139,7 +148,9 @@ typedef struct Process {
 
 typedef struct Process_Bootstrap_Params {
   const ExeFS *exefs;    /* opened; its source must outlive the call */
-  const NPDM *npdm;      /* parsed main.npdm */
+  const NRO *nro;        /* opened homebrew image instead of `exefs`;
+                          * exactly one of the two is set */
+  const NPDM *npdm;      /* parsed main.npdm, or npdm_homebrew_default */
   VMM_Context *vmm;
   Page_Allocator *pages;
   Arena *scratch;        /* NSO staging (compressed bytes) */
@@ -149,7 +160,8 @@ typedef struct Process_Bootstrap_Params {
 /* Performs steps 2-4. On success `out` describes a fully mapped process
  * whose main thread is ready to run; on failure `out` is unspecified and
  * every mapping made has been undone.
- *   RESULT_INVALID_ARGUMENT NULL params or members; an NSO fails to
+ *   RESULT_INVALID_ARGUMENT NULL params or members; both or neither of
+ *                           exefs and nro set; an NSO fails to
  *                           parse (nso_open's reasons); the modules do
  *                           not fit the code region; the npdm stack size
  *                           is zero, not page-aligned, or (with its guard

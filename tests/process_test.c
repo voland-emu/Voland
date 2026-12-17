@@ -11,6 +11,8 @@
 #include "common/layout.h"
 #include "emulator.h"
 #include "hle/kernel/process.h"
+#include "hle/loader/npdm.h"
+#include "hle/loader/nro.h"
 #include "loader_fixtures.h"
 
 #include <string.h>
@@ -425,6 +427,111 @@ int main(void) {
     page_allocator_reset(&emu.pages);
     fixture_buffer_free(&offset_image);
     fixture_buffer_free(&offset_nso);
+  }
+
+  /* --- A homebrew NRO: one `main` module at the code base, entered at
+   * its .text (offset 0) under the homebrew npdm. --- */
+  {
+    static uint8_t nro_text[0x1800];
+    static uint8_t nro_rodata[0x10];
+    static uint8_t nro_data[0x20];
+    for (size_t i = 0; i < sizeof(nro_text); i++) nro_text[i] = (uint8_t)(0x31 + i * 7);
+    for (size_t i = 0; i < sizeof(nro_rodata); i++) nro_rodata[i] = (uint8_t)(0xB0 + i);
+    for (size_t i = 0; i < sizeof(nro_data); i++) nro_data[i] = (uint8_t)(0xD0 + i);
+    static const uint8_t nro_id[0x20] = {0x4E, 0x52, 0x4F, [31] = 0x99};
+    Fixture_NRO_Params p;
+    memset(&p, 0, sizeof(p));
+    p.text = (Fixture_NRO_Segment){nro_text, sizeof(nro_text), 0};
+    p.rodata = (Fixture_NRO_Segment){nro_rodata, sizeof(nro_rodata), 2 * PAGE};
+    p.data = (Fixture_NRO_Segment){nro_data, sizeof(nro_data), 3 * PAGE};
+    p.bss_size = 0x1F00; /* 0x3020 + 0x1F00 -> image 0x5000 */
+    p.module_id = nro_id;
+    Fixture_Buffer nro_image;
+    fixture_build_nro(&p, &nro_image);
+    const Byte_Source nro_source = byte_source_from_memory(nro_image.bytes, nro_image.size);
+    NRO nro;
+    CHECK_OK(nro_open(&nro_source, &nro));
+    NPDM homebrew;
+    npdm_homebrew_default(&homebrew);
+    CHECK(homebrew.address_space == NPDM_ADDRESS_SPACE_64_BIT_39 && homebrew.is_64bit_instruction);
+    CHECK(npdm_svc_allowed(&homebrew, 0x01) && npdm_svc_allowed(&homebrew, NPDM_SVC_COUNT - 1));
+    CHECK(!npdm_svc_allowed(&homebrew, NPDM_SVC_COUNT));
+    CHECK(homebrew.capabilities.highest_priority <= homebrew.main_thread_priority &&
+          homebrew.main_thread_priority <= homebrew.capabilities.lowest_priority);
+
+    Process_Bootstrap_Params nro_params = params;
+    nro_params.exefs = NULL;
+    nro_params.nro = &nro;
+    nro_params.npdm = &homebrew;
+    CHECK_OK(process_bootstrap(&nro_params, &process));
+    const uint64_t base = ADDRESS_SPACE_39_START;
+    CHECK(process.module_count == 1);
+    CHECK(strcmp(process.modules[0].name, EXEFS_FILE_MAIN) == 0);
+    CHECK(process.modules[0].base_gva == base && process.modules[0].image_size == 5 * PAGE);
+    CHECK(process.code_bytes_mapped == 5 * PAGE);
+    CHECK(memcmp(process.modules[0].module_id, nro_id, sizeof(nro_id)) == 0);
+    CHECK(process.entry_point == base);
+    CHECK(strcmp(process.npdm.name, NPDM_HOMEBREW_NAME) == 0);
+    expect_run(emu.vmm, base, 2 * PAGE, VMM_PERM_RX);
+    expect_run(emu.vmm, base + 2 * PAGE, PAGE, VMM_PERM_R);
+    expect_run(emu.vmm, base + 3 * PAGE, 2 * PAGE, VMM_PERM_RW);
+    expect_unmapped(emu.vmm, base + 5 * PAGE);
+
+    /* Bytes: .text is the file's first bytes, header included; every gap
+     * and .bss is zero. */
+    static uint8_t back[0x1800];
+    CHECK_OK(vmm_read_block(emu.vmm, base, back, sizeof(nro_text)));
+    CHECK(memcmp(back, nro_image.bytes, sizeof(nro_text)) == 0);
+    CHECK(memcmp(back + 0x10, "NRO0", 4) == 0);
+    CHECK(memcmp(back + 0x80, nro_text + 0x80, sizeof(nro_text) - 0x80) == 0);
+    CHECK(guest_is_zero(emu.vmm, base + sizeof(nro_text), 2 * PAGE - sizeof(nro_text)));
+    CHECK_OK(vmm_read_block(emu.vmm, base + 2 * PAGE, back, sizeof(nro_rodata)));
+    CHECK(memcmp(back, nro_rodata, sizeof(nro_rodata)) == 0);
+    CHECK(guest_is_zero(emu.vmm, base + 2 * PAGE + sizeof(nro_rodata), PAGE - sizeof(nro_rodata)));
+    CHECK_OK(vmm_read_block(emu.vmm, base + 3 * PAGE, back, sizeof(nro_data)));
+    CHECK(memcmp(back, nro_data, sizeof(nro_data)) == 0);
+    CHECK(guest_is_zero(emu.vmm, base + 3 * PAGE + sizeof(nro_data), 2 * PAGE - sizeof(nro_data)));
+
+    /* Same entry ABI as a title without rtld. */
+    cpu->set_reg(emu.cpu_state, 0, 0x1234);
+    CHECK_OK(process_enter_main_thread(&process, cpu, emu.cpu_state));
+    regs = cpu->get_register_file(emu.cpu_state);
+    CHECK(regs->x[0] == 0);
+    CHECK(regs->x[1] == PROCESS_MAIN_THREAD_HANDLE);
+    CHECK(regs->pc == base);
+    CHECK(regs->sp == process.main_thread_stack.base + NPDM_HOMEBREW_STACK_SIZE);
+    CHECK(cpu->get_sys_reg(emu.cpu_state, CPU_SYSREG_TPIDRRO_EL0) == process.main_thread_tls_gva);
+    process_teardown(&process, emu.vmm, &emu.pages);
+    page_allocator_reset(&emu.pages);
+    expect_unmapped(emu.vmm, base);
+
+    /* ASLR applies to an NRO too. */
+    nro_params.aslr_seed = 0xC0FFEE;
+    CHECK_OK(process_bootstrap(&nro_params, &process));
+    CHECK(process.entry_point != base);
+    CHECK((process.entry_point - base) % ADDRESS_SPACE_ASLR_GRANULE == 0);
+    expect_run(emu.vmm, process.entry_point, 2 * PAGE, VMM_PERM_RX);
+    process_teardown(&process, emu.vmm, &emu.pages);
+    page_allocator_reset(&emu.pages);
+    nro_params.aslr_seed = 0;
+
+    /* Rollback: pages run out inside the image. */
+    Page_Allocator nro_pool;
+    CHECK_OK(page_allocator_init(&nro_pool, 0x10000000, 3 * PAGE));
+    nro_params.pages = &nro_pool;
+    CHECK_CODE(process_bootstrap(&nro_params, &process), RESULT_OUT_OF_MEMORY);
+    expect_unmapped(emu.vmm, base);
+    nro_params.pages = &emu.pages;
+
+    /* Exactly one of exefs and nro. */
+    Process_Bootstrap_Params both = nro_params;
+    both.exefs = &exefs;
+    CHECK_CODE(process_bootstrap(&both, &process), RESULT_INVALID_ARGUMENT);
+    both.exefs = NULL;
+    both.nro = NULL;
+    CHECK_CODE(process_bootstrap(&both, &process), RESULT_INVALID_ARGUMENT);
+    expect_unmapped(emu.vmm, base);
+    fixture_buffer_free(&nro_image);
   }
 
   /* Still bootstrappable after all of that: nothing leaked into vmm. */

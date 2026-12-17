@@ -347,3 +347,25 @@ bool npdm_svc_allowed(const NPDM *npdm, uint32_t svc_id) {
   if (!npdm || svc_id >= NPDM_SVC_COUNT) return false;
   return (npdm->capabilities.svc_mask[svc_id / 64u] >> (svc_id % 64u)) & 1u;
 }
+
+void npdm_homebrew_default(NPDM *out) {
+  if (!out) return;
+  memset(out, 0, sizeof(*out));
+  out->is_64bit_instruction = true;
+  out->address_space = NPDM_ADDRESS_SPACE_64_BIT_39;
+  out->main_thread_priority = NPDM_HOMEBREW_MAIN_THREAD_PRIORITY;
+  out->main_thread_core_number = 0;
+  out->main_thread_stack_size = NPDM_HOMEBREW_STACK_SIZE;
+  memcpy(out->name, NPDM_HOMEBREW_NAME, sizeof(NPDM_HOMEBREW_NAME));
+
+  NPDM_Kernel_Capabilities *caps = &out->capabilities;
+  caps->has_thread_info = true;
+  caps->lowest_priority = NPDM_PRIORITY_MAX;
+  caps->highest_priority = NPDM_HOMEBREW_HIGHEST_PRIORITY;
+  caps->min_core = 0;
+  caps->max_core = NPDM_HOMEBREW_MAX_CORE;
+  for (uint32_t i = 0; i < NPDM_SVC_MASK_WORDS; i++) caps->svc_mask[i] = UINT64_MAX;
+  caps->has_program_type = true;
+  caps->program_type = NPDM_PROGRAM_TYPE_APPLICATION;
+  out->acid_capabilities = *caps;
+}

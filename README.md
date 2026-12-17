@@ -4,7 +4,7 @@ A Nintendo Switch emulator targeting the web as a primary platform, with native 
 
 Play Switch games in your browser. No installation. No setup beyond providing your own keys and games.
 
-> **Status:** Coding NRO loader, completed: interpreter (FP1/2/3, SIMD-1/2/3/4, Crypto)
+> **Status:** Coding guest scheduler, completed: interpreter (FP1/2/3, SIMD-1/2/3/4, Crypto), NRO loader
 ---
 
 ## Why web-first
@@ -196,7 +196,7 @@ Note: dynarmic is archived and no longer builds cleanly on GCC 14 without patchi
 
 Voland is open source software released under the [GPL-2.0 license](LICENSE).
 
-Voland does not include, distribute, or facilitate obtaining Nintendo's copyrighted material. Game files must be dumped and decrypted by the user, with separate tools, from hardware they own; Voland accepts only the resulting decrypted NCA files and never consumes keys or firmware (see [DESIGN.md §1.6](docs/DESIGN.md#16-legal-scope-boundaries)). Forks or distributions that bundle Nintendo's IP are not affiliated with this project and are solely responsible for their own legal compliance.
+Voland does not include, distribute, or facilitate obtaining Nintendo's copyrighted material. Game files must be dumped and decrypted by the user, with separate tools, from hardware they own; Voland accepts only the resulting decrypted NCA files, plus homebrew NRO files, and never consumes keys or firmware (see [DESIGN.md §1.6](docs/DESIGN.md#16-legal-scope-boundaries)). Forks or distributions that bundle Nintendo's IP are not affiliated with this project and are solely responsible for their own legal compliance.
 
 Voland is not affiliated with Nintendo Co., Ltd.
 
