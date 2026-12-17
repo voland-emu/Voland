@@ -7,6 +7,7 @@
 #include "common/assert.h"
 #include "hle/kernel/handle_table.h"
 #include "hle/kernel/scheduler.h"
+#include "hle/kernel/svc_sync.h"
 #include "hle/kernel/thread.h"
 
 static CPU_Register_File *regs_of(const HLE_Context *context, CPU_State *cpu_state) {
@@ -40,15 +41,20 @@ static Guest_Thread *resolve_thread(HLE_Context *context, uint32_t handle, uint3
   return thread_pool_get(context->threads, slot);
 }
 
+Guest_Thread *svc_thread_resolve(HLE_Context *context, uint32_t handle) {
+  return resolve_thread(context, handle, NULL);
+}
+
 /* Reclaims dead threads nobody names (svc_thread.h, "Lifetime"). A
  * thread that was never started and that nobody names can never start:
- * it exits first. */
+ * it exits first, waking anyone waiting for it. */
 static void sweep(HLE_Context *context) {
   for (uint32_t slot = 0; slot < THREAD_POOL_CAPACITY; slot++) {
     Guest_Thread *thread = thread_pool_get(context->threads, slot);
     if (thread && thread->run_state == THREAD_CREATED &&
         context->threads->slots[slot].handle_refs == 0) {
       scheduler_exit_thread(context->scheduler, thread);
+      wait_object_signal(context->scheduler, &thread->exit_signal);
     }
   }
   const Thread_Env env = thread_env(context);
@@ -322,6 +328,14 @@ void hle_svc_close_handle(HLE_Context *context, CPU_State *cpu_state) {
     thread_pool_unref(context->threads, object);
     sweep(context);
     break;
+  case KERNEL_OBJECT_READABLE_EVENT:
+  case KERNEL_OBJECT_WRITABLE_EVENT: {
+    const bool released =
+        event_pool_release_half(&context->events, object, kind == KERNEL_OBJECT_READABLE_EVENT);
+    SWITCH_ASSERT_ALWAYS(released, "CloseHandle: an event handle named a closed half");
+    svc_sync_sweep_events(context);
+    break;
+  }
   default:
     SWITCH_ASSERT_ALWAYS(false, "CloseHandle: a handle of no known kind");
     break;

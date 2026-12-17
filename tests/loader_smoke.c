@@ -365,6 +365,216 @@ static void test_threads_end_to_end(void) {
   fixture_buffer_free(&image);
 }
 
+/* Sync end to end (DESIGN.md §12, v3.50): two equal-priority workers on
+ * core 0 each add 1 to a shared counter 50 times under a libnx-style mutex
+ * (LDAXR/STXR fast path, ArbitrateLock/ArbitrateUnlock slow path). Each
+ * yields inside its critical section, so the other always finds the lock
+ * held and takes the slow path. Main joins them with
+ * WaitSynchronization, then signals a consumer on core 1 blocked on a
+ * condition variable. Encodings from llvm-mc, every word cross-checked with Keystone.
+ * The data page:                                                          */
+#define SYNC_COUNTER_MUTEX 0x00u /* u32: the workers' mutex word */
+#define SYNC_COUNTER 0x04u       /* u32: the shared counter */
+#define SYNC_CV_MUTEX 0x08u      /* u32: the condition variable's mutex */
+#define SYNC_CV_KEY 0x0Cu        /* u32: the condition variable key */
+#define SYNC_FLAG 0x10u          /* u32: set by main under the mutex */
+#define SYNC_SEEN 0x14u          /* u32: the flag as the consumer saw it */
+#define SYNC_JOIN_A 0x24u        /* u32: WaitSynchronization results */
+#define SYNC_JOIN_B 0x28u
+#define SYNC_JOIN_C 0x2Cu
+#define SYNC_SLOW_PATH 0x34u     /* u32: ArbitrateLock calls made */
+#define SYNC_BSS_BYTES 0x200u    /* the log, then three 0x40-byte stacks */
+#define SYNC_ITERATIONS 50u
+static const NRO_Insn k_sync_program[] = {
+    {0x000, 0x14000020u}, /* start: b main */
+    {0x080, 0x1000FC13u}, /* main: adr x19, data */
+    {0x084, 0x1000FBF4u}, /* adr x20, data */
+    {0x088, 0x10000741u}, /* adr x1, worker */
+    {0x08C, 0xD2800002u}, /* mov x2, #0 */
+    {0x090, 0x91060263u}, /* add x3, x19, #0x180 */
+    {0x094, 0x52800584u}, /* mov w4, #44 */
+    {0x098, 0x52800005u}, /* mov w5, #0 */
+    {0x09C, 0xD4000101u}, /* svc #0x8 */
+    {0x0A0, 0xB9001A61u}, /* str w1, [x19, #0x18] */
+    {0x0A4, 0x10000661u}, /* adr x1, worker */
+    {0x0A8, 0xD2800022u}, /* mov x2, #1 */
+    {0x0AC, 0x91070263u}, /* add x3, x19, #0x1c0 */
+    {0x0B0, 0x52800584u}, /* mov w4, #44 */
+    {0x0B4, 0x52800005u}, /* mov w5, #0 */
+    {0x0B8, 0xD4000101u}, /* svc #0x8 */
+    {0x0BC, 0xB9001E61u}, /* str w1, [x19, #0x1c] */
+    {0x0C0, 0xB9401A60u}, /* ldr w0, [x19, #0x18] */
+    {0x0C4, 0xD4000121u}, /* svc #0x9 */
+    {0x0C8, 0xB9401E60u}, /* ldr w0, [x19, #0x1c] */
+    {0x0CC, 0xD4000121u}, /* svc #0x9 */
+    {0x0D0, 0x91006261u}, /* add x1, x19, #0x18 */
+    {0x0D4, 0x52800022u}, /* mov w2, #1 */
+    {0x0D8, 0x92800003u}, /* mov x3, #-1 */
+    {0x0DC, 0xD4000301u}, /* svc #0x18 */
+    {0x0E0, 0xB9002660u}, /* str w0, [x19, #0x24] */
+    {0x0E4, 0x91007261u}, /* add x1, x19, #0x1c */
+    {0x0E8, 0x52800022u}, /* mov w2, #1 */
+    {0x0EC, 0x92800003u}, /* mov x3, #-1 */
+    {0x0F0, 0xD4000301u}, /* svc #0x18 */
+    {0x0F4, 0xB9002A60u}, /* str w0, [x19, #0x28] */
+    {0x0F8, 0x10000621u}, /* adr x1, consumer */
+    {0x0FC, 0xD2800042u}, /* mov x2, #2 */
+    {0x100, 0x91080263u}, /* add x3, x19, #0x200 */
+    {0x104, 0x52800584u}, /* mov w4, #44 */
+    {0x108, 0x52800025u}, /* mov w5, #1 */
+    {0x10C, 0xD4000101u}, /* svc #0x8 */
+    {0x110, 0xB9002261u}, /* str w1, [x19, #0x20] */
+    {0x114, 0xB9402260u}, /* ldr w0, [x19, #0x20] */
+    {0x118, 0xD4000121u}, /* svc #0x9 */
+    {0x11C, 0xD2884800u}, /* movz x0, #0x4240 */
+    {0x120, 0xF2A001E0u}, /* movk x0, #0xf, lsl #16 */
+    {0x124, 0xD4000161u}, /* svc #0xb */
+    {0x128, 0x91002260u}, /* add x0, x19, #8 */
+    {0x12C, 0x52900001u}, /* mov w1, #0x8000 */
+    {0x130, 0x94000036u}, /* bl lock */
+    {0x134, 0x52800023u}, /* mov w3, #1 */
+    {0x138, 0xB9001263u}, /* str w3, [x19, #0x10] */
+    {0x13C, 0x91003260u}, /* add x0, x19, #0xc */
+    {0x140, 0x52800021u}, /* mov w1, #1 */
+    {0x144, 0xD40003A1u}, /* svc #0x1d */
+    {0x148, 0x91002260u}, /* add x0, x19, #8 */
+    {0x14C, 0x52900001u}, /* mov w1, #0x8000 */
+    {0x150, 0x94000046u}, /* bl unlock */
+    {0x154, 0x91008261u}, /* add x1, x19, #0x20 */
+    {0x158, 0x52800022u}, /* mov w2, #1 */
+    {0x15C, 0x92800003u}, /* mov x3, #-1 */
+    {0x160, 0xD4000301u}, /* svc #0x18 */
+    {0x164, 0xB9002E60u}, /* str w0, [x19, #0x2c] */
+    {0x168, 0xD4000141u}, /* svc #0xa */
+    {0x16C, 0x14000000u}, /* b . */
+    {0x170, 0x1000F494u}, /* worker: adr x20, data */
+    {0x174, 0x91006296u}, /* add x22, x20, #0x18 */
+    {0x178, 0xB8607AD6u}, /* ldr w22, [x22, x0, lsl #2] */
+    {0x17C, 0xD2800655u}, /* mov x21, #50 */
+    {0x180, 0xAA1403E0u}, /* w_loop: mov x0, x20 */
+    {0x184, 0x2A1603E1u}, /* mov w1, w22 */
+    {0x188, 0x94000020u}, /* bl lock */
+    {0x18C, 0xB9400697u}, /* ldr w23, [x20, #4] */
+    {0x190, 0xD2800000u}, /* mov x0, #0 */
+    {0x194, 0xD4000161u}, /* svc #0xb */
+    {0x198, 0x110006F7u}, /* add w23, w23, #1 */
+    {0x19C, 0xB9000697u}, /* str w23, [x20, #4] */
+    {0x1A0, 0xAA1403E0u}, /* mov x0, x20 */
+    {0x1A4, 0x2A1603E1u}, /* mov w1, w22 */
+    {0x1A8, 0x94000030u}, /* bl unlock */
+    {0x1AC, 0xF10006B5u}, /* subs x21, x21, #1 */
+    {0x1B0, 0x54FFFE81u}, /* b.ne w_loop */
+    {0x1B4, 0xD4000141u}, /* svc #0xa */
+    {0x1B8, 0x14000000u}, /* b . */
+    {0x1BC, 0x1000F234u}, /* consumer: adr x20, data */
+    {0x1C0, 0xB9402296u}, /* ldr w22, [x20, #0x20] */
+    {0x1C4, 0x91002280u}, /* add x0, x20, #8 */
+    {0x1C8, 0x2A1603E1u}, /* mov w1, w22 */
+    {0x1CC, 0x9400000Fu}, /* bl lock */
+    {0x1D0, 0xB9401283u}, /* c_loop: ldr w3, [x20, #0x10] */
+    {0x1D4, 0x350000E3u}, /* cbnz w3, c_done */
+    {0x1D8, 0x91002280u}, /* add x0, x20, #8 */
+    {0x1DC, 0x91003281u}, /* add x1, x20, #0xc */
+    {0x1E0, 0x2A1603E2u}, /* mov w2, w22 */
+    {0x1E4, 0x92800003u}, /* mov x3, #-1 */
+    {0x1E8, 0xD4000381u}, /* svc #0x1c */
+    {0x1EC, 0x17FFFFF9u}, /* b c_loop */
+    {0x1F0, 0xB9001683u}, /* c_done: str w3, [x20, #0x14] */
+    {0x1F4, 0x91002280u}, /* add x0, x20, #8 */
+    {0x1F8, 0x2A1603E1u}, /* mov w1, w22 */
+    {0x1FC, 0x9400001Bu}, /* bl unlock */
+    {0x200, 0xD4000141u}, /* svc #0xa */
+    {0x204, 0x14000000u}, /* b . */
+    {0x208, 0xAA0003E5u}, /* lock: mov x5, x0 */
+    {0x20C, 0x885FFCA2u}, /* l_retry: ldaxr w2, [x5] */
+    {0x210, 0x12017843u}, /* and w3, w2, #0xbfffffff */
+    {0x214, 0x6B01007Fu}, /* cmp w3, w1 */
+    {0x218, 0x540000A0u}, /* b.eq l_owned */
+    {0x21C, 0x350000C2u}, /* cbnz w2, l_held */
+    {0x220, 0x88037CA1u}, /* stxr w3, w1, [x5] */
+    {0x224, 0x35FFFF43u}, /* cbnz w3, l_retry */
+    {0x228, 0xD65F03C0u}, /* ret */
+    {0x22C, 0xD5033F5Fu}, /* l_owned: clrex */
+    {0x230, 0xD65F03C0u}, /* ret */
+    {0x234, 0x32020044u}, /* l_held: orr w4, w2, #0x40000000 */
+    {0x238, 0x88037CA4u}, /* stxr w3, w4, [x5] */
+    {0x23C, 0x35FFFE83u}, /* cbnz w3, l_retry */
+    {0x240, 0x12017840u}, /* and w0, w2, #0xbfffffff */
+    {0x244, 0xAA0103E6u}, /* mov x6, x1 */
+    {0x248, 0xAA0503E1u}, /* mov x1, x5 */
+    {0x24C, 0x2A0603E2u}, /* mov w2, w6 */
+    {0x250, 0xD4000341u}, /* svc #0x1a */
+    {0x254, 0xAA0603E1u}, /* mov x1, x6 */
+    {0x258, 0xB9403687u}, /* ldr w7, [x20, #0x34] */
+    {0x25C, 0x110004E7u}, /* add w7, w7, #1 */
+    {0x260, 0xB9003687u}, /* str w7, [x20, #0x34] */
+    {0x264, 0x17FFFFEAu}, /* b l_retry */
+    {0x268, 0xAA0003E5u}, /* unlock: mov x5, x0 */
+    {0x26C, 0x885F7CA2u}, /* u_retry: ldxr w2, [x5] */
+    {0x270, 0x37F00082u}, /* tbnz w2, #30, u_slow */
+    {0x274, 0x8803FCBFu}, /* stlxr w3, wzr, [x5] */
+    {0x278, 0x35FFFFA3u}, /* cbnz w3, u_retry */
+    {0x27C, 0xD65F03C0u}, /* ret */
+    {0x280, 0xD5033F5Fu}, /* u_slow: clrex */
+    {0x284, 0xAA0503E0u}, /* mov x0, x5 */
+    {0x288, 0xD4000361u}, /* svc #0x1b */
+    {0x28C, 0xD65F03C0u}, /* ret */
+};
+
+static void test_sync_end_to_end(void) {
+  static uint8_t text[0x1000];
+  memset(text, 0, sizeof(text));
+  for (size_t i = 0; i < sizeof(k_sync_program) / sizeof(k_sync_program[0]); i++) {
+    put_word(text + k_sync_program[i].offset, k_sync_program[i].word);
+  }
+  static const uint8_t rodata[8] = {0};
+  uint8_t data[16];
+  memset(data, 0, sizeof(data));
+  Fixture_NRO_Params p;
+  memset(&p, 0, sizeof(p));
+  p.text = (Fixture_NRO_Segment){text, sizeof(text), 0};
+  p.rodata = (Fixture_NRO_Segment){rodata, sizeof(rodata), NRO_RODATA_OFFSET};
+  p.data = (Fixture_NRO_Segment){data, sizeof(data), THREADS_DATA_OFFSET};
+  p.bss_size = SYNC_BSS_BYTES;
+  Fixture_Buffer image;
+  fixture_build_nro(&p, &image);
+  const Byte_Source source = byte_source_from_memory(image.bytes, image.size);
+
+  Emulator emu;
+  CHECK_OK(emulator_create(&emu));
+  emu.deterministic_time = true;
+  CHECK_OK(emulator_load_program(&emu, &source, 0));
+  Scheduler_Slice slice;
+  uint32_t slices = 0;
+  do {
+    slice = emulator_run_slice(&emu, 4, 0);
+    slices++;
+  } while (slice.kind != SCHEDULER_SLICE_STOPPED && slices < 1000);
+
+  if (strcmp(emu.cpu_backend->name, "interpreter") == 0) {
+    CHECK(slice.kind == SCHEDULER_SLICE_STOPPED);
+    CHECK(slice.stop_reason == SCHEDULER_STOP_ALL_EXITED);
+    const uint64_t log = ADDRESS_SPACE_39_START + THREADS_DATA_OFFSET;
+    /* No increment was lost, and the slow path really ran. */
+    CHECK(read_u32(&emu, log + SYNC_COUNTER) == 2 * SYNC_ITERATIONS);
+    /* The yield hands the core over with the lock held, so every lock
+     * after the very first one found it taken (deterministic time). */
+    CHECK(read_u32(&emu, log + SYNC_SLOW_PATH) == 2 * SYNC_ITERATIONS - 1);
+    CHECK(read_u32(&emu, log + SYNC_JOIN_A) == HLE_RESULT_SUCCESS);
+    CHECK(read_u32(&emu, log + SYNC_JOIN_B) == HLE_RESULT_SUCCESS);
+    CHECK(read_u32(&emu, log + SYNC_JOIN_C) == HLE_RESULT_SUCCESS);
+    CHECK(read_u32(&emu, log + SYNC_SEEN) == 1);
+    /* Everything was released: both mutexes free, the key back to 0. */
+    CHECK(read_u32(&emu, log + SYNC_COUNTER_MUTEX) == 0);
+    CHECK(read_u32(&emu, log + SYNC_CV_MUTEX) == 0);
+    CHECK(read_u32(&emu, log + SYNC_CV_KEY) == 0);
+  }
+  emulator_unload_program(&emu);
+  CHECK(emu.pages.used_bytes == 0);
+  emulator_destroy(&emu);
+  fixture_buffer_free(&image);
+}
+
 int main(void) {
   /* Build main.npdm, wrap it and two NSO stand-ins in a PFS0, put a RomFS
    * beside it, and wrap both sections in an NCA. */
@@ -572,6 +782,7 @@ int main(void) {
   fixture_buffer_free(&npdm_image);
   test_nro_end_to_end();
   test_threads_end_to_end();
+  test_sync_end_to_end();
   printf("[loader_smoke] passed\n");
   return 0;
 }

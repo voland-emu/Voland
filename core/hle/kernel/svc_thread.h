@@ -76,6 +76,10 @@
 #define SVC_CORE_USE_PROCESS_VALUE ((int32_t)-2)
 #define SVC_CORE_NO_UPDATE ((int32_t)-3)
 
+/* The thread `handle` names (the current-thread pseudo-handle: the
+ * caller); NULL if none. For the other SVC files (svc_sync.c). */
+struct Guest_Thread *svc_thread_resolve(HLE_Context *context, uint32_t handle);
+
 void hle_svc_create_thread(HLE_Context *context, CPU_State *cpu_state);
 void hle_svc_start_thread(HLE_Context *context, CPU_State *cpu_state);
 void hle_svc_exit_thread(HLE_Context *context, CPU_State *cpu_state);

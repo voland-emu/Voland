@@ -7,6 +7,7 @@
 #include "hle/loader/nca_parse.h"
 #include "hle/loader/npdm.h"
 #include "hle/loader/nro.h"
+#include "hle/kernel/svc_sync.h"
 
 #include <string.h>
 
@@ -111,8 +112,8 @@ static Error start_main_thread(Emulator* emulator) {
       .backend = emulator->cpu_backend,
       .core_mask = program_core_mask(&process->npdm),
       .deterministic = emulator->deterministic_time,
-      .wake_handler = NULL,
-      .wake_userdata = NULL,
+      .wake_handler = hle_on_thread_wake, /* writes blocked SVCs' results */
+      .wake_userdata = &emulator->hle,
   };
   Error err = scheduler_init(&emulator->scheduler, &config);
   if (!error_is_ok(err)) return err;
