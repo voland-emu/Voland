@@ -22,7 +22,10 @@
  * conversions (FP-3), Advanced SIMD integer (SIMD-1), Advanced SIMD
  * floating point (SIMD-2), the structure loads and stores (SIMD-3) and
  * the saturating, long, by-element, scalar integer and table forms (SIMD-4)
- * are modelled; the Crypto Extension is not decoded yet. A family that lands later stays
+ * are modelled, and so are the Cryptographic Extension (AES, SHA-1,
+ * SHA-256, PMULL of 64-bit elements) and CRC32: Unicorn's Cortex-A57 model
+ * implements them all, and random V and general registers exercise them
+ * fully. A family that lands later stays
  * skipped, and is listed in the summary, until the state and comparison
  * below learn about it.
  *
@@ -31,7 +34,9 @@
  *   - Voland models EL0 (a Horizon title); Unicorn starts at EL1. MRS and
  *     MSR are therefore limited to the registers both treat identically
  *     (NZCV, TPIDR_EL0, FPCR, FPSR, and TPIDRRO_EL0 for reads), and SYS to
- *     the cache maintenance an EL0 program may issue.
+ *     the cache maintenance an EL0 program may issue. LDTR/STTR need no
+ *     constraint: with Unicorn's MMU off an unprivileged access is checked
+ *     like any other, as Voland's EL0 access is.
  *   - WFE and WFI stop a Unicorn CPU until an event that never arrives.
  *   - A faulting access leaves memory architecturally unknown when it is a
  *     multi-part store, so memory is not compared after a fault; registers,
@@ -291,6 +296,10 @@ static bool form_is_modelled(uint16_t op) {
     case A64_FAMILY_VEC_ARITH3_DIFF:
     case A64_FAMILY_VEC_ELEM:
     case A64_FAMILY_VEC_TABLE:
+    case A64_FAMILY_CRYPTO_AES:
+    case A64_FAMILY_CRYPTO_SHA3:
+    case A64_FAMILY_CRYPTO_SHA2:
+    case A64_FAMILY_CRC32:
       return true;
     case A64_FAMILY_WAIT:
       /* YIELD is a hint; WFE and WFI halt a Unicorn CPU with no wake-up. */
