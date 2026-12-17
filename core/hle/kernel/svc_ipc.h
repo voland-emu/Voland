@@ -1,10 +1,11 @@
 /**
- * IPC SVCs: ConnectToNamedPort, SendSyncRequest, CloseHandle - the thin
+ * IPC SVCs: ConnectToNamedPort, SendSyncRequest - the thin
  * layer over ipc.h's protocol/dispatch machinery, the same relationship
  * svc_memory.h has to vmm.h. Phase 1, §25 checkbox "Minimal IPC + sm:
  * stub"; §12 priority list item 3.
  *
- * Scope. Exactly these three SVCs. SendSyncRequestWithUserBuffer (0x22)
+ * Scope. Exactly these two SVCs, plus CloseHandle on a session handle,
+ * which since v3.49 lives in svc_thread.h with the other handle kinds. SendSyncRequestWithUserBuffer (0x22)
  * and SendAsyncRequestWithUserBuffer (0x23) stay HLE_RESULT_NOT_IMPLEMENTED
  * in hle.c's dispatch table - they exist so a reply can land in a buffer
  * other than the caller's TLS block, which nothing in Phase 1 needs.
@@ -37,10 +38,6 @@
  *                       registers - it is entirely the TLS command
  *                       buffer, both directions; that is HIPC's whole
  *                       point)
- *
- *   CloseHandle         C: Result(Handle handle)
- *                       in:  X0 = handle
- *                       out: W0 = Result
  *
  * ConnectToNamedPort's name scope: Voland accepts exactly "sm:". The
  * name is read from guest memory one byte at a time up to its NUL (never
@@ -87,6 +84,5 @@
  * contract as svc_memory.h's handlers. */
 void hle_svc_connect_to_named_port(HLE_Context *context, CPU_State *cpu_state);
 void hle_svc_send_sync_request(HLE_Context *context, CPU_State *cpu_state);
-void hle_svc_close_handle(HLE_Context *context, CPU_State *cpu_state);
 
 #endif /* SWITCH_HLE_KERNEL_SVC_IPC_H */

@@ -47,12 +47,94 @@ static void expect_armed(const CPU_Backend *cpu, const Guest_Thread *thread,
   CHECK(thread->wake_at_vt == UINT64_MAX);
 }
 
+/* The thread pool (v3.49): adoption, ids, refs, and when a slot is
+ * reclaimed. */
+static Thread_Pool g_pool;
+
+static void test_pool(const Thread_Env *env, const Thread_Create_Params *params) {
+  Thread_Pool *pool = &g_pool;
+  thread_pool_init(pool);
+  const uint32_t blocks_before = env->tls->blocks_in_use;
+
+  /* Adoption takes slot 0 and id 1 and owns nothing. */
+  Guest_Thread main_thread;
+  memset(&main_thread, 0, sizeof(main_thread));
+  main_thread.run_state = THREAD_RUNNABLE;
+  main_thread.exit_signal.signaled = true;
+  uint32_t slot = 99;
+  CHECK_OK(thread_pool_adopt(pool, &main_thread, &slot));
+  CHECK(slot == 0 && thread_pool_get(pool, 0) == &main_thread);
+  CHECK(main_thread.thread_id == THREAD_ID_FIRST && !main_thread.exit_signal.signaled);
+
+  /* Created threads: lowest free slot, next id, a TLS block each. */
+  uint32_t s1 = 0, s2 = 0;
+  CHECK_OK(thread_pool_create(pool, env, params, &s1));
+  CHECK_OK(thread_pool_create(pool, env, params, &s2));
+  CHECK(s1 == 1 && s2 == 2);
+  Guest_Thread *t1 = thread_pool_get(pool, s1);
+  Guest_Thread *t2 = thread_pool_get(pool, s2);
+  CHECK(t1 == &pool->slots[1].storage && t1->thread_id == THREAD_ID_FIRST + 1);
+  CHECK(t2->thread_id == THREAD_ID_FIRST + 2 && t2->run_state == THREAD_CREATED);
+  CHECK(env->tls->blocks_in_use == blocks_before + 2);
+  CHECK(thread_pool_slot_of(pool, t2) == s2);
+  CHECK(thread_pool_slot_of(pool, NULL) == THREAD_POOL_NO_SLOT);
+  CHECK(thread_pool_get(pool, THREAD_POOL_CAPACITY) == NULL);
+  CHECK(thread_pool_get(pool, 3) == NULL);
+
+  /* Sweep: only DEAD, unreferenced, not running. */
+  thread_pool_ref(pool, s1);
+  thread_pool_ref(pool, s1);
+  t1->run_state = THREAD_DEAD;
+  t2->run_state = THREAD_DEAD;
+  CHECK(thread_pool_sweep(pool, env, t2) == 0); /* t1 referenced, t2 running */
+  thread_pool_unref(pool, s1);
+  CHECK(thread_pool_sweep(pool, env, NULL) == 1); /* t2 */
+  CHECK(thread_pool_get(pool, s2) == NULL && thread_pool_get(pool, s1) == t1);
+  CHECK(env->tls->blocks_in_use == blocks_before + 1);
+  thread_pool_unref(pool, s1);
+  thread_pool_unref(pool, s1); /* never below zero */
+  CHECK(pool->slots[s1].handle_refs == 0);
+  main_thread.run_state = THREAD_DEAD; /* adopted: reclaimed, never destroyed */
+  CHECK(thread_pool_sweep(pool, env, NULL) == 2);
+  CHECK(env->tls->blocks_in_use == blocks_before);
+  CHECK(main_thread.thread_id == THREAD_ID_FIRST);
+
+  /* Ids keep counting across reuse; reset restarts them. */
+  CHECK_OK(thread_pool_create(pool, env, params, &s1));
+  CHECK(s1 == 0 && thread_pool_get(pool, 0)->thread_id == THREAD_ID_FIRST + 3);
+
+  /* Full pool: the error, and no TLS block taken. */
+  for (uint32_t i = 1; i < THREAD_POOL_CAPACITY; i++) {
+    uint32_t s = 0;
+    if (i == 64) { /* adopt one in the middle */
+      CHECK_OK(thread_pool_adopt(pool, &main_thread, &s));
+    } else {
+      CHECK_OK(thread_pool_create(pool, env, params, &s));
+    }
+    CHECK(s == i);
+  }
+  const uint32_t blocks_full = env->tls->blocks_in_use;
+  CHECK_CODE(thread_pool_create(pool, env, params, &slot), RESULT_OUT_OF_MEMORY);
+  CHECK_CODE(thread_pool_adopt(pool, &main_thread, &slot), RESULT_OUT_OF_MEMORY);
+  CHECK(env->tls->blocks_in_use == blocks_full);
+
+  thread_pool_reset(pool, env);
+  CHECK(env->tls->blocks_in_use == blocks_before);
+  for (uint32_t i = 0; i < THREAD_POOL_CAPACITY; i++) CHECK(thread_pool_get(pool, i) == NULL);
+  CHECK_OK(thread_pool_adopt(pool, &main_thread, &slot));
+  CHECK(slot == 0 && main_thread.thread_id == THREAD_ID_FIRST);
+  thread_pool_reset(pool, env);
+
+  CHECK_CODE(thread_pool_adopt(NULL, &main_thread, &slot), RESULT_INVALID_ARGUMENT);
+  CHECK_CODE(thread_pool_create(pool, env, params, NULL), RESULT_INVALID_ARGUMENT);
+}
+
 int main(void) {
   CHECK_OK(layout_create());
   VMM_Context *vmm = vmm_create();
   CHECK(vmm != NULL);
   Page_Allocator pages;
-  CHECK_OK(page_allocator_init(&pages, 0, 16 * PAGE));
+  CHECK_OK(page_allocator_init(&pages, 0, 48 * PAGE));
   const CPU_Backend *cpu = cpu_get_active_backend();
   CHECK(cpu != NULL);
   HLE_Context hle;
@@ -164,6 +246,15 @@ int main(void) {
   thread_destroy(&env, &b);
   for (uint32_t i = 0; i < filled; i++) thread_destroy(&env, &filler[i]);
   CHECK(tls.blocks_in_use == 0);
+
+  /* The pool test needs THREAD_POOL_CAPACITY blocks: its own region. */
+  TLS_Allocator pool_tls;
+  const Address_Region pool_region = {TLS_REGION_BASE + 0x1000000,
+                                      (THREAD_POOL_CAPACITY / TLS_BLOCKS_PER_PAGE) * PAGE};
+  CHECK_OK(tls_allocator_init(&pool_tls, vmm, &pages, pool_region));
+  const Thread_Env pool_env = {cpu, vmm, &pool_tls, &hle};
+  test_pool(&pool_env, &params);
+  tls_allocator_teardown(&pool_tls);
 
   tls_allocator_teardown(&tls);
   vmm_destroy(vmm);

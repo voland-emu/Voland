@@ -118,6 +118,12 @@ add_executable(svc_ipc_test svc_ipc_test.c)
 target_link_libraries(svc_ipc_test PRIVATE switch_core loader_fixtures)
 add_test(NAME svc_ipc_test COMMAND svc_ipc_test)
 
+# The thread SVCs and CloseHandle (svc_thread.h, v3.49), driven through
+# hle_on_svc like svc_ipc_test.
+add_executable(svc_thread_test svc_thread_test.c)
+target_link_libraries(svc_thread_test PRIVATE switch_core loader_fixtures)
+add_test(NAME svc_thread_test COMMAND svc_thread_test)
+
 #
 # core/hle/kernel/handle_table (§12): the per-process handle table.
 #

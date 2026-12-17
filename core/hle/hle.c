@@ -3,6 +3,7 @@
 #include "common/log.h"
 #include "hle/kernel/svc_ipc.h"
 #include "hle/kernel/svc_memory.h"
+#include "hle/kernel/svc_thread.h"
 
 #include <stddef.h>
 
@@ -17,6 +18,7 @@ void hle_context_init(HLE_Context *context, const CPU_Backend *backend,
   context->pages = pages;
   context->svc_call_count = 0;
   context->scheduler = NULL;
+  context->threads = NULL;
   /* Unbound until the owner binds it (emulator.c binds sm's object);
    * ConnectToNamedPort on an unbound object answers NOT_IMPLEMENTED
    * through ipc_dispatch rather than crashing. */
@@ -129,7 +131,8 @@ void hle_on_svc(CPU_State *cpu_state, uint32_t swi, void *userdata)
    * many pages a handler walks. */
 
   /* §12's dispatch table: the four memory SVCs (hle/kernel/svc_memory.h),
-   * the IPC SVCs and CloseHandle (hle/kernel/svc_ipc.h), plus the §12 unimplemented-surface
+   * the IPC SVCs (hle/kernel/svc_ipc.h), the thread SVCs and CloseHandle
+   * (hle/kernel/svc_thread.h, v3.49), plus the §12 unimplemented-surface
    * policy default arm for everything else: log, then
    * HLE_RESULT_NOT_IMPLEMENTED in W0. */
   switch (swi)
@@ -146,6 +149,33 @@ void hle_on_svc(CPU_State *cpu_state, uint32_t swi, void *userdata)
   case 0x06:
     hle_svc_query_memory(context, cpu_state);
     break;
+  case 0x08:
+    hle_svc_create_thread(context, cpu_state);
+    break;
+  case 0x09:
+    hle_svc_start_thread(context, cpu_state);
+    break;
+  case 0x0A:
+    hle_svc_exit_thread(context, cpu_state);
+    break;
+  case 0x0B:
+    hle_svc_sleep_thread(context, cpu_state);
+    break;
+  case 0x0C:
+    hle_svc_get_thread_priority(context, cpu_state);
+    break;
+  case 0x0D:
+    hle_svc_set_thread_priority(context, cpu_state);
+    break;
+  case 0x0E:
+    hle_svc_get_thread_core_mask(context, cpu_state);
+    break;
+  case 0x0F:
+    hle_svc_set_thread_core_mask(context, cpu_state);
+    break;
+  case 0x10:
+    hle_svc_get_current_processor_number(context, cpu_state);
+    break;
   case 0x16:
     hle_svc_close_handle(context, cpu_state);
     break;
@@ -154,6 +184,9 @@ void hle_on_svc(CPU_State *cpu_state, uint32_t swi, void *userdata)
     break;
   case 0x21:
     hle_svc_send_sync_request(context, cpu_state);
+    break;
+  case 0x25:
+    hle_svc_get_thread_id(context, cpu_state);
     break;
   default:
     log_warn("[hle] SVC 0x%02x (%s) at PC 0x%016llx - unimplemented",
