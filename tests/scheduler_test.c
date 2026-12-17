@@ -189,6 +189,8 @@ enum {
   SVC_EXIT,
   SVC_RECORD_NOW,
   SVC_POLL_O0,        /* wait on g_obj[0], timeout 0 */
+  SVC_WAIT_NONE,      /* wait on no objects, no timeout (woken explicitly) */
+  SVC_WAIT_NONE_2MS,  /* wait on no objects, 2 ms */
 };
 #define SLEEP_NS 3000000u
 #define WAIT_NS 2000000u
@@ -216,6 +218,8 @@ static void fake_svc(CPU_State *state, uint32_t swi, void *userdata) {
   case SVC_EXIT: scheduler_exit_thread(sched, self); break;
   case SVC_RECORD_NOW: g_now[state_id(state)] = scheduler_now(sched); break;
   case SVC_POLL_O0: g_wait_ret[state_id(state)] = scheduler_wait_current(sched, first, 1, 0); break;
+  case SVC_WAIT_NONE: g_wait_ret[state_id(state)] = scheduler_wait_current(sched, NULL, 0, SCHEDULER_TIMEOUT_INFINITE); break;
+  case SVC_WAIT_NONE_2MS: g_wait_ret[state_id(state)] = scheduler_wait_current(sched, NULL, 0, WAIT_NS); break;
   default: CHECK(0);
   }
 }
@@ -481,6 +485,35 @@ static void test_wait_objects(void) {
   CHECK(g_wait_ret[1] == SCHEDULER_WAIT_TIMED_OUT && g_t[1].run_state == THREAD_RUNNABLE);
   CHECK(g_trace_count == 2); /* it went on running */
   CHECK(scheduler_wait_current(&g_s, (Wait_Object *const[]){&g_obj[0]}, 1, 0) == SCHEDULER_WAIT_INVALID);
+}
+
+/* v3.49: a wait on no objects blocks until scheduler_wake_thread or its
+ * timeout; scheduler_wake_thread only wakes a WAITING thread. */
+static void test_wait_none_and_wake_thread(void) {
+  setup(0x1, true);
+  const Step waiter[] = {{STEP_SVC, SVC_WAIT_NONE}, {STEP_LOOP, 0}};
+  const Step sleeper[] = {{STEP_SVC, SVC_SLEEP_3MS}, {STEP_LOOP, 0}};
+  spawn(1, 44, 0, 0x1, waiter, 2);
+  spawn(2, 44, 0, 0x1, sleeper, 2);
+  scheduler_tick(&g_s);
+  CHECK(g_wait_ret[1] == SCHEDULER_WAIT_BLOCKED && g_t[1].run_state == THREAD_WAITING);
+  CHECK(g_t[2].run_state == THREAD_SLEEPING);
+  CHECK(!scheduler_wake_thread(&g_s, &g_t[2], THREAD_WAIT_SIGNALED)); /* sleeping: no */
+  CHECK(!scheduler_wake_thread(&g_s, &g_t[1], THREAD_WAIT_NONE));     /* bad status */
+  CHECK(g_t[1].run_state == THREAD_WAITING && g_woken_count == 0);
+  CHECK(scheduler_wake_thread(&g_s, &g_t[1], THREAD_WAIT_CANCELLED));
+  CHECK(g_t[1].run_state == THREAD_RUNNABLE && g_t[1].wait_status == THREAD_WAIT_CANCELLED);
+  CHECK(g_woken_count == 1 && g_woken[0] == &g_t[1]);
+  CHECK(!scheduler_wake_thread(&g_s, &g_t[1], THREAD_WAIT_SIGNALED)); /* already runnable */
+  CHECK(!scheduler_wake_thread(&g_s, NULL, THREAD_WAIT_SIGNALED));
+
+  setup(0x1, true);
+  const Step timer[] = {{STEP_SVC, SVC_WAIT_NONE_2MS}, {STEP_LOOP, 0}};
+  spawn(1, 44, 0, 0x1, timer, 2);
+  scheduler_tick(&g_s);
+  CHECK(g_t[1].run_state == THREAD_WAITING);
+  for (int r = 0; r < 3; r++) scheduler_tick(&g_s);
+  CHECK(g_t[1].run_state == THREAD_RUNNABLE && g_t[1].wait_status == THREAD_WAIT_TIMED_OUT);
 }
 
 static void test_idle_and_stop(void) {
@@ -791,6 +824,7 @@ int main(void) {
   test_yield_svcs();
   test_sleep_and_idle_skip();
   test_wait_objects();
+  test_wait_none_and_wake_thread();
   test_idle_and_stop();
   test_pacing();
   test_carry_and_clock();

@@ -70,3 +70,103 @@ void thread_destroy(const Thread_Env *env, Guest_Thread *thread) {
   }
   memset(thread, 0, sizeof(*thread));
 }
+
+/* ------------------------------------------------------------------ */
+/* Thread pool                                                          */
+/* ------------------------------------------------------------------ */
+
+void thread_pool_init(Thread_Pool *pool) {
+  if (!pool) return;
+  memset(pool, 0, sizeof(*pool));
+  pool->next_thread_id = THREAD_ID_FIRST;
+}
+
+static uint32_t free_slot(const Thread_Pool *pool) {
+  for (uint32_t i = 0; i < THREAD_POOL_CAPACITY; i++) {
+    if (!pool->slots[i].thread) return i;
+  }
+  return THREAD_POOL_NO_SLOT;
+}
+
+static void take_slot(Thread_Pool *pool, uint32_t slot, Guest_Thread *thread) {
+  Thread_Pool_Slot *s = &pool->slots[slot];
+  s->thread = thread;
+  s->handle_refs = 0;
+  thread->thread_id = pool->next_thread_id++;
+  thread->exit_signal.signaled = false;
+}
+
+Error thread_pool_adopt(Thread_Pool *pool, Guest_Thread *thread, uint32_t *out_slot) {
+  if (!pool || !thread || !out_slot) {
+    return ERR(RESULT_INVALID_ARGUMENT, "thread_pool_adopt: NULL argument");
+  }
+  const uint32_t slot = free_slot(pool);
+  if (slot == THREAD_POOL_NO_SLOT) return ERR(RESULT_OUT_OF_MEMORY, "thread_pool_adopt: pool full");
+  take_slot(pool, slot, thread);
+  *out_slot = slot;
+  return OK;
+}
+
+Error thread_pool_create(Thread_Pool *pool, const Thread_Env *env,
+                         const Thread_Create_Params *params, uint32_t *out_slot) {
+  if (!pool || !out_slot) return ERR(RESULT_INVALID_ARGUMENT, "thread_pool_create: NULL argument");
+  const uint32_t slot = free_slot(pool);
+  if (slot == THREAD_POOL_NO_SLOT) return ERR(RESULT_OUT_OF_MEMORY, "thread_pool_create: pool full");
+  Thread_Pool_Slot *s = &pool->slots[slot];
+  const Error err = thread_create(env, params, &s->storage);
+  if (!error_is_ok(err)) return err;
+  take_slot(pool, slot, &s->storage);
+  *out_slot = slot;
+  return OK;
+}
+
+Guest_Thread *thread_pool_get(Thread_Pool *pool, uint32_t slot) {
+  if (!pool || slot >= THREAD_POOL_CAPACITY) return NULL;
+  return pool->slots[slot].thread;
+}
+
+uint32_t thread_pool_slot_of(const Thread_Pool *pool, const Guest_Thread *thread) {
+  if (!pool || !thread) return THREAD_POOL_NO_SLOT;
+  for (uint32_t i = 0; i < THREAD_POOL_CAPACITY; i++) {
+    if (pool->slots[i].thread == thread) return i;
+  }
+  return THREAD_POOL_NO_SLOT;
+}
+
+void thread_pool_ref(Thread_Pool *pool, uint32_t slot) {
+  if (thread_pool_get(pool, slot)) pool->slots[slot].handle_refs++;
+}
+
+void thread_pool_unref(Thread_Pool *pool, uint32_t slot) {
+  if (thread_pool_get(pool, slot) && pool->slots[slot].handle_refs > 0) {
+    pool->slots[slot].handle_refs--;
+  }
+}
+
+static void release(Thread_Pool *pool, const Thread_Env *env, uint32_t slot) {
+  Thread_Pool_Slot *s = &pool->slots[slot];
+  /* An adopted thread's storage is zeroed: destroying it is a no-op. */
+  thread_destroy(env, &s->storage);
+  memset(s, 0, sizeof(*s));
+}
+
+uint32_t thread_pool_sweep(Thread_Pool *pool, const Thread_Env *env, const Guest_Thread *running) {
+  if (!pool) return 0;
+  uint32_t reclaimed = 0;
+  for (uint32_t i = 0; i < THREAD_POOL_CAPACITY; i++) {
+    const Thread_Pool_Slot *s = &pool->slots[i];
+    if (!s->thread || s->thread == running) continue;
+    if (s->thread->run_state != THREAD_DEAD || s->handle_refs > 0) continue;
+    release(pool, env, i);
+    reclaimed++;
+  }
+  return reclaimed;
+}
+
+void thread_pool_reset(Thread_Pool *pool, const Thread_Env *env) {
+  if (!pool) return;
+  for (uint32_t i = 0; i < THREAD_POOL_CAPACITY; i++) {
+    if (pool->slots[i].thread) release(pool, env, i);
+  }
+  thread_pool_init(pool);
+}

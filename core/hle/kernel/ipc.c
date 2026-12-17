@@ -48,34 +48,27 @@ void ipc_session_table_init(IPC_Session_Table *table) {
   memset(table, 0, sizeof(*table));
 }
 
-uint32_t ipc_session_table_open(IPC_Session_Table *table, Service_Object object) {
-  if (!table) return IPC_INVALID_HANDLE;
+uint32_t ipc_session_alloc(IPC_Session_Table *table, Service_Object object) {
+  if (!table) return IPC_NO_SESSION;
   for (uint32_t i = 0; i < IPC_MAX_SESSIONS; i++) {
     if (table->in_use[i]) continue;
     table->in_use[i] = true;
     memset(&table->sessions[i], 0, sizeof(table->sessions[i]));
     table->sessions[i].object = object;
-    /* Handle value: slot index + 1, so 0 stays IPC_INVALID_HANDLE and the
-     * space is visibly distinct from the Phase 2 table's
-     * (linear_id << 15) | index encoding (ipc.h's "KNOWN SIMPLIFICATION"). */
-    return i + 1u;
+    return i;
   }
-  return IPC_INVALID_HANDLE;
+  return IPC_NO_SESSION;
 }
 
-IPC_Session *ipc_session_table_get(IPC_Session_Table *table, uint32_t handle) {
-  if (!table || handle == IPC_INVALID_HANDLE || handle > IPC_MAX_SESSIONS) return NULL;
-  const uint32_t index = handle - 1u;
-  if (!table->in_use[index]) return NULL;
-  return &table->sessions[index];
+IPC_Session *ipc_session_at(IPC_Session_Table *table, uint32_t slot) {
+  if (!table || slot >= IPC_MAX_SESSIONS || !table->in_use[slot]) return NULL;
+  return &table->sessions[slot];
 }
 
-bool ipc_session_table_close(IPC_Session_Table *table, uint32_t handle) {
-  if (!table || handle == IPC_INVALID_HANDLE || handle > IPC_MAX_SESSIONS) return false;
-  const uint32_t index = handle - 1u;
-  if (!table->in_use[index]) return false;
-  table->in_use[index] = false;
-  memset(&table->sessions[index], 0, sizeof(table->sessions[index]));
+bool ipc_session_free(IPC_Session_Table *table, uint32_t slot) {
+  if (!table || slot >= IPC_MAX_SESSIONS || !table->in_use[slot]) return false;
+  table->in_use[slot] = false;
+  memset(&table->sessions[slot], 0, sizeof(table->sessions[slot]));
   return true;
 }
 
