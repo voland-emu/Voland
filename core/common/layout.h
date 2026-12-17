@@ -120,13 +120,30 @@
  * worker (§23). Placeholder size until the debugger protocol is designed. */
 #define LAYOUT_BREAKPOINT_REGION_SIZE ((uint64_t)4096)
 
+/* Control region (§6, v3.48): the CPU worker driver's wake word and room
+ * for later control words. Every word is an int32 used with Atomics, so
+ * the region is 8-byte aligned (layout.c) and its words 4-byte aligned.
+ * Writers: the GPU worker and the CPU worker's own message handlers
+ * increment the wake word and notify it; the driver waits on it while
+ * the scheduler is idle. The rest is reserved and zero. */
+#define LAYOUT_CONTROL_REGION_SIZE ((uint64_t)64)
+#define LAYOUT_CONTROL_WORD_BYTES ((uint64_t)4)
+#define LAYOUT_CONTROL_WAKE_WORD ((uint64_t)0) /* word index, not a byte offset */
+/* Heartbeat: the scheduler's virtual time in whole milliseconds, wrapping
+ * at 2^32. Stored by the core after every driver slice
+ * (emulator_run_slice_ffi); read by the main thread for liveness (and the
+ * e2e) without a per-slice postMessage. It stands still while the guest
+ * is paused or everything sleeps. */
+#define LAYOUT_CONTROL_VT_MS_WORD ((uint64_t)1)
+
 /* Every region except guest RAM, summed for the one arena_create() call
- * that backs all of them (layout.c). +64 covers alignment padding across
- * the individual arena_allocate() calls (9 regions x <=7 bytes each). */
+ * that backs all of them (layout.c). +128 covers alignment padding across
+ * the individual arena_allocate() calls (10 regions x <=7 bytes each). */
 #define LAYOUT_SMALL_REGIONS_SIZE \
   (LAYOUT_PAGE_TABLE_L1_SIZE + LAYOUT_FRAMEBUFFER_REGION_SIZE + LAYOUT_AUDIO_RING_SIZE + \
    LAYOUT_GPU_RING_SIZE + LAYOUT_GPU_COMPLETION_RING_SIZE + LAYOUT_INPUT_REGION_SIZE + \
-   LAYOUT_OUTPUT_REGION_SIZE + LAYOUT_TRACE_BUFFER_SIZE + LAYOUT_BREAKPOINT_REGION_SIZE + (uint64_t)64)
+   LAYOUT_OUTPUT_REGION_SIZE + LAYOUT_TRACE_BUFFER_SIZE + LAYOUT_BREAKPOINT_REGION_SIZE + \
+   LAYOUT_CONTROL_REGION_SIZE + (uint64_t)128)
 
 typedef struct Memory_Layout {
   uint64_t guest_ram_base;         /* linear-memory offset of guest physical RAM */
@@ -140,6 +157,7 @@ typedef struct Memory_Layout {
   uint64_t trace_buffer_base;      /* §23 */
   uint64_t breakpoint_region_base; /* §23 */
   uint64_t output_region_base;     /* §18: rumble + LEDs, CPU -> main (appended: v3.32) */
+  uint64_t control_region_base;    /* §6: driver wake word (appended: v3.48) */
 } Memory_Layout;
 
 /* Reserves every region in one pass. Idempotent: calling this while a

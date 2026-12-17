@@ -45,11 +45,12 @@ static void collect_bases_and_sizes(const Memory_Layout *layout,
   bases[7] = layout->trace_buffer_base;      sizes[7] = LAYOUT_TRACE_BUFFER_SIZE;
   bases[8] = layout->breakpoint_region_base; sizes[8] = LAYOUT_BREAKPOINT_REGION_SIZE;
   bases[9] = layout->output_region_base;     sizes[9] = LAYOUT_OUTPUT_REGION_SIZE;
+  bases[10] = layout->control_region_base;   sizes[10] = LAYOUT_CONTROL_REGION_SIZE;
 }
 
 static void check_no_overlap(const Memory_Layout *layout)
 {
-  enum { REGION_COUNT = 10 };
+  enum { REGION_COUNT = 11 };
   uint64_t bases[REGION_COUNT];
   uint64_t sizes[REGION_COUNT];
   collect_bases_and_sizes(layout, bases, sizes, REGION_COUNT);
@@ -64,6 +65,25 @@ static void check_no_overlap(const Memory_Layout *layout)
       CHECK(a_end <= b_start || b_end <= a_start);
     }
   }
+}
+
+/* §6 control region: int32 words for Atomics (4-byte aligned), inside the
+ * small-regions block, zero on every create - the driver's first wait
+ * compares against the wake word it read. Dirties the wake word so a
+ * recreate that skipped the zeroing would be caught. */
+static void check_control_region(const Memory_Layout *layout)
+{
+  CHECK(layout->control_region_base != 0);
+  CHECK(layout->control_region_base % LAYOUT_CONTROL_WORD_BYTES == 0);
+  CHECK(LAYOUT_CONTROL_WAKE_WORD * LAYOUT_CONTROL_WORD_BYTES + LAYOUT_CONTROL_WORD_BYTES <=
+        LAYOUT_CONTROL_REGION_SIZE);
+  CHECK(LAYOUT_CONTROL_VT_MS_WORD != LAYOUT_CONTROL_WAKE_WORD);
+  CHECK(LAYOUT_CONTROL_VT_MS_WORD * LAYOUT_CONTROL_WORD_BYTES + LAYOUT_CONTROL_WORD_BYTES <=
+        LAYOUT_CONTROL_REGION_SIZE);
+  uint8_t *control = (uint8_t *)(uintptr_t)layout->control_region_base;
+  for (uint64_t i = 0; i < LAYOUT_CONTROL_REGION_SIZE; i++)
+    CHECK(control[i] == 0);
+  memset(control, 0x5A, (size_t)LAYOUT_CONTROL_REGION_SIZE);
 }
 
 static uint8_t *guest_ram_host(uint64_t guest_pa)
@@ -166,6 +186,7 @@ int main(void)
   CHECK(layout->guest_ram_size == (uint64_t)3333 * 1024 * 1024);
 
   check_no_overlap(layout);
+  check_control_region(layout);
 
   /* Idempotent: a second create call while live is a no-op that returns
    * the same layout, not a fresh (and leaked) allocation. */
@@ -189,6 +210,7 @@ int main(void)
   layout = layout_get();
   CHECK(layout != NULL);
   check_no_overlap(layout);
+  check_control_region(layout);
 
   layout_destroy();
 

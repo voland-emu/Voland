@@ -1,0 +1,186 @@
+/**
+ * Tests for the §6 driver FFI in core/stubs/wasm_entry.c, built natively:
+ * this file includes the entry translation unit with VOLAND_WASM_ENTRY_TEST,
+ * which drops its native main() and lets a Byte_Source stand in for the
+ * worker's FileReaderSync. Covers emulator_run_slice_ffi and its getters,
+ * pause/resume, the host-clock conversion, and the numeric values that
+ * platform/web/bindings/core.ts mirrors (SliceKind, StopReason).
+ */
+#define VOLAND_WASM_ENTRY_TEST 1
+#include "stubs/wasm_entry.c"
+
+#include "hle/kernel/scheduler.h"
+#include "loader_fixtures.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define CHECK(cond)                                                              \
+  do {                                                                           \
+    if (!(cond)) {                                                               \
+      fprintf(stderr, "[wasm_entry_test] FAIL %s:%d: %s\n", __FILE__, __LINE__, \
+              #cond);                                                            \
+      exit(1);                                                                   \
+    }                                                                            \
+  } while (0)
+
+#define A64_B_SELF 0x14000000u /* b . */
+#define A64_UDF_0 0x00000000u  /* udf #0: permanently undefined */
+/* The NRO header overlays .text from byte 4 (word 0 is the entry
+ * branch), so code after word 0 starts past it. */
+#define CODE_OFFSET 0x80u
+#define A64_B_CODE 0x14000020u /* b #0x80 */
+#define A64_NOP 0xD503201Fu
+#define FAULT_OFFSET (CODE_OFFSET + 8u) /* the udf follows two nops */
+#define TEXT_BYTES 0x100u
+#define SLICE_MS 4u
+#define SLICE_CAP 64u
+
+#define NRO_PAGE 0x1000u
+
+static uint8_t g_text[TEXT_BYTES];
+static uint8_t g_data[8];
+static Fixture_Buffer g_image;
+static Byte_Source g_source;
+
+static void put_word(uint8_t *at, uint32_t word) {
+  for (int i = 0; i < 4; i++) at[i] = (uint8_t)(word >> (8 * i));
+}
+
+/* An NRO whose .text starts with `entry` and holds `words` from
+ * CODE_OFFSET, padded with zeros. */
+static void build_nro(uint32_t entry, const uint32_t *words, size_t count) {
+  memset(g_text, 0, sizeof(g_text));
+  put_word(g_text, entry);
+  for (size_t i = 0; i < count; i++) put_word(g_text + CODE_OFFSET + 4 * i, words[i]);
+  Fixture_NRO_Params p;
+  memset(&p, 0, sizeof(p));
+  p.text = (Fixture_NRO_Segment){g_text, sizeof(g_text), 0};
+  /* The header's size is where .data ends, so .data must be present. */
+  p.rodata = (Fixture_NRO_Segment){NULL, 0, NRO_PAGE};
+  p.data = (Fixture_NRO_Segment){g_data, sizeof(g_data), 2 * NRO_PAGE};
+  fixture_buffer_free(&g_image);
+  fixture_build_nro(&p, &g_image);
+  g_source = byte_source_from_memory(g_image.bytes, g_image.size);
+  g_test_source = &g_source;
+}
+
+/* Slices at one host time until one is not RUNNING; how many (capped). */
+static uint32_t slices_until_not_running(double host_now_ms) {
+  for (uint32_t n = 1; n <= SLICE_CAP; n++) {
+    if (emulator_run_slice_ffi(SLICE_MS, host_now_ms) != SCHEDULER_SLICE_RUNNING) return n;
+  }
+  return SLICE_CAP + 1;
+}
+
+static void load_ok(void) {
+  const int code = emulator_load_program_ffi((double)g_image.size, 0);
+  if (code != RESULT_OK) fprintf(stderr, "[wasm_entry_test] load: %s\n", emulator_last_error_ffi());
+  CHECK(code == RESULT_OK);
+}
+
+/* The heartbeat word (layout.h LAYOUT_CONTROL_VT_MS_WORD). */
+static uint32_t heartbeat(void) {
+  const int32_t *words = (const int32_t *)(uintptr_t)layout_get()->control_region_base;
+  return (uint32_t)__atomic_load_n(&words[LAYOUT_CONTROL_VT_MS_WORD], __ATOMIC_SEQ_CST);
+}
+
+static uint32_t vt_ms(void) {
+  return (uint32_t)(g_emulator.scheduler.vt / VT_CYCLES_PER_MILLISECOND);
+}
+
+static void test_abi_values(void) {
+  /* bindings/core.ts hardcodes these; changing one is an ABI change. */
+  CHECK(SCHEDULER_SLICE_RUNNING == 0 && SCHEDULER_SLICE_IDLE == 1 && SCHEDULER_SLICE_STOPPED == 2);
+  CHECK(SCHEDULER_STOP_NONE == 0 && SCHEDULER_STOP_FAULT == 1 && SCHEDULER_STOP_HALT == 2 &&
+        SCHEDULER_STOP_BREAKPOINT == 3 && SCHEDULER_STOP_ALL_EXITED == 4);
+  CHECK(SCHEDULER_SLICE_WAIT_FOREVER == UINT32_MAX);
+}
+
+static void test_without_emulator(void) {
+  CHECK(emulator_run_slice_ffi(SLICE_MS, 0) == SCHEDULER_SLICE_STOPPED);
+  CHECK(emulator_slice_stop_reason_ffi() == SCHEDULER_STOP_ALL_EXITED);
+  CHECK(emulator_slice_stop_pc_ffi() == 0);
+  emulator_pause_ffi(); /* no-ops, not crashes */
+  emulator_resume_ffi();
+}
+
+static void test_running_pause_resume(void) {
+  CHECK(emulator_create_ffi() == 1);
+  /* Created, nothing loaded: stopped, and a pause does not hide that. */
+  CHECK(emulator_run_slice_ffi(SLICE_MS, 0) == SCHEDULER_SLICE_STOPPED);
+  emulator_pause_ffi();
+  CHECK(emulator_run_slice_ffi(SLICE_MS, 0) == SCHEDULER_SLICE_STOPPED);
+  emulator_resume_ffi();
+
+  build_nro(A64_B_SELF, NULL, 0);
+  load_ok();
+  CHECK(!g_emulator.deterministic_time); /* the web paces against the host */
+
+  /* Paced: one frame's lead, then IDLE with a finite wait. */
+  CHECK(emulator_run_slice_ffi(SLICE_MS, 0) == SCHEDULER_SLICE_RUNNING);
+  const uint32_t n = slices_until_not_running(0);
+  CHECK(n <= SLICE_CAP);
+  CHECK(g_last_slice.kind == SCHEDULER_SLICE_IDLE);
+  const uint32_t timeout = emulator_slice_timeout_ms_ffi();
+  CHECK(timeout >= 1 && timeout <= 17);
+
+  /* The host clock is milliseconds: one second later is owed in full, so
+   * far more than a frame's worth of slices run before the next idle. */
+  CHECK(slices_until_not_running(1000.0) > SLICE_CAP);
+  /* Every slice publishes the virtual time it reached. */
+  CHECK(heartbeat() == vt_ms());
+  CHECK(heartbeat() >= SLICE_CAP * SLICE_MS);
+  /* A clock that went backwards, negative or NaN, is not a crash. */
+  (void)emulator_run_slice_ffi(SLICE_MS, -5.0);
+  (void)emulator_run_slice_ffi(SLICE_MS, 0.0 / 0.0);
+
+  emulator_pause_ffi();
+  const uint32_t paused_at = heartbeat();
+  CHECK(emulator_run_slice_ffi(SLICE_MS, 2000.0) == SCHEDULER_SLICE_IDLE);
+  CHECK(heartbeat() == paused_at); /* paused: still */
+  CHECK(emulator_slice_timeout_ms_ffi() == SCHEDULER_SLICE_WAIT_FOREVER);
+  emulator_resume_ffi();
+  /* Resumed at 60 s: the pause is not caught up. */
+  CHECK(slices_until_not_running(60000.0) <= SLICE_CAP);
+  CHECK(g_last_slice.kind == SCHEDULER_SLICE_IDLE);
+  CHECK(heartbeat() == vt_ms() && heartbeat() > paused_at);
+}
+
+static void test_fault_reports_pc(void) {
+  const uint32_t prog[] = {A64_NOP, A64_NOP, A64_UDF_0};
+  build_nro(A64_B_CODE, prog, 3);
+  /* Reloading replaces the program (and forgets the last slice). */
+  load_ok();
+  CHECK(emulator_slice_stop_pc_ffi() == 0);
+  const uint32_t kind = emulator_run_slice_ffi(SLICE_MS, 0);
+  if (strcmp(g_emulator.cpu_backend->name, "noop") == 0) {
+    CHECK(kind == SCHEDULER_SLICE_RUNNING); /* noop executes nothing */
+  } else {
+    CHECK(kind == SCHEDULER_SLICE_STOPPED);
+    CHECK(emulator_slice_stop_reason_ffi() == SCHEDULER_STOP_FAULT);
+    CHECK(emulator_slice_stop_pc_ffi() ==
+          (double)(g_emulator.process.entry_point + FAULT_OFFSET));
+    /* A stop outranks a pause. */
+    emulator_pause_ffi();
+    CHECK(emulator_run_slice_ffi(SLICE_MS, 0) == SCHEDULER_SLICE_STOPPED);
+    emulator_resume_ffi();
+    /* A reload forgets the stop: its thread belongs to the old program. */
+    load_ok();
+    CHECK(emulator_slice_stop_pc_ffi() == 0);
+  }
+  emulator_destroy_ffi();
+  CHECK(emulator_slice_stop_pc_ffi() == 0);
+  CHECK(emulator_run_slice_ffi(SLICE_MS, 0) == SCHEDULER_SLICE_STOPPED);
+}
+
+int main(void) {
+  test_abi_values();
+  test_without_emulator();
+  test_running_pause_resume();
+  test_fault_reports_pc();
+  fixture_buffer_free(&g_image);
+  puts("[wasm_entry_test] passed");
+  return 0;
+}
