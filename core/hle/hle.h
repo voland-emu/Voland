@@ -27,6 +27,7 @@
 
 #include "common/vmm.h"
 #include "cpu/cpu.h"
+#include "hle/kernel/event.h"
 #include "hle/kernel/handle_table.h"
 #include "hle/kernel/ipc.h"
 #include "hle/kernel/page_allocator.h"
@@ -69,6 +70,9 @@
 #define HLE_RESULT_INVALID_COMBINATION 0xE801u /* KernelError_InvalidCombination=116 */
 #define HLE_RESULT_INVALID_STATE 0xFA01u       /* KernelError_InvalidState=125 */
 #define HLE_RESULT_LIMIT_REACHED 0x10801u      /* KernelError_LimitReached=132 */
+/* Added for the sync SVCs (svc_sync.h, v3.50); same libnx result.h source. */
+#define HLE_RESULT_TIMED_OUT 0xEA01u           /* KernelError_TimedOut=117 */
+#define HLE_RESULT_CANCELLED 0xEC01u           /* KernelError_Cancelled=118 */
 
 #define HLE_MAKE_RESULT(module, description) \
   ((uint32_t)(((description) << 9) | ((module) & 0x1FF)))
@@ -91,6 +95,12 @@ typedef struct HLE_Context
   /* Storage for IPC sessions (ipc.h); a session's handle lives in
    * `handles`, which names a slot here. Per-process, like `handles`. */
   IPC_Session_Table sessions;
+  /* Kernel events (event.h, v3.50); named from `handles`. Per-process,
+   * like `handles`. */
+  Event_Pool events;
+  /* The order equal-priority mutex and condvar waiters are woken in
+   * (svc_sync.c); per-process. */
+  uint64_t next_sync_seq;
   /* The object ConnectToNamedPort("sm:") binds a new session to - see
    * svc_ipc.c. hle_context_init leaves it unbound (NULL interface); the
    * owner binds it afterwards (emulator.c, to its SM_Context via
@@ -114,8 +124,9 @@ typedef struct HLE_Context
 void hle_context_init(HLE_Context *context, const CPU_Backend *backend,
                       VMM_Context *vmm, Process *process, Page_Allocator *pages);
 
-/* Drops every per-process HLE object held here (the handle table and the
- * session storage; the owner resets the thread pool itself).
+/* Drops every per-process HLE object held here (the handle table, the
+ * session storage and the events; the owner resets the thread pool
+ * itself).
  * Called on program unload; the next program starts with no handles. */
 void hle_reset_process_state(HLE_Context *context);
 

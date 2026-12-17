@@ -30,6 +30,8 @@ void hle_reset_process_state(HLE_Context *context)
 {
   SWITCH_ASSERT_ALWAYS(context != NULL, "hle_reset_process_state: context is NULL");
   handle_table_init(&context->handles);
+  event_pool_init(&context->events);
+  context->next_sync_seq = 0;
   ipc_session_table_init(&context->sessions);
 }
 
