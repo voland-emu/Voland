@@ -19,9 +19,9 @@
  * Scope. The generator derives words from whatever forms exist, then keeps
  * only the families this file models (form_is_modelled). Of FP/SIMD, the
  * SIMD&FP loads/stores and FMOV (FP-1), scalar FP arithmetic (FP-2), FP
- * conversions (FP-3) and Advanced SIMD integer (SIMD-1) are modelled;
- * vector FP, structure loads/stores, the rest of Advanced SIMD and the
- * Crypto Extension are not decoded yet. A family that lands later stays
+ * conversions (FP-3), Advanced SIMD integer (SIMD-1) and Advanced SIMD
+ * floating point (SIMD-2) are modelled; structure loads/stores, the rest
+ * of Advanced SIMD and the Crypto Extension are not decoded yet. A family that lands later stays
  * skipped, and is listed in the summary, until the state and comparison
  * below learn about it.
  *
@@ -53,8 +53,10 @@
  *     arithmetic meets NaNs, infinities, denormals and exact halfway sums,
  *     and the conversions meet half-precision edges, exact halves and the
  *     integer range limits (2^31, 2^32, 2^63, 2^64 and their neighbours).
- *     Half the V registers instead hold integer lane edges (gen_lane_half),
- *     and some equal their neighbour, for the SIMD-1 integer forms.
+ *     A third of the V registers instead hold integer lane edges
+ *     (gen_lane_half), for the SIMD-1 integer forms, and a third FP edge
+ *     values in every lane (gen_fp_lanes_half), for SIMD-2; some equal
+ *     their neighbour, so compares see equal lanes.
  *     General registers include integers that round exactly halfway when
  *     converted to binary32 or binary64 (gen_tie_integer).
  *   - Four Unicorn differences are tolerated, in results_match. A faulting
@@ -258,6 +260,14 @@ static bool form_is_modelled(uint16_t op) {
     case A64_FAMILY_VEC_ARITH1:
     case A64_FAMILY_VEC_REDUCE:
     case A64_FAMILY_VEC_SHIFT_IMM:
+    case A64_FAMILY_VEC_FP_ARITH3:
+    case A64_FAMILY_VEC_FP_ARITH1:
+    case A64_FAMILY_VEC_FP_ROUND_INT:
+    case A64_FAMILY_VEC_FP_TO_INT:
+    case A64_FAMILY_VEC_FP_FROM_INT:
+    case A64_FAMILY_VEC_FP_CVT_PREC:
+    case A64_FAMILY_VEC_FP_REDUCE:
+    case A64_FAMILY_VEC_FP_ELEM:
     case A64_FAMILY_VEC_IMM:
     case A64_FAMILY_VEC_DUP_ELEM:
     case A64_FAMILY_VEC_DUP_GPR:
@@ -526,6 +536,15 @@ static uint64_t gen_lane_half(Rng *r) {
   return value;
 }
 
+/* FP edge values in every lane, single or double precision, for the
+ * Advanced SIMD FP forms (SIMD-2): a NaN, infinity or denormal can sit in
+ * any lane of either half, and pairwise and across-lanes forms see two in
+ * one reduction. */
+static uint64_t gen_fp_lanes_half(Rng *r) {
+  if (rng_below(r, 2)) return gen_fp64(r);
+  return ((uint64_t)gen_fp32(r) << 32) | gen_fp32(r);
+}
+
 static void gen_state(Rng *r, Fuzz_State *s, uint32_t word) {
   for (uint32_t i = 0; i < GPR_COUNT; i++) s->x[i] = gen_register_value(r);
   s->sp = rng_below(r, 10) ? (data_pointer(r) & ~(uint64_t)0xF) : gen_register_value(r);
@@ -533,12 +552,16 @@ static void gen_state(Rng *r, Fuzz_State *s, uint32_t word) {
   s->tpidr_el0 = rng_next(r);
   s->tpidrro_el0 = rng_next(r);
   /* V registers: random, or with one half zero, so both a value that
-   * survives in the upper half and one that must be cleared are seen. The
-   * low half is often an FP edge value, for the arithmetic. */
+   * survives in the upper half and one that must be cleared are seen. They
+   * hold integer lane edges (SIMD-1), FP edge values in every lane
+   * (SIMD-2), or an FP edge value in the low half (scalar FP). */
   for (uint32_t i = 0; i < VEC_COUNT; i++) {
-    const bool lanes = rng_below(r, 2) != 0;
-    const uint64_t lo = lanes ? gen_lane_half(r) : gen_fp_low_half(r);
-    const uint64_t hi = rng_below(r, 4) ? (lanes ? gen_lane_half(r) : rng_next(r)) : 0;
+    const uint32_t kind = (uint32_t)rng_below(r, 3);
+    const uint64_t lo = kind == 0 ? gen_lane_half(r) : kind == 1 ? gen_fp_lanes_half(r) : gen_fp_low_half(r);
+    const uint64_t hi = rng_below(r, 4) ? (kind == 0   ? gen_lane_half(r)
+                                           : kind == 1 ? gen_fp_lanes_half(r)
+                                                       : rng_next(r))
+                                        : 0;
     memcpy(s->v[i], &lo, sizeof(lo));
     memcpy(s->v[i] + sizeof(lo), &hi, sizeof(hi));
     /* Sometimes equal to the previous register, so CMEQ, CMHS and the
