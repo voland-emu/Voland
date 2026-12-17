@@ -118,6 +118,15 @@ static void test_metadata(void) {
   CHECK(ldnp->gpr_writes == (A64_GPR_RD | A64_GPR_RA) && ldnp->gpr_reads == A64_GPR_RN);
   CHECK(info_of(A64_OP_STNPW)->gpr_reads == (A64_GPR_RD | A64_GPR_RA | A64_GPR_RN));
   CHECK(info_of(A64_OP_STNPW)->gpr_writes == 0 && info_of(A64_OP_STNPW)->mem_bytes == 4);
+  /* LDTR/STTR run as the unscaled offset at EL0: same metadata as LDUR/STUR. */
+  const A64_Op_Info *ldtrsw = info_of(A64_OP_LDRSW_UNPRIV);
+  const A64_Op_Info *ldursw = info_of(A64_OP_LDRSW_UNSC);
+  CHECK(ldtrsw->family == ldursw->family && ldtrsw->mem_kind == ldursw->mem_kind);
+  CHECK(ldtrsw->mem_bytes == 4 && ldtrsw->datasize == 64);
+  CHECK(ldtrsw->gpr_reads == ldursw->gpr_reads && ldtrsw->gpr_writes == ldursw->gpr_writes);
+  const A64_Op_Info *sttrh = info_of(A64_OP_STRH_UNPRIV);
+  CHECK(sttrh->mem_kind == A64_MEM_STORE && sttrh->mem_bytes == 2);
+  CHECK(sttrh->gpr_reads == info_of(A64_OP_STRH_UNSC)->gpr_reads && sttrh->gpr_writes == 0);
   const A64_Op_Info *ldnp_q = info_of(A64_OP_LDNP_Q);
   CHECK(ldnp_q->family == A64_FAMILY_LDST_VEC_PAIR && ldnp_q->mem_bytes == 16 && ldnp_q->mem_count == 2);
   CHECK(ldnp_q->vec_writes == (A64_VEC_RD | A64_VEC_RA) && ldnp_q->gpr_writes == 0);
@@ -484,6 +493,11 @@ static void test_rejections(void) {
   /* SIMD&FP loads/stores (FP-1): unallocated members of the classes. */
   expect_rejected(0xEC400440u, "ldnp with opc 3 and V = 1");
   expect_rejected(0xEC000440u, "stnp with opc 3 and V = 1");
+  /* Unprivileged: no PRFM form, and no SIMD&FP form. */
+  expect_rejected(0xF8800820u, "ldtr slot with size 3, opc 2 (no PRFM form)");
+  expect_rejected(0xF8C00820u, "ldtr slot with size 3, opc 3");
+  expect_rejected(0x3C400820u, "ldtr slot with V = 1 (no SIMD&FP form)");
+  expect_rejected(0x3CC00820u, "ldtr slot with V = 1, opc 3");
   /* Non-temporal pairs: there is no LDNPSW, and opc 3 is unallocated. */
   expect_rejected(0x68400440u, "ldnp with opc 01 and V = 0 (no LDNPSW)");
   expect_rejected(0x68000440u, "stnp with opc 01 and V = 0");
