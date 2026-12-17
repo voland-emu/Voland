@@ -26,7 +26,7 @@
 
 #define VECTOR_MAX_REGS 6u
 #define VECTOR_MAX_MEM 8u /* 64 bytes: an LD4/ST4 of four Q registers */
-#define VECTOR_MAX_VECS 4u /* a four-register list */
+#define VECTOR_MAX_VECS 6u /* a four-register table with its index register and Vd (TBX) */
 
 typedef struct Reg_Value {
   uint8_t index;

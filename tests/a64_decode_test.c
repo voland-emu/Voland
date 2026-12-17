@@ -314,6 +314,59 @@ static void test_metadata(void) {
   CHECK(info_of(A64_OP_ST1X1_Q_POST)->gpr_reads == A64_GPR_RN && info_of(A64_OP_ST1X1_Q_POST)->gpr_writes == A64_GPR_RN);
   CHECK(info_of(A64_OP_LD1X1_Q)->gpr_writes == 0);
 
+  /* SIMD-4: exactly the saturating forms (named SQ..., UQ..., SUQADD,
+   * USQADD) may set FPSR.QC; only TBL and TBX read a list from Vn. */
+  for (uint32_t op = 1; op < A64_OP_COUNT; op++) {
+    const A64_Op_Info *info = info_of((A64_Op)op);
+    const char *name = a64_op_name((uint16_t)op);
+    const bool saturating = strncmp(name, "SQ", 2) == 0 || strncmp(name, "UQ", 2) == 0 ||
+                            strncmp(name, "SUQADD", 6) == 0 || strncmp(name, "USQADD", 6) == 0;
+    CHECK(((info->implicit_writes & A64_IMPLICIT_FPSR_QC) != 0) == saturating);
+    CHECK(((info->vec_reads & A64_VEC_RN_LIST) != 0) == (info->family == A64_FAMILY_VEC_TABLE));
+    CHECK(!(info->vec_writes & A64_VEC_RN_LIST));
+    const bool simd4 = info->family == A64_FAMILY_VEC_ARITH3_SCALAR || info->family == A64_FAMILY_VEC_ARITH1_SCALAR ||
+                       info->family == A64_FAMILY_VEC_SHIFT_IMM_SCALAR || info->family == A64_FAMILY_VEC_ARITH3_DIFF ||
+                       info->family == A64_FAMILY_VEC_ELEM || info->family == A64_FAMILY_VEC_TABLE;
+    if (!simd4) continue;
+    CHECK(info->sp_operands == 0 && info->flags_read == 0 && info->flags_written == 0);
+    CHECK(info->mem_kind == A64_MEM_NONE && info->kind == A64_KIND_SEQ && !info->fp_mode_dependent);
+    CHECK(info->gpr_reads == 0 && info->gpr_writes == 0);
+    CHECK(info->vec_writes == A64_VEC_RD && (info->vec_reads & A64_VEC_RN));
+    const bool scalar = info->family == A64_FAMILY_VEC_ARITH3_SCALAR || info->family == A64_FAMILY_VEC_ARITH1_SCALAR ||
+                        info->family == A64_FAMILY_VEC_SHIFT_IMM_SCALAR;
+    CHECK(scalar ? (info->datasize >= 8 && info->datasize <= 64) : (info->datasize == 64 || info->datasize == 128 ||
+                                                                     strstr(name, "_S_") != NULL));
+  }
+  static const A64_Op simd4_reads_vd[] = {
+      A64_OP_SUQADD_V64,       A64_OP_USQADD_S_D,      A64_OP_SADALP_V128,       A64_OP_UADALP_V64,
+      A64_OP_SQXTN_V128,       A64_OP_UQXTN_V128,      A64_OP_SQXTUN_V128,       A64_OP_SQSHRN_V128,
+      A64_OP_SQRSHRUN_V128,    A64_OP_ADDHN_V128,      A64_OP_RSUBHN_V128,       A64_OP_SABAL_V64,
+      A64_OP_UMLAL_V128,       A64_OP_SMLSL_V64,       A64_OP_SQDMLAL_V64,       A64_OP_SQDMLSL_S_S,
+      A64_OP_MLA_ELEM_H_V64,   A64_OP_MLS_ELEM_S_V128, A64_OP_SMLAL_ELEM_S_V128, A64_OP_SQDMLAL_ELEM_S_H,
+      A64_OP_TBX1_V64,         A64_OP_TBX4_V128,       A64_OP_SSRA_S_D,          A64_OP_SLI_S_D,
+      A64_OP_SRI_S_D,          A64_OP_URSRA_S_D};
+  for (size_t i = 0; i < sizeof(simd4_reads_vd) / sizeof(simd4_reads_vd[0]); i++) {
+    CHECK(info_of(simd4_reads_vd[i])->vec_reads & A64_VEC_RD);
+  }
+  static const A64_Op simd4_keeps_no_vd[] = {
+      A64_OP_SQADD_V128,          A64_OP_SQXTN_V64,      A64_OP_SQXTN_S_B,         A64_OP_ADDHN_V64,
+      A64_OP_SADDL_V128,          A64_OP_SMULL_V64,      A64_OP_SQDMULL_V128,      A64_OP_PMULL_V128,
+      A64_OP_MUL_ELEM_H_V128,     A64_OP_SQDMULH_ELEM_S_S, A64_OP_SMULL_ELEM_H_V128, A64_OP_TBL2_V128,
+      A64_OP_SHLL_V128,           A64_OP_SADDLP_V64,     A64_OP_SQSHL_IMM_S_B,     A64_OP_SSHR_S_D,
+      A64_OP_SHL_S_D,             A64_OP_DUP_ELEM_S_B,   A64_OP_ADDP_S_D,          A64_OP_SQABS_S_H,
+      A64_OP_SQSHRN_V64,          A64_OP_PMUL_V64};
+  for (size_t i = 0; i < sizeof(simd4_keeps_no_vd) / sizeof(simd4_keeps_no_vd[0]); i++) {
+    CHECK(!(info_of(simd4_keeps_no_vd[i])->vec_reads & A64_VEC_RD));
+  }
+  CHECK(info_of(A64_OP_SQADD_S_B)->datasize == 8 && info_of(A64_OP_SQDMULL_S_H)->datasize == 32);
+  CHECK(info_of(A64_OP_SQDMULL_ELEM_S_S)->datasize == 64 && info_of(A64_OP_SQDMULH_ELEM_S_H)->datasize == 16);
+  CHECK(info_of(A64_OP_SQSHRN_S_H)->datasize == 16 && info_of(A64_OP_ADDP_S_D)->datasize == 128);
+  CHECK(info_of(A64_OP_DUP_ELEM_S_H)->datasize == 16 && info_of(A64_OP_SADDL_V64)->datasize == 64);
+  CHECK(info_of(A64_OP_TBL1_V128)->vec_reads == (A64_VEC_RN | A64_VEC_RN_LIST | A64_VEC_RM));
+  CHECK(info_of(A64_OP_TBX3_V64)->vec_reads == (A64_VEC_RN | A64_VEC_RN_LIST | A64_VEC_RM | A64_VEC_RD));
+  CHECK(info_of(A64_OP_SQDMLAL_ELEM_S_V128)->vec_reads == (A64_VEC_RN | A64_VEC_RM | A64_VEC_RD));
+  CHECK(info_of(A64_OP_BL)->implicit_writes == A64_IMPLICIT_X30);
+
   /* Every form is interpreter-only for now (J4.6), has a name, and a family.
    * Only FP data processing depends on FPCR's mode bits. */
   for (uint32_t op = 1; op < A64_OP_COUNT; op++) {
@@ -368,15 +421,10 @@ static void test_rejections(void) {
   expect_rejected(0xFA420034u, "ccmp with bit 4 set");
   expect_rejected(0xD5204BABu, "mrs with op0 < 2");
   /* Not decoded yet: each is a Phase 2 follow-up and must reach the undefined exit. */
-  expect_rejected(0x4E220C20u, "sqadd v0.4s, v1.4s, v2.4s (SIMD-4)");
-  expect_rejected(0x4FA28020u, "mul v0.4s, v1.4s, v2.s[1] (SIMD-4)");
-  expect_rejected(0x6E229C20u, "pmul v0.16b, v1.16b, v2.16b (SIMD-4)");
-  expect_rejected(0x2EA2C020u, "umull v0.2d, v1.2s, v2.2s (SIMD-4)");
-  expect_rejected(0x5EE28420u, "add d0, d1, d2 (SIMD-4)");
-  expect_rejected(0x4E020020u, "tbl v0.16b, {v1.16b}, v2.16b (SIMD-4)");
-  expect_rejected(0x0E614820u, "sqxtn v0.4h, v1.4s (SIMD-4)");
-  expect_rejected(0x6E602820u, "uaddlp v0.4s, v1.8h (SIMD-4)");
-  expect_rejected(0x4F237420u, "sqshl v0.4s, v1.4s, #3 (SIMD-4)");
+  expect_rejected(0x4E284820u, "aese v0.16b, v1.16b (Crypto)");
+  expect_rejected(0x5E020020u, "sha1c q0, s1, v2.4s (Crypto)");
+  expect_rejected(0x0EE2E020u, "pmull v0.1q, v1.1d, v2.1d (Crypto)");
+  expect_rejected(0x1AC24020u, "crc32b w0, w1, w2 (Crypto)");
   expect_rejected(0x4F03FE00u, "fmov v0.8h, #1.0: ARMv8.2 FP16");
   expect_rejected(0x4E829420u, "sdot v0.4s, v1.16b, v2.16b: ARMv8.2 dot product");
   /* Advanced SIMD integer (SIMD-1): reserved arrangements and fields. */
@@ -496,6 +544,34 @@ static void test_rejections(void) {
   expect_rejected(0x4822FC20u, "stlxp with size 01: a CASP encoding, ARMv8.1");
   expect_rejected(0x0C5F7C20u, "exclusive class with bit 26 set: ld1 multiple, no offset with Rm = 31");
 
+  /* SIMD-4 (each checked invalid with the llvm-mc disassembler, Armv8.0). */
+  expect_rejected(0x0EE20C20u, "sqadd: 1D");
+  expect_rejected(0x4E22B420u, "sqdmulh: B elements");
+  expect_rejected(0x6EE2B420u, "sqrdmulh: D elements");
+  expect_rejected(0x6E629C20u, "pmul: H elements");
+  expect_rejected(0x5E22B420u, "sqdmulh (scalar): B");
+  expect_rejected(0x5EA28420u, "add (scalar): S");
+  expect_rejected(0x7E223420u, "cmhi (scalar): B");
+  expect_rejected(0x0EE07820u, "sqabs: 1D");
+  expect_rejected(0x4EE14820u, "sqxtn2: D destination");
+  expect_rejected(0x6EE02820u, "uaddlp: D source");
+  expect_rejected(0x6EE13820u, "shll2: D source");
+  expect_rejected(0x5EA0B820u, "abs (scalar): S");
+  expect_rejected(0x7EE14820u, "uqxtn (scalar): D destination");
+  expect_rejected(0x0F437420u, "sqshl #imm: 1D");
+  expect_rejected(0x4F439420u, "sqshrn2: D source too wide");
+  expect_rejected(0x5F230420u, "sshr (scalar): S");
+  expect_rejected(0x7F439C20u, "uqrshrn (scalar): D destination");
+  expect_rejected(0x4EE20020u, "saddl2: D elements");
+  expect_rejected(0x0E22D020u, "sqdmull: B elements");
+  expect_rejected(0x0E62E020u, "pmull: H elements");
+  expect_rejected(0x5E229020u, "sqdmlal (scalar): B");
+  expect_rejected(0x5E62C020u, "smull (scalar)");
+  expect_rejected(0x4F028020u, "mul (by element): B");
+  expect_rejected(0x4FC28020u, "mul (by element): D");
+  expect_rejected(0x5F428020u, "mul (by element, scalar)");
+  expect_rejected(0x5EB1B820u, "addp (scalar): S");
+  expect_rejected(0x5E100420u, "dup (scalar): imm5 = 10000");
   /* SIMD-3 (each checked invalid with the llvm-mc disassembler, Armv8.0). */
   expect_rejected(0x0C408C00u, "ld2 {v0.1d, v1.1d}, [x0]: no .1D for LD2-LD4");
   expect_rejected(0x0CDF0C00u, "ld4 .1d, post-index: no .1D for LD2-LD4");

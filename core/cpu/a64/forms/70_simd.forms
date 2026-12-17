@@ -7,8 +7,9 @@
 # 64-bit operation zeros bits 127:64 of Vd. The element size travels in aux
 # [1:0] (insn.h). size 11 (64-bit lanes) needs Q = 1 wherever it exists.
 # Saturating forms, multiply by element, polynomial multiply, widening and
-# narrowing long arithmetic and the scalar integer forms are SIMD-4; vector
-# FP is SIMD-2. None of these forms reads FPCR or touches FPSR.
+# narrowing long arithmetic, the scalar integer forms and the table lookups
+# are SIMD-4 (73_simd_int2.forms); vector FP is SIMD-2. None of these forms
+# reads FPCR or touches FPSR.
 
 group VQ: V64(q=0,dsz=64) V128(q=1,dsz=128)
 # The "2" forms (Q = 1) of a narrowing write keep Vd's lower half.

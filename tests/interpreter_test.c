@@ -107,7 +107,7 @@
 #define INSN_ST1X4_16B_V0_X2 0x4C002040u      /* st1 {v0.16b-v3.16b}, [x2] */
 #define INSN_LD1X4_16B_V0_X1_POST64 0x4CDF2020u /* ld1 {v0.16b-v3.16b}, [x1], #64 */
 #define INSN_ST1X4_16B_V0_X2_POST64 0x4C9F2040u /* st1 {v0.16b-v3.16b}, [x2], #64 */
-#define INSN_SQADD_V0_4S 0x4EA00C00u          /* sqadd v0.4s, v0.4s, v0.4s: not decoded yet */
+#define INSN_AESE_V0 0x4E284800u              /* aese v0.16b, v0.16b: not decoded yet */
 #define INSN_FRECPE_V1_V0_4S 0x4EA1D801u      /* frecpe v1.4s, v0.4s */
 #define INSN_FRECPS_V2_V0_V1_4S 0x4E21FC02u   /* frecps v2.4s, v0.4s, v1.4s */
 #define INSN_FMUL_V1_V1_V2_4S 0x6E22DC21u     /* fmul v1.4s, v1.4s, v2.4s */
@@ -319,12 +319,12 @@ static void test_breakpoint_and_undefined(void) {
   CHECK(h.cpu->get_fault_address(state) == HARNESS_CODE_BASE);
   CHECK(h.cpu->get_cycles_consumed(state) == 0); /* an undefined instruction does not retire */
 
-  /* A real instruction that the decoder does not cover yet (sqadd v0.4s, v0.4s, v0.4s, SIMD-4) takes
+  /* A real instruction that the decoder does not cover yet (aese v0.16b, v0.16b, Crypto) takes
    * the same path. */
-  const uint32_t sqadd[] = {INSN_SQADD_V0_4S};
-  harness_write_code(&h, HARNESS_CODE_BASE, sqadd, 1);
+  const uint32_t aese[] = {INSN_AESE_V0};
+  harness_write_code(&h, HARNESS_CODE_BASE, aese, 1);
   regs->pc = HARNESS_CODE_BASE;
-  CHECK(h.cpu->step(state) == CPU_EXIT_FAULT && rec.undefined_word == INSN_SQADD_V0_4S);
+  CHECK(h.cpu->step(state) == CPU_EXIT_FAULT && rec.undefined_word == INSN_AESE_V0);
 
   /* Writing a read-only system register is undefined at EL0, not silently ignored. */
   const uint32_t msr_ro[] = {INSN_MSR_TPIDRRO};

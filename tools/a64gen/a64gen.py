@@ -30,7 +30,10 @@ Form file syntax (one form per block; '#' starts a comment):
                                                written (rd rn rm ra); a field is
                                                a GPR or a V register, not both;
                                                rd+ is a list of mem_count
-                                               registers from rd (A64_VEC_LIST)
+                                               registers from rd (A64_VEC_LIST),
+                                               rn+ a list from rn whose length
+                                               is in aux (A64_VEC_RN_LIST);
+                                               writes token qc: may set FPSR.QC
       mem KIND BYTES [pair|count N]            memory access: element bytes and
                                                element count (pair = 2)
 
@@ -292,6 +295,9 @@ def parse_regs(text, where):
         if token == "x30":
             implicit.append("A64_IMPLICIT_X30")
             continue
+        if token == "qc":
+            implicit.append("A64_IMPLICIT_FPSR_QC")
+            continue
         match = re.fullmatch(r"(rd|rn|rm|ra)(?::(sp|zr))?", token)
         if not match:
             raise FormError(f"{where}: bad register token '{token}'")
@@ -309,6 +315,9 @@ def parse_vregs(text, where):
             continue
         if token == "rd+":
             use += ["rd", "list"]
+            continue
+        if token == "rn+":
+            use += ["rn", "rn_list"]
             continue
         if token not in GPR_FIELDS:
             raise FormError(f"{where}: bad vector register token '{token}'")

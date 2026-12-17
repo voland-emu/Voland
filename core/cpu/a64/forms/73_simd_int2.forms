@@ -1,0 +1,594 @@
+# Advanced SIMD integer, second part (SIMD-4, DESIGN.md section 25):
+# saturating arithmetic, the long, wide and narrow ("three different")
+# forms, multiplies by element, polynomial multiplies, the scalar integer
+# forms and the table lookups. Arm ARM: "Data Processing -- Scalar
+# Floating-Point and Advanced SIMD".
+#
+# Vector forms: datasize is the vector width (Q); a 64-bit result zeros bits
+# 127:64 of Vd. Scalar forms: datasize is the width of the scalar result,
+# and the rest of Vd is zeroed. Forms that can saturate list `qc` in writes:
+# they may set FPSR.QC and never clear it. No form here reads FPCR. PMULL
+# with 64-bit elements (size 11) is Crypto and stays undefined.
+
+# Scalar element sizes.
+group S4: B(sz=0,dsz=8) H(sz=1,dsz=16) S(sz=2,dsz=32) D(sz=3,dsz=64)
+group SHS: H(sz=1,dsz=16) S(sz=2,dsz=32)
+# Long results from H or S elements: the result is twice as wide.
+group SHSL: H(sz=1,dsz=32) S(sz=2,dsz=64)
+
+# ---- Three registers, same arrangement --------------------------------------
+# Saturating add, subtract and shifts: every size, size 11 needs Q = 1.
+form {OP}_{Q}
+  vary OP: SQADD(u=0,opc=1) UQADD(u=1,opc=1) SQSUB(u=0,opc=5) UQSUB(u=1,opc=5) SQSHL(u=0,opc=9) UQSHL(u=1,opc=9) SQRSHL(u=0,opc=11) UQRSHL(u=1,opc=11)
+  vary Q @VQ
+  family VEC_ARITH3
+  enc 0 $q $u 01110 size:2 1 Rm:5 $opc:5 1 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  rm Rm
+  aux A64_AUX_VEC(size, A64_VEC_U_OP($u, $opc))
+  reject size == 3 && !$q
+  datasize $dsz
+  writes qc
+  vreads rn rm
+  vwrites rd
+
+# SQDMULH, SQRDMULH: H and S elements only.
+form {OP}_{Q}
+  vary OP: SQDMULH(u=0) SQRDMULH(u=1)
+  vary Q @VQ
+  family VEC_ARITH3
+  enc 0 $q $u 01110 size:2 1 Rm:5 10110 1 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  rm Rm
+  aux A64_AUX_VEC(size, A64_VEC_U_OP($u, 22u))
+  reject size == 0 || size == 3
+  datasize $dsz
+  writes qc
+  vreads rn rm
+  vwrites rd
+
+# PMUL: polynomial multiply of bytes, keeping the low 8 bits.
+form PMUL_{Q}
+  vary Q @VQ
+  family VEC_ARITH3
+  enc 0 $q 1 01110 00 1 Rm:5 10011 1 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  rm Rm
+  aux A64_AUX_VEC(0, A64_VEC3_PMUL)
+  datasize $dsz
+  vreads rn rm
+  vwrites rd
+
+# ---- Scalar three same ------------------------------------------------------
+# 01 U 11110 size 1 Rm opcode 1 Rn Rd.
+form {OP}_S_{SZ}
+  vary OP: SQADD(u=0,opc=1) UQADD(u=1,opc=1) SQSUB(u=0,opc=5) UQSUB(u=1,opc=5) SQSHL(u=0,opc=9) UQSHL(u=1,opc=9) SQRSHL(u=0,opc=11) UQRSHL(u=1,opc=11)
+  vary SZ @S4
+  family VEC_ARITH3_SCALAR
+  enc 01 $u 11110 $sz:2 1 Rm:5 $opc:5 1 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  rm Rm
+  aux A64_AUX_VEC($sz, A64_VEC_U_OP($u, $opc))
+  datasize $dsz
+  writes qc
+  vreads rn rm
+  vwrites rd
+
+form {OP}_S_{SZ}
+  vary OP: SQDMULH(u=0) SQRDMULH(u=1)
+  vary SZ @SHS
+  family VEC_ARITH3_SCALAR
+  enc 01 $u 11110 $sz:2 1 Rm:5 10110 1 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  rm Rm
+  aux A64_AUX_VEC($sz, A64_VEC_U_OP($u, 22u))
+  datasize $dsz
+  writes qc
+  vreads rn rm
+  vwrites rd
+
+# 64-bit only: compares, register shifts, ADD and SUB.
+form {OP}_S_D
+  vary OP: CMGT(u=0,opc=6) CMHI(u=1,opc=6) CMGE(u=0,opc=7) CMHS(u=1,opc=7) SSHL(u=0,opc=8) USHL(u=1,opc=8) SRSHL(u=0,opc=10) URSHL(u=1,opc=10) ADD(u=0,opc=16) SUB(u=1,opc=16) CMTST(u=0,opc=17) CMEQ(u=1,opc=17)
+  family VEC_ARITH3_SCALAR
+  enc 01 $u 11110 11 1 Rm:5 $opc:5 1 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  rm Rm
+  aux A64_AUX_VEC(3, A64_VEC_U_OP($u, $opc))
+  datasize 64
+  vreads rn rm
+  vwrites rd
+
+# ---- Scalar pairwise and scalar DUP -----------------------------------------
+# ADDP (scalar): the two D lanes of Vn, summed.
+form ADDP_S_D
+  family VEC_REDUCE
+  enc 01 0 11110 11 11000 11011 10 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  aux A64_AUX_VEC(3, A64_VREDUCE_ADDV)
+  datasize 128
+  vreads rn
+  vwrites rd
+
+# DUP (element, scalar), also written MOV: one lane of Vn into a scalar.
+# imm5 = index, then a 1 above as many zeros as log2(element bytes).
+form DUP_ELEM_S_B
+  family VEC_DUP_ELEM
+  enc 01 0 11110000 idx:4 1 0 0000 1 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  aux A64_AUX_VEC_COPY(0, 0, idx, 0)
+  datasize 8
+  vreads rn
+  vwrites rd
+
+form DUP_ELEM_S_H
+  family VEC_DUP_ELEM
+  enc 01 0 11110000 idx:3 10 0 0000 1 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  aux A64_AUX_VEC_COPY(1, 0, idx, 0)
+  datasize 16
+  vreads rn
+  vwrites rd
+
+form DUP_ELEM_S_S
+  family VEC_DUP_ELEM
+  enc 01 0 11110000 idx:2 100 0 0000 1 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  aux A64_AUX_VEC_COPY(2, 0, idx, 0)
+  datasize 32
+  vreads rn
+  vwrites rd
+
+form DUP_ELEM_S_D
+  family VEC_DUP_ELEM
+  enc 01 0 11110000 idx:1 1000 0 0000 1 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  aux A64_AUX_VEC_COPY(3, 0, idx, 0)
+  datasize 64
+  vreads rn
+  vwrites rd
+
+# ---- Two registers, miscellaneous -------------------------------------------
+# SUQADD and USQADD accumulate into Vd.
+form {OP}_{Q}
+  vary OP: SUQADD(u=0,opc=3,acc=rd) USQADD(u=1,opc=3,acc=rd) SQABS(u=0,opc=7,acc=-) SQNEG(u=1,opc=7,acc=-)
+  vary Q @VQ
+  family VEC_ARITH1
+  enc 0 $q $u 01110 size:2 10000 $opc:5 10 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  aux A64_AUX_VEC_MISC(size, A64_VEC_U_OP($u, $opc), 0)
+  reject size == 3 && !$q
+  datasize $dsz
+  writes qc
+  vreads rn $acc
+  vwrites rd
+
+# Saturating narrows: like XTN, size is the destination's.
+form {OP}_{Q}
+  vary OP: SQXTN(u=0,opc=20) UQXTN(u=1,opc=20) SQXTUN(u=1,opc=18)
+  vary Q @VQK
+  family VEC_ARITH1
+  enc 0 $q $u 01110 size:2 10000 $opc:5 10 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  aux A64_AUX_VEC_MISC(size, A64_VEC_U_OP($u, $opc), $q)
+  reject size == 3
+  datasize $dsz
+  writes qc
+  vreads rn $keep
+  vwrites rd
+
+# Pairwise add long (and accumulate): size is the source's.
+form {OP}_{Q}
+  vary OP: SADDLP(u=0,opc=2,acc=-) UADDLP(u=1,opc=2,acc=-) SADALP(u=0,opc=6,acc=rd) UADALP(u=1,opc=6,acc=rd)
+  vary Q @VQ
+  family VEC_ARITH1
+  enc 0 $q $u 01110 size:2 10000 $opc:5 10 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  aux A64_AUX_VEC_MISC(size, A64_VEC_U_OP($u, $opc), 0)
+  reject size == 3
+  datasize $dsz
+  vreads rn $acc
+  vwrites rd
+
+# SHLL (SHLL2): widen the lower (upper) half, shifted left by the element
+# width. size is the source's.
+form SHLL_{Q}
+  vary Q @VQ
+  family VEC_ARITH1
+  enc 0 $q 1 01110 size:2 10000 10011 10 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  aux A64_AUX_VEC_MISC(size, A64_VEC2_SHLL, $q)
+  reject size == 3
+  datasize $dsz
+  vreads rn
+  vwrites rd
+
+# ---- Scalar two registers, miscellaneous ------------------------------------
+form {OP}_S_{SZ}
+  vary OP: SUQADD(u=0,opc=3,acc=rd) USQADD(u=1,opc=3,acc=rd) SQABS(u=0,opc=7,acc=-) SQNEG(u=1,opc=7,acc=-)
+  vary SZ @S4
+  family VEC_ARITH1_SCALAR
+  enc 01 $u 11110 $sz:2 10000 $opc:5 10 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  aux A64_AUX_VEC_MISC($sz, A64_VEC_U_OP($u, $opc), 0)
+  datasize $dsz
+  writes qc
+  vreads rn $acc
+  vwrites rd
+
+form {OP}_S_D
+  vary OP: CMGT_ZERO(u=0,opc=8) CMGE_ZERO(u=1,opc=8) CMEQ_ZERO(u=0,opc=9) CMLE_ZERO(u=1,opc=9) CMLT_ZERO(u=0,opc=10) ABS(u=0,opc=11) NEG(u=1,opc=11)
+  family VEC_ARITH1_SCALAR
+  enc 01 $u 11110 11 10000 $opc:5 10 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  aux A64_AUX_VEC_MISC(3, A64_VEC_U_OP($u, $opc), 0)
+  datasize 64
+  vreads rn
+  vwrites rd
+
+# Scalar saturating narrows: B, H or S results from H, S or D sources.
+form {OP}_S_{SZ}
+  vary OP: SQXTN(u=0,opc=20) UQXTN(u=1,opc=20) SQXTUN(u=1,opc=18)
+  vary SZ: B(sz=0,dsz=8) H(sz=1,dsz=16) S(sz=2,dsz=32)
+  family VEC_ARITH1_SCALAR
+  enc 01 $u 11110 $sz:2 10000 $opc:5 10 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  aux A64_AUX_VEC_MISC($sz, A64_VEC_U_OP($u, $opc), 0)
+  datasize $dsz
+  writes qc
+  vreads rn
+  vwrites rd
+
+# ---- Shift by immediate -----------------------------------------------------
+# Saturating left shifts by immh:immb - esize.
+form {OP}_{Q}
+  vary OP: SQSHL_IMM(u=0,opc=14) UQSHL_IMM(u=1,opc=14) SQSHLU(u=1,opc=12)
+  vary Q @VQ
+  family VEC_SHIFT_IMM
+  enc 0 $q $u 011110 immh:4 immb:3 $opc:5 1 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  aux A64_AUX_VEC_SHIFT(a64_highest_set_bit(immh), A64_VEC_U_OP($u, $opc), ((immh << 3) | immb) - (8u << a64_highest_set_bit(immh)), 0)
+  reject immh == 0 || ((immh & 8u) && !$q)
+  datasize $dsz
+  writes qc
+  vreads rn
+  vwrites rd
+
+# Saturating narrowing right shifts by 2 * esize - immh:immb; size is the
+# destination's. Q = 1 writes the upper half and keeps the lower.
+form {OP}_{Q}
+  vary OP: SQSHRN(u=0,opc=18) UQSHRN(u=1,opc=18) SQRSHRN(u=0,opc=19) UQRSHRN(u=1,opc=19) SQSHRUN(u=1,opc=16) SQRSHRUN(u=1,opc=17)
+  vary Q @VQK
+  family VEC_SHIFT_IMM
+  enc 0 $q $u 011110 immh:4 immb:3 $opc:5 1 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  aux A64_AUX_VEC_SHIFT(a64_highest_set_bit(immh), A64_VEC_U_OP($u, $opc), (16u << a64_highest_set_bit(immh)) - ((immh << 3) | immb), $q)
+  reject immh == 0 || (immh & 8u)
+  datasize $dsz
+  writes qc
+  vreads rn $keep
+  vwrites rd
+
+# ---- Scalar shift by immediate ----------------------------------------------
+# 01 U 111110 immh immb opcode 1 Rn Rd. The SIMD-1 shifts exist for D only
+# (immh = 1xxx): right by 128 - immh:immb, left by immh:immb - 64.
+form {OP}_S_D
+  vary OP: SSHR(u=0,opc=0,acc=-) USHR(u=1,opc=0,acc=-) SSRA(u=0,opc=2,acc=rd) USRA(u=1,opc=2,acc=rd) SRSHR(u=0,opc=4,acc=-) URSHR(u=1,opc=4,acc=-) SRSRA(u=0,opc=6,acc=rd) URSRA(u=1,opc=6,acc=rd) SRI(u=1,opc=8,acc=rd)
+  family VEC_SHIFT_IMM_SCALAR
+  enc 01 $u 111110 1 imm6:6 $opc:5 1 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  aux A64_AUX_VEC_SHIFT(3, A64_VEC_U_OP($u, $opc), 64u - imm6, 0)
+  datasize 64
+  vreads rn $acc
+  vwrites rd
+
+form {OP}_S_D
+  vary OP: SHL(u=0,opc=10,acc=-) SLI(u=1,opc=10,acc=rd)
+  family VEC_SHIFT_IMM_SCALAR
+  enc 01 $u 111110 1 imm6:6 $opc:5 1 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  aux A64_AUX_VEC_SHIFT(3, A64_VEC_U_OP($u, $opc), imm6, 0)
+  datasize 64
+  vreads rn $acc
+  vwrites rd
+
+# Saturating left shifts, every size: immh = 0001 (B), 001x (H), 01xx (S),
+# 1xxx (D); the shift is the bits below the size bit.
+group SQL: SQSHL_IMM(u=0,opc=14) UQSHL_IMM(u=1,opc=14) SQSHLU(u=1,opc=12)
+
+form {OP}_S_B
+  vary OP @SQL
+  family VEC_SHIFT_IMM_SCALAR
+  enc 01 $u 111110 0001 sh:3 $opc:5 1 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  aux A64_AUX_VEC_SHIFT(0, A64_VEC_U_OP($u, $opc), sh, 0)
+  datasize 8
+  writes qc
+  vreads rn
+  vwrites rd
+
+form {OP}_S_H
+  vary OP @SQL
+  family VEC_SHIFT_IMM_SCALAR
+  enc 01 $u 111110 001 sh:4 $opc:5 1 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  aux A64_AUX_VEC_SHIFT(1, A64_VEC_U_OP($u, $opc), sh, 0)
+  datasize 16
+  writes qc
+  vreads rn
+  vwrites rd
+
+form {OP}_S_S
+  vary OP @SQL
+  family VEC_SHIFT_IMM_SCALAR
+  enc 01 $u 111110 01 sh:5 $opc:5 1 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  aux A64_AUX_VEC_SHIFT(2, A64_VEC_U_OP($u, $opc), sh, 0)
+  datasize 32
+  writes qc
+  vreads rn
+  vwrites rd
+
+form {OP}_S_D
+  vary OP @SQL
+  family VEC_SHIFT_IMM_SCALAR
+  enc 01 $u 111110 1 sh:6 $opc:5 1 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  aux A64_AUX_VEC_SHIFT(3, A64_VEC_U_OP($u, $opc), sh, 0)
+  datasize 64
+  writes qc
+  vreads rn
+  vwrites rd
+
+# Saturating narrowing right shifts into B, H or S: the shift is esize minus
+# the bits below the size bit (the source is twice as wide).
+group SQN: SQSHRN(u=0,opc=18) UQSHRN(u=1,opc=18) SQRSHRN(u=0,opc=19) UQRSHRN(u=1,opc=19) SQSHRUN(u=1,opc=16) SQRSHRUN(u=1,opc=17)
+
+form {OP}_S_B
+  vary OP @SQN
+  family VEC_SHIFT_IMM_SCALAR
+  enc 01 $u 111110 0001 sh:3 $opc:5 1 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  aux A64_AUX_VEC_SHIFT(0, A64_VEC_U_OP($u, $opc), 8u - sh, 0)
+  datasize 8
+  writes qc
+  vreads rn
+  vwrites rd
+
+form {OP}_S_H
+  vary OP @SQN
+  family VEC_SHIFT_IMM_SCALAR
+  enc 01 $u 111110 001 sh:4 $opc:5 1 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  aux A64_AUX_VEC_SHIFT(1, A64_VEC_U_OP($u, $opc), 16u - sh, 0)
+  datasize 16
+  writes qc
+  vreads rn
+  vwrites rd
+
+form {OP}_S_S
+  vary OP @SQN
+  family VEC_SHIFT_IMM_SCALAR
+  enc 01 $u 111110 01 sh:5 $opc:5 1 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  aux A64_AUX_VEC_SHIFT(2, A64_VEC_U_OP($u, $opc), 32u - sh, 0)
+  datasize 32
+  writes qc
+  vreads rn
+  vwrites rd
+
+# ---- Three registers, different arrangements --------------------------------
+# 0 Q U 01110 size 1 Rm opcode 00 Rn Rd; size is the narrow elements'. The
+# "2" forms (Q = 1) take the upper halves of the narrow sources; the
+# narrowing HN2 forms write the upper half and keep the lower.
+# Long and wide forms: the result is a full 128-bit register.
+form {OP}_{Q}
+  vary OP: SADDL(u=0,opc=0,acc=-) UADDL(u=1,opc=0,acc=-) SADDW(u=0,opc=1,acc=-) UADDW(u=1,opc=1,acc=-) SSUBL(u=0,opc=2,acc=-) USUBL(u=1,opc=2,acc=-) SSUBW(u=0,opc=3,acc=-) USUBW(u=1,opc=3,acc=-) SABAL(u=0,opc=5,acc=rd) UABAL(u=1,opc=5,acc=rd) SABDL(u=0,opc=7,acc=-) UABDL(u=1,opc=7,acc=-) SMLAL(u=0,opc=8,acc=rd) UMLAL(u=1,opc=8,acc=rd) SMLSL(u=0,opc=10,acc=rd) UMLSL(u=1,opc=10,acc=rd) SMULL(u=0,opc=12,acc=-) UMULL(u=1,opc=12,acc=-)
+  vary Q @VQ
+  family VEC_ARITH3_DIFF
+  enc 0 $q $u 01110 size:2 1 Rm:5 $opc:4 00 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  rm Rm
+  aux A64_AUX_VEC_LONG(size, A64_VEC_U_OP($u, $opc), $q, 0)
+  reject size == 3
+  datasize $dsz
+  vreads rn rm $acc
+  vwrites rd
+
+form {OP}_{Q}
+  vary OP: ADDHN(u=0,opc=4) RADDHN(u=1,opc=4) SUBHN(u=0,opc=6) RSUBHN(u=1,opc=6)
+  vary Q @VQK
+  family VEC_ARITH3_DIFF
+  enc 0 $q $u 01110 size:2 1 Rm:5 $opc:4 00 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  rm Rm
+  aux A64_AUX_VEC_LONG(size, A64_VEC_U_OP($u, $opc), $q, 0)
+  reject size == 3
+  datasize $dsz
+  vreads rn rm $keep
+  vwrites rd
+
+# Saturating doubling multiplies: H and S elements only.
+form {OP}_{Q}
+  vary OP: SQDMLAL(opc=9,acc=rd) SQDMLSL(opc=11,acc=rd) SQDMULL(opc=13,acc=-)
+  vary Q @VQ
+  family VEC_ARITH3_DIFF
+  enc 0 $q 0 01110 size:2 1 Rm:5 $opc:4 00 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  rm Rm
+  aux A64_AUX_VEC_LONG(size, A64_VEC_U_OP(0, $opc), $q, 0)
+  reject size == 0 || size == 3
+  datasize $dsz
+  writes qc
+  vreads rn rm $acc
+  vwrites rd
+
+# PMULL (PMULL2): 8B (16B upper half) to 8H. size 11 (1Q) is Crypto.
+form PMULL_{Q}
+  vary Q @VQ
+  family VEC_ARITH3_DIFF
+  enc 0 $q 0 01110 00 1 Rm:5 1110 00 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  rm Rm
+  aux A64_AUX_VEC_LONG(0, A64_VEC3D_PMULL, $q, 0)
+  datasize $dsz
+  vreads rn rm
+  vwrites rd
+
+# Scalar: 01 0 11110 size 1 Rm opcode 00 Rn Rd, H or S elements.
+form {OP}_S_{SZ}
+  vary OP: SQDMLAL(opc=9,acc=rd) SQDMLSL(opc=11,acc=rd) SQDMULL(opc=13,acc=-)
+  vary SZ @SHSL
+  family VEC_ARITH3_DIFF
+  enc 01 0 11110 $sz:2 1 Rm:5 $opc:4 00 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  rm Rm
+  aux A64_AUX_VEC_LONG($sz, A64_VEC_U_OP(0, $opc), 0, 1)
+  datasize $dsz
+  writes qc
+  vreads rn rm $acc
+  vwrites rd
+
+# ---- By element -------------------------------------------------------------
+# 0 Q U 01111 size L M Rm opcode H 0 Rn Rd. H elements: index H:L:M and Vm
+# is Rm (V0-V15); S elements: index H:L and Vm is M:Rm.
+group VEO: MLA(u=1,opc=0,acc=rd,sat=-) MLS(u=1,opc=4,acc=rd,sat=-) MUL(u=0,opc=8,acc=-,sat=-) SQDMULH(u=0,opc=12,acc=-,sat=qc) SQRDMULH(u=0,opc=13,acc=-,sat=qc)
+group VEL: SMLAL(u=0,opc=2,acc=rd,sat=-) UMLAL(u=1,opc=2,acc=rd,sat=-) SMLSL(u=0,opc=6,acc=rd,sat=-) UMLSL(u=1,opc=6,acc=rd,sat=-) SMULL(u=0,opc=10,acc=-,sat=-) UMULL(u=1,opc=10,acc=-,sat=-) SQDMLAL(u=0,opc=3,acc=rd,sat=qc) SQDMLSL(u=0,opc=7,acc=rd,sat=qc) SQDMULL(u=0,opc=11,acc=-,sat=qc)
+
+form {OP}_ELEM_H_{Q}
+  vary OP @VEO
+  vary Q @VQ
+  family VEC_ELEM
+  enc 0 $q $u 01111 01 L:1 M:1 Rm:4 $opc:4 H:1 0 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  rm Rm
+  aux A64_AUX_VEC_ELEM(1, A64_VEC_U_OP($u, $opc), 0, 0, (H << 2) | (L << 1) | M)
+  datasize $dsz
+  writes $sat
+  vreads rn rm $acc
+  vwrites rd
+
+form {OP}_ELEM_S_{Q}
+  vary OP @VEO
+  vary Q @VQ
+  family VEC_ELEM
+  enc 0 $q $u 01111 10 L:1 M:1 Rm:4 $opc:4 H:1 0 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  rm (M << 4) | Rm
+  aux A64_AUX_VEC_ELEM(2, A64_VEC_U_OP($u, $opc), 0, 0, (H << 1) | L)
+  datasize $dsz
+  writes $sat
+  vreads rn rm $acc
+  vwrites rd
+
+# Long by element: Q = 1 (the "2" forms) takes the upper half of Vn.
+form {OP}_ELEM_H_{Q}
+  vary OP @VEL
+  vary Q @VQ
+  family VEC_ELEM
+  enc 0 $q $u 01111 01 L:1 M:1 Rm:4 $opc:4 H:1 0 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  rm Rm
+  aux A64_AUX_VEC_ELEM(1, A64_VEC_U_OP($u, $opc), $q, 0, (H << 2) | (L << 1) | M)
+  datasize $dsz
+  writes $sat
+  vreads rn rm $acc
+  vwrites rd
+
+form {OP}_ELEM_S_{Q}
+  vary OP @VEL
+  vary Q @VQ
+  family VEC_ELEM
+  enc 0 $q $u 01111 10 L:1 M:1 Rm:4 $opc:4 H:1 0 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  rm (M << 4) | Rm
+  aux A64_AUX_VEC_ELEM(2, A64_VEC_U_OP($u, $opc), $q, 0, (H << 1) | L)
+  datasize $dsz
+  writes $sat
+  vreads rn rm $acc
+  vwrites rd
+
+# Scalar by element: 01 U 11111 size L M Rm opcode H 0 Rn Rd.
+# dh, ds: the result width from H or S elements.
+group SEL: SQDMULH(opc=12,acc=-,dh=16,ds=32) SQRDMULH(opc=13,acc=-,dh=16,ds=32) SQDMLAL(opc=3,acc=rd,dh=32,ds=64) SQDMLSL(opc=7,acc=rd,dh=32,ds=64) SQDMULL(opc=11,acc=-,dh=32,ds=64)
+
+form {OP}_ELEM_S_H
+  vary OP @SEL
+  family VEC_ELEM
+  enc 01 0 11111 01 L:1 M:1 Rm:4 $opc:4 H:1 0 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  rm Rm
+  aux A64_AUX_VEC_ELEM(1, A64_VEC_U_OP(0, $opc), 0, 1, (H << 2) | (L << 1) | M)
+  datasize $dh
+  writes qc
+  vreads rn rm $acc
+  vwrites rd
+
+form {OP}_ELEM_S_S
+  vary OP @SEL
+  family VEC_ELEM
+  enc 01 0 11111 10 L:1 M:1 Rm:4 $opc:4 H:1 0 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  rm (M << 4) | Rm
+  aux A64_AUX_VEC_ELEM(2, A64_VEC_U_OP(0, $opc), 0, 1, (H << 1) | L)
+  datasize $ds
+  writes qc
+  vreads rn rm $acc
+  vwrites rd
+
+# ---- Table lookup -----------------------------------------------------------
+# 0 Q 001110 000 Rm 0 len op 00 Rn Rd: the table is len + 1 registers from
+# Vn. Out-of-range indices give 0 (TBL) or keep Vd's byte (TBX).
+form {OP}{N}_{Q}
+  vary OP: TBL(op=0,acc=-) TBX(op=1,acc=rd)
+  vary N: 1(len=0) 2(len=1) 3(len=2) 4(len=3)
+  vary Q @VQ
+  family VEC_TABLE
+  enc 0 $q 001110 000 Rm:5 0 $len:2 $op 00 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  rm Rm
+  aux A64_AUX_VTBL($len + 1u, $op)
+  datasize $dsz
+  vreads rn+ rm $acc
+  vwrites rd
