@@ -272,6 +272,42 @@ static void test_metadata(void) {
     CHECK(info->gpr_writes == (to_int ? A64_GPR_RD : 0u));
   }
 
+  /* Every SIMD-3 form: a register list (A64_VEC_LIST) of mem_count registers
+   * from rd, a base that may be SP, a transfer of at most four Q registers;
+   * post-index forms write the base back, by register forms read Rm. Lane
+   * loads keep the other lanes, so they read the list too. */
+  for (uint32_t op = 1; op < A64_OP_COUNT; op++) {
+    const A64_Op_Info *info = info_of((A64_Op)op);
+    const bool multi = info->family == A64_FAMILY_VEC_LDST_MULTI;
+    const bool lane = info->family == A64_FAMILY_VEC_LDST_LANE;
+    const bool repl = info->family == A64_FAMILY_VEC_LD_REPL;
+    if (!multi && !lane && !repl) {
+      CHECK(!((info->vec_reads | info->vec_writes) & A64_VEC_LIST));
+      continue;
+    }
+    const bool load = info->mem_kind == A64_MEM_LOAD;
+    CHECK(load || info->mem_kind == A64_MEM_STORE);
+    CHECK(!repl || load);
+    CHECK(info->mem_count >= 1 && info->mem_count <= 4);
+    CHECK(info->mem_bytes * info->mem_count <= 4u * 16u);
+    CHECK(multi ? (info->mem_bytes == 8 || info->mem_bytes == 16) : (info->mem_bytes <= 8));
+    CHECK(info->sp_operands == A64_GPR_RN && (info->gpr_reads & A64_GPR_RN));
+    CHECK((info->gpr_writes & ~A64_GPR_RN) == 0 && (info->gpr_reads & ~(A64_GPR_RN | A64_GPR_RM)) == 0);
+    const uint8_t list = A64_VEC_RD | A64_VEC_LIST;
+    CHECK(info->vec_writes == (load ? list : 0u));
+    CHECK(info->vec_reads == ((!load || lane) ? list : 0u));
+    CHECK(info->kind == A64_KIND_SEQ && !info->fp_mode_dependent && info->flags_written == 0);
+  }
+  CHECK(info_of(A64_OP_LD4_Q)->mem_count == 4 && info_of(A64_OP_LD4_Q)->mem_bytes == 16);
+  CHECK(info_of(A64_OP_LD1X3_D)->mem_count == 3 && info_of(A64_OP_LD1X3_D)->mem_bytes == 8);
+  CHECK(info_of(A64_OP_LD3_H_LANE)->mem_count == 3 && info_of(A64_OP_LD3_H_LANE)->mem_bytes == 2);
+  CHECK(info_of(A64_OP_LD2R_S_Q)->mem_count == 2 && info_of(A64_OP_LD2R_S_Q)->mem_bytes == 4);
+  CHECK(info_of(A64_OP_LD2R_S_Q)->datasize == 128 && info_of(A64_OP_LD2R_S_D)->datasize == 64);
+  CHECK(info_of(A64_OP_ST4_D_LANE_POSTREG)->gpr_reads == (A64_GPR_RN | A64_GPR_RM));
+  CHECK(info_of(A64_OP_ST4_D_LANE_POSTREG)->gpr_writes == A64_GPR_RN);
+  CHECK(info_of(A64_OP_ST1X1_Q_POST)->gpr_reads == A64_GPR_RN && info_of(A64_OP_ST1X1_Q_POST)->gpr_writes == A64_GPR_RN);
+  CHECK(info_of(A64_OP_LD1X1_Q)->gpr_writes == 0);
+
   /* Every form is interpreter-only for now (J4.6), has a name, and a family.
    * Only FP data processing depends on FPCR's mode bits. */
   for (uint32_t op = 1; op < A64_OP_COUNT; op++) {
@@ -326,7 +362,6 @@ static void test_rejections(void) {
   expect_rejected(0xFA420034u, "ccmp with bit 4 set");
   expect_rejected(0xD5204BABu, "mrs with op0 < 2");
   /* Not decoded yet: each is a Phase 2 follow-up and must reach the undefined exit. */
-  expect_rejected(0x4C407800u, "ld1 {v0.4s}, [x0] (SIMD-3)");
   expect_rejected(0x4E220C20u, "sqadd v0.4s, v1.4s, v2.4s (SIMD-4)");
   expect_rejected(0x4FA28020u, "mul v0.4s, v1.4s, v2.s[1] (SIMD-4)");
   expect_rejected(0x6E229C20u, "pmul v0.16b, v1.16b, v2.16b (SIMD-4)");
@@ -453,9 +488,24 @@ static void test_rejections(void) {
   expect_rejected(0xC89F7C20u, "stllr x0, [x1]: ARMv8.1 LORegion");
   expect_rejected(0x087F7C20u, "ldxp with size 00: a CASP encoding, ARMv8.1");
   expect_rejected(0x4822FC20u, "stlxp with size 01: a CASP encoding, ARMv8.1");
-  expect_rejected(0x0C5F7C20u, "exclusive class with bit 26 set: SIMD space, not decoded");
+  expect_rejected(0x0C5F7C20u, "exclusive class with bit 26 set: ld1 multiple, no offset with Rm = 31");
+
+  /* SIMD-3 (each checked invalid with the llvm-mc disassembler, Armv8.0). */
+  expect_rejected(0x0C408C00u, "ld2 {v0.1d, v1.1d}, [x0]: no .1D for LD2-LD4");
+  expect_rejected(0x0CDF0C00u, "ld4 .1d, post-index: no .1D for LD2-LD4");
+  expect_rejected(0x4C401000u, "multiple structures, opcode 0001");
+  expect_rejected(0x4C417000u, "ld1 multiple, no offset with Rm != 0");
+  expect_rejected(0x0D404400u, "ld1 h lane with size<0> = 1");
+  expect_rejected(0x0D408800u, "ld1 s lane with size = 10");
+  expect_rejected(0x0D408C00u, "ld1 s lane with size = 11");
+  expect_rejected(0x0D409400u, "ld1 d lane with S = 1");
+  expect_rejected(0x0D00C000u, "st1r: replicate has no store");
+  expect_rejected(0x0D40D000u, "ld1r with S = 1");
+  expect_rejected(0x0D410000u, "ld1 lane, no offset with Rm != 0");
 
   /* Accepted by hardware, so accepted here. */
+  expect_decoded(0x4D60E000u, A64_OP_LD4R_B_Q, "ld4r {v0.16b-v3.16b}, [x0]");
+  expect_decoded(0x0C407C00u, A64_OP_LD1X1_D, "ld1 {v0.1d}, [x0]: .1D allowed for LD1");
   expect_decoded(0x9B420020u, A64_OP_SMULH, "smulh ignores Ra");
   expect_decoded(0x3DC00000u, A64_OP_LDR_Q_UIMM, "ldr q0, [x0]");
   expect_decoded(0xAC400440u, A64_OP_LDNP_Q, "ldnp q0, q1, [x2]");

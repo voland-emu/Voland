@@ -28,7 +28,11 @@ Form file syntax (one form per block; '#' starts a comment):
                                                per-form metadata (J3 table)
       vreads, vwrites                          SIMD&FP register fields read /
                                                written (rd rn rm ra); a field is
-                                               a GPR or a V register, not both
+                                               a GPR or a V register, not both;
+                                               rd+ is a list of mem_count
+                                               registers from rd (A64_VEC_LIST)
+      mem KIND BYTES [pair|count N]            memory access: element bytes and
+                                               element count (pair = 2)
 
 enc tokens: a run of 0/1 (fixed bits), `name:width` (a field), `$var` or
 `$var:width` (a fixed value taken from the current variant; width defaults
@@ -303,6 +307,9 @@ def parse_vregs(text, where):
     for token in text.split():
         if token == "-":
             continue
+        if token == "rd+":
+            use += ["rd", "list"]
+            continue
         if token not in GPR_FIELDS:
             raise FormError(f"{where}: bad vector register token '{token}'")
         use.append(token)
@@ -331,7 +338,7 @@ def info_initializer(form):
     writes, write_sp, implicit = parse_regs(form.info.get("writes", "-"), where)
     vreads = parse_vregs(form.info.get("vreads", "-"), where)
     vwrites = parse_vregs(form.info.get("vwrites", "-"), where)
-    both = (set(reads) | set(writes)) & (set(vreads) | set(vwrites))
+    both = (set(reads) | set(writes)) & (set(vreads) | set(vwrites)) - {"list"}
     if both:
         raise FormError(f"{where}: {' '.join(sorted(both))} named as both GPR and vector register")
     mem = form.info.get("mem", "none").split()
@@ -340,6 +347,13 @@ def info_initializer(form):
         raise FormError(f"{where}: bad mem kind '{mem_kind}'")
     mem_bytes = int(mem[1]) if len(mem) > 1 else 0
     mem_count = 2 if "pair" in mem[2:] else (1 if mem_kind != "none" else 0)
+    if "count" in mem[2:]:
+        position = mem.index("count")
+        if position + 1 >= len(mem) or not mem[position + 1].isdigit():
+            raise FormError(f"{where}: 'count' needs a number")
+        mem_count = int(mem[position + 1])
+    if "list" in vreads + vwrites and mem_count < 1:
+        raise FormError(f"{where}: a register list needs a memory element count")
     sp_users = sorted(set(read_sp + write_sp))
     fields = [
         (".family", f"A64_FAMILY_{form.family}"),
