@@ -53,6 +53,7 @@
 #include "cpu/cpu.h"
 #include "hle/hle.h"
 #include "hle/kernel/tls.h"
+#include "hle/kernel/wait_object.h"
 
 /* Horizon priority range, 0 highest .. 63 lowest. npdm.h bounds the
  * subset a title may use; the SVC enforces that, this unit enforces only
@@ -86,11 +87,14 @@ typedef enum Thread_Wait_Status {
   THREAD_WAIT_CANCELLED, /* scheduler_wake_thread with this status (CancelSynchronization) */
 } Thread_Wait_Status;
 
-/* Something a thread can wait on (scheduler.h wait_object_signal / clear).
- * A thread is one: signaled when it exits. */
-typedef struct Wait_Object {
-  bool signaled;
-} Wait_Object;
+/* What a WAITING thread is blocked in, for the SVC layer (svc_sync.h):
+ * it decides which registers the wake writes. A sleep is not a wait. */
+typedef enum Thread_Sync_Wait {
+  THREAD_SYNC_NONE = 0,
+  THREAD_SYNC_WAIT_SYNCHRONIZATION, /* WaitSynchronization */
+  THREAD_SYNC_MUTEX,                /* ArbitrateLock, or a signaled condvar waiter */
+  THREAD_SYNC_CONDVAR,              /* WaitProcessWideKeyAtomic */
+} Thread_Sync_Wait;
 
 /* What every thread needs from the process it belongs to. Borrowed
  * pointers; all outlive the threads. */
@@ -136,6 +140,21 @@ typedef struct Guest_Thread {
    * threading SVCs). */
   uint64_t thread_id;      /* GetThreadId; unique within the pool's life, never 0 */
   Wait_Object exit_signal; /* signaled when the thread exits */
+
+  /* Synchronization fields (v3.50; written by svc_sync.c). A mutex
+   * waiter waits behind `sync_owner` on the word at `sync_addr`; a
+   * condvar waiter on the key at `sync_key`, holding `sync_addr`'s
+   * mutex until it waits. `sync_tag` is the value the mutex word takes
+   * when the mutex passes to this thread. Equal-priority waiters are
+   * woken in `sync_seq` order. */
+  Thread_Sync_Wait sync_wait;
+  uint64_t sync_addr;
+  uint64_t sync_key;
+  uint32_t sync_tag;
+  const struct Guest_Thread *sync_owner; /* compared, never dereferenced */
+  uint64_t sync_seq;
+  uint32_t sync_result; /* the Result a mutex or condvar wake writes to W0 */
+  bool cancel_pending; /* CancelSynchronization before the next WaitSynchronization */
 } Guest_Thread;
 
 /* Allocates a TLS block, creates a CPU_State bound to env->vmm with the

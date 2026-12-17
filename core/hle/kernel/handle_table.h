@@ -40,6 +40,8 @@ typedef enum Kernel_Object_Kind {
   KERNEL_OBJECT_NONE = 0, /* a free slot; as a lookup filter, any kind */
   KERNEL_OBJECT_THREAD,   /* object = Thread_Pool slot */
   KERNEL_OBJECT_SESSION,  /* object = IPC_Session_Table slot */
+  KERNEL_OBJECT_READABLE_EVENT, /* object = Event_Pool slot (event.h) */
+  KERNEL_OBJECT_WRITABLE_EVENT, /* object = Event_Pool slot, the other half */
   KERNEL_OBJECT_KIND_COUNT,
 } Kernel_Object_Kind;
 

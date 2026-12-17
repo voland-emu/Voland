@@ -21,6 +21,7 @@ set(SWITCH_CORE_SOURCES
   hle/kernel/svc_ipc.c
   hle/kernel/handle_table.c
   hle/kernel/svc_thread.c
+  hle/kernel/event.c
   hle/kernel/tls.c
   hle/kernel/thread.c
   hle/kernel/scheduler.c
