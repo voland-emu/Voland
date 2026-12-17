@@ -84,6 +84,14 @@ struct CPU_Backend
   uint64_t (*get_fault_address)(CPU_State *state);   /* CPU_EXIT_FAULT */
   uint64_t (*get_cycles_consumed)(CPU_State *state); /* for virtual time */
 
+  /* Virtual time (section 7): sets the state's clock to `cycles`, the
+   * scheduler's virtual-time cycle count at the start of the next run() or
+   * step(). Every retired instruction then advances it by one, and
+   * CNTVCT_EL0 / CNTPCT_EL0 read vt_cycles_to_counter() of it
+   * (common/virtual_time.h). A state the scheduler never sets counts from 0
+   * at create. */
+  void (*set_time_base)(CPU_State *state, uint64_t cycles);
+
   /* General purpose registers X0-X30 (index 0-30).
    * Index 31 is INVALID at this interface. ARM64 encoding field 31 means
    * XZR or SP depending on instruction context; that disambiguation is

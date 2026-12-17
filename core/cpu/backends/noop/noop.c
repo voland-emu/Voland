@@ -8,6 +8,7 @@
 #include "cpu/backends/noop/noop.h"
 #include "common/assert.h"
 #include "common/log.h"
+#include "common/virtual_time.h"
 #include "cpu/a64/fp.h"
 
 #include <stdlib.h>
@@ -19,6 +20,7 @@ typedef struct NoopState
 
   uint64_t fault_address;
   uint64_t cycles_consumed;
+  uint64_t time_cycles; /* virtual-time clock (set_time_base); advanced by run/step */
 
   /* SIMD&FP registers, kept like the general-purpose ones so HLE and thread
    * context save/restore behave as on a real backend. */
@@ -62,6 +64,7 @@ static CPU_ExitReason noop_run(CPU_State *state, uint64_t cycle_budget)
   /* Pretend the budget was consumed so virtual time advances and the
    * scheduler loop (§7) can be exercised end to end. */
   s->cycles_consumed = cycle_budget;
+  s->time_cycles += cycle_budget;
   log_debug("[cpu/noop] run() budget=%llu consumed, no instructions executed",
             (unsigned long long)cycle_budget);
   return CPU_EXIT_CYCLES_ELAPSED;
@@ -71,6 +74,7 @@ static CPU_ExitReason noop_step(CPU_State *state)
 {
   NoopState *s = (NoopState *)state;
   s->cycles_consumed = 1;
+  s->time_cycles++;
   return CPU_EXIT_CYCLES_ELAPSED;
 }
 
@@ -82,6 +86,11 @@ static uint64_t noop_get_fault_address(CPU_State *state)
 static uint64_t noop_get_cycles_consumed(CPU_State *state)
 {
   return ((NoopState *)state)->cycles_consumed;
+}
+
+static void noop_set_time_base(CPU_State *state, uint64_t cycles)
+{
+  ((NoopState *)state)->time_cycles = cycles;
 }
 
 static uint64_t noop_get_reg(CPU_State *state, uint8_t index)
@@ -134,6 +143,9 @@ static uint64_t noop_get_sys_reg(CPU_State *state, uint32_t reg)
   case CPU_SYSREG_TPIDRRO_EL0: return s->tpidrro_el0;
   case CPU_SYSREG_FPCR: return s->fpcr;
   case CPU_SYSREG_FPSR: return s->fpsr;
+  case CPU_SYSREG_CNTPCT_EL0:
+  case CPU_SYSREG_CNTVCT_EL0: return vt_cycles_to_counter(s->time_cycles);
+  case CPU_SYSREG_CNTFRQ_EL0: return VT_COUNTER_HZ;
   default: return 0;
   }
 }
@@ -177,6 +189,7 @@ const CPU_Backend CPU_BACKEND_NOOP = {
     .step = noop_step,
     .get_fault_address = noop_get_fault_address,
     .get_cycles_consumed = noop_get_cycles_consumed,
+    .set_time_base = noop_set_time_base,
     .get_reg = noop_get_reg,
     .set_reg = noop_set_reg,
     .get_pc = noop_get_pc,
