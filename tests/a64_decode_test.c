@@ -297,6 +297,12 @@ static void test_metadata(void) {
     CHECK(info->vec_writes == (load ? list : 0u));
     CHECK(info->vec_reads == ((!load || lane) ? list : 0u));
     CHECK(info->kind == A64_KIND_SEQ && !info->fp_mode_dependent && info->flags_written == 0);
+    /* Post-index forms (named _POST or _POSTREG) write the base back; only
+     * the by-register ones read Rm. */
+    const char *name = a64_op_name((uint16_t)op);
+    const bool post = strstr(name, "_POST") != NULL, by_register = strstr(name, "_POSTREG") != NULL;
+    CHECK(((info->gpr_writes & A64_GPR_RN) != 0) == post);
+    CHECK(((info->gpr_reads & A64_GPR_RM) != 0) == by_register);
   }
   CHECK(info_of(A64_OP_LD4_Q)->mem_count == 4 && info_of(A64_OP_LD4_Q)->mem_bytes == 16);
   CHECK(info_of(A64_OP_LD1X3_D)->mem_count == 3 && info_of(A64_OP_LD1X3_D)->mem_bytes == 8);
