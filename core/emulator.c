@@ -55,6 +55,7 @@ Error emulator_create(Emulator* out) {
    * `out->cpu_state` above being handed `&out->hle` before
    * hle_context_init() has even run (see hle.h's doc comment). */
   hle_context_init(&out->hle, out->cpu_backend, out->vmm, &out->process, &out->pages);
+  out->hle.scheduler = &out->scheduler;
   out->cpu_backend->set_svc_handler(out->cpu_state, hle_on_svc);
   out->cpu_backend->set_undefined_handler(out->cpu_state, hle_on_undefined);
 
@@ -87,9 +88,52 @@ void emulator_destroy(Emulator* emulator) {
  * takes a scratch arena; one page is ample. */
 #define EMULATOR_NRO_SCRATCH_BYTES ((size_t)4096)
 
+/* The cores a program may use: the npdm's thread-info range, else its
+ * main thread's core alone. */
+static uint64_t program_core_mask(const NPDM* npdm) {
+  const NPDM_Kernel_Capabilities* caps = &npdm->capabilities;
+  if (!caps->has_thread_info) return (uint64_t)1 << npdm->main_thread_core_number;
+  uint64_t mask = 0;
+  for (uint32_t core = caps->min_core; core <= caps->max_core && core < THREAD_CORE_COUNT; core++) {
+    mask |= (uint64_t)1 << core;
+  }
+  return mask;
+}
+
+/* §7: a scheduler for the program's cores, with the main thread (the
+ * emulator's own CPU_State, armed by process_enter_main_thread) as its
+ * first thread, started. */
+static Error start_main_thread(Emulator* emulator) {
+  const Process* process = &emulator->process;
+  const Scheduler_Config config = {
+      .backend = emulator->cpu_backend,
+      .core_mask = program_core_mask(&process->npdm),
+      .deterministic = emulator->deterministic_time,
+      .wake_handler = NULL,
+      .wake_userdata = NULL,
+  };
+  Error err = scheduler_init(&emulator->scheduler, &config);
+  if (!error_is_ok(err)) return err;
+
+  Guest_Thread* main_thread = &emulator->main_thread;
+  memset(main_thread, 0, sizeof(*main_thread));
+  main_thread->cpu_state = emulator->cpu_state;
+  main_thread->tls_gva = process->main_thread_tls_gva;
+  main_thread->entry_point = process->entry_point;
+  main_thread->stack_top = process->main_thread_stack.base + process->main_thread_stack.size;
+  main_thread->priority = process->npdm.main_thread_priority;
+  main_thread->preferred_core = process->npdm.main_thread_core_number;
+  main_thread->affinity_mask = config.core_mask;
+  main_thread->run_state = THREAD_CREATED;
+  err = scheduler_add_thread(&emulator->scheduler, main_thread);
+  if (error_is_ok(err)) err = scheduler_start_thread(&emulator->scheduler, main_thread);
+  return err;
+}
+
 /* Steps 2-4 for either input: bootstrap the process, then arm the main
- * thread. On failure nothing stays mapped and the page allocator is
- * reset (nothing else has allocated from it yet). */
+ * thread and hand it to the scheduler. On failure nothing stays mapped
+ * and the page allocator is reset (nothing else has allocated from it
+ * yet). */
 static Error bootstrap_and_enter(Emulator* emulator, const Process_Bootstrap_Params* params) {
   Error err = process_bootstrap(params, &emulator->process);
   if (!error_is_ok(err)) {
@@ -97,7 +141,9 @@ static Error bootstrap_and_enter(Emulator* emulator, const Process_Bootstrap_Par
     return err;
   }
   err = process_enter_main_thread(&emulator->process, emulator->cpu_backend, emulator->cpu_state);
+  if (error_is_ok(err)) err = start_main_thread(emulator);
   if (!error_is_ok(err)) {
+    scheduler_reset(&emulator->scheduler);
     process_teardown(&emulator->process, emulator->vmm, &emulator->pages);
     page_allocator_reset(&emulator->pages);
   }
@@ -215,7 +261,20 @@ void emulator_unload_program(Emulator* emulator) {
   process_teardown(&emulator->process, emulator->vmm, &emulator->pages);
   page_allocator_reset(&emulator->pages);
   hle_reset_process_state(&emulator->hle);
+  scheduler_reset(&emulator->scheduler);
+  memset(&emulator->main_thread, 0, sizeof(emulator->main_thread));
   emulator->program_loaded = false;
+}
+
+Scheduler_Slice emulator_run_slice(Emulator* emulator, uint32_t slice_ms, uint64_t host_now_ns) {
+  if (!emulator || !emulator->program_loaded) {
+    Scheduler_Slice stopped;
+    memset(&stopped, 0, sizeof(stopped));
+    stopped.kind = SCHEDULER_SLICE_STOPPED;
+    stopped.stop_reason = SCHEDULER_STOP_ALL_EXITED;
+    return stopped;
+  }
+  return scheduler_run_slice(&emulator->scheduler, slice_ms, host_now_ns);
 }
 
 CPU_ExitReason emulator_run(Emulator* emulator, uint64_t cycle_budget) {

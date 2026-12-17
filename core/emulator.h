@@ -16,6 +16,8 @@
 #include "hle/hle.h"
 #include "hle/kernel/page_allocator.h"
 #include "hle/kernel/process.h"
+#include "hle/kernel/scheduler.h"
+#include "hle/kernel/thread.h"
 #include "hle/loader/byte_source.h"
 #include "hle/services/sm/sm.h"
 
@@ -32,8 +34,9 @@ typedef struct Emulator
    * and by HLE. */
   VMM_Context *vmm;
   const CPU_Backend *cpu_backend;
-  /* One CPU_State stands in for "the" guest thread until the Phase 2
-   * scheduler (§7) exists to multiplex real ones. */
+  /* The main thread's register file. The emulator creates it with the
+   * backend and the loaded program's main thread (main_thread) wraps it;
+   * threads created later have their own states (thread.h). */
   CPU_State *cpu_state;
   HLE_Context hle;
 
@@ -48,6 +51,14 @@ typedef struct Emulator
   Page_Allocator pages;
   Process process;
   bool program_loaded;
+
+  /* Guest threads (§7). Configured per program from its npdm by
+   * emulator_load_program, which registers and starts main_thread;
+   * hle.scheduler points here. `deterministic_time` (default false) is
+   * read at load: true turns pacing off (tests, golden runs). */
+  Scheduler scheduler;
+  Guest_Thread main_thread;
+  bool deterministic_time;
 } Emulator;
 
 /* Reserves the linear memory layout (§4), creates the softmmu (§5), and
@@ -72,13 +83,20 @@ void emulator_destroy(Emulator *emulator);
  * emulator_unload_program(). */
 Error emulator_load_program(Emulator *emulator, const Byte_Source *nca, uint64_t aslr_seed);
 
+/* The §6 driver entry: scheduler_run_slice over the loaded program's
+ * threads (scheduler.h). host_now_ns is the driver's monotonic clock.
+ * With no program loaded the slice is STOPPED (SCHEDULER_STOP_ALL_EXITED). */
+Scheduler_Slice emulator_run_slice(Emulator *emulator, uint32_t slice_ms, uint64_t host_now_ns);
+
 /* Unmaps the process and resets the page allocator. No-op if nothing is
  * loaded. */
 void emulator_unload_program(Emulator *emulator);
 
-/* Runs the single CPU_State for at most `cycle_budget` cycles and reports
- * why it stopped. This is a direct pass-through to the active backend;
- * `run(entry_point)`-until-done does not exist in the interface (§7/§8). */
+/* Runs the main thread's CPU_State for at most `cycle_budget` cycles and
+ * reports why it stopped: a direct pass-through to the active backend
+ * that bypasses the scheduler, for tests and the debugger. Programs run
+ * through emulator_run_slice. `run(entry_point)`-until-done does not
+ * exist in the interface (§7/§8). */
 CPU_ExitReason emulator_run(Emulator *emulator, uint64_t cycle_budget);
 
 /* Single-step. */

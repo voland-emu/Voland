@@ -52,6 +52,11 @@ Error thread_create(const Thread_Env *env, const Thread_Create_Params *params,
   out->stack_top = params->stack_top;
   out->priority = params->priority;
   out->preferred_core = params->preferred_core;
+  out->affinity_mask = (uint64_t)1 << params->preferred_core;
+  out->assigned_core = params->preferred_core;
+  out->current_core = params->preferred_core;
+  out->run_state = THREAD_CREATED;
+  out->wake_at_vt = UINT64_MAX;
   return OK;
 }
 

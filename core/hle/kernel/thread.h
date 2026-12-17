@@ -7,10 +7,12 @@
  * object that owns a thread's execution state and TLS block, and the
  * one place that arms `tpidrro_el0`. thread_create is what the Phase 2
  * CreateThread SVC will call once it has validated its arguments against
- * the npdm and resolved the stack; the SVC itself, the handle table
- * entry, and every scheduler field of §7's Guest_Thread (run_state,
- * wake_at_ns, waiting_on, run-queue links) land with the scheduler in
- * Phase 2 - they are deliberately absent here rather than stubbed.
+ * the npdm and resolved the stack; the SVC itself and the handle table
+ * entry land with the threading HLE. The scheduler fields of §7's
+ * Guest_Thread (run state, affinity, wake deadline, wait list, queue
+ * order) are here and belong to scheduler.h: only the scheduler writes
+ * them. thread_create leaves a thread CREATED with its affinity mask set
+ * to its preferred (ideal) core.
  *
  * Plumbing note: under green threading (§7) "set tpidrro_el0 on every
  * context switch" reduces to "every CPU_State carries its own value":
@@ -23,8 +25,8 @@
  * (process.h) allocates its TLS block from the same allocator and
  * process_enter_main_thread arms the emulator's pre-existing CPU_State
  * with the Horizon entry ABI (X1 = handle), which CreateThread threads
- * do not receive. Folding the main thread into a Guest_Thread is a
- * Phase 2 change that arrives with the scheduler owning all states.
+ * do not receive. The emulator wraps that state in a Guest_Thread it
+ * owns (emulator.c) and hands it to the scheduler like any other.
  *
  * Stacks are the caller's: CreateThread receives an SP the guest already
  * mapped (its own heap or stack region), so thread_create takes a stack
@@ -53,6 +55,29 @@
 /* AArch64 procedure call standard: SP is 16-byte aligned at entry. */
 #define THREAD_STACK_ALIGN ((uint64_t)16)
 
+/* A thread waits on at most this many objects at once (Horizon's
+ * WaitSynchronization limit). */
+#define THREAD_MAX_WAIT_OBJECTS 64u
+
+/* §7 run states. "Running" is not a state: a core's current thread is
+ * the scheduler's (scheduler.h), and is RUNNABLE. */
+typedef enum Thread_Run_State {
+  THREAD_CREATED = 0, /* not yet started; never picked */
+  THREAD_RUNNABLE,
+  THREAD_WAITING,     /* on wait objects, optionally until wake_at_vt */
+  THREAD_SLEEPING,    /* until wake_at_vt */
+  THREAD_DEAD,
+} Thread_Run_State;
+
+/* How the thread's last wait ended. */
+typedef enum Thread_Wait_Status {
+  THREAD_WAIT_NONE = 0,
+  THREAD_WAIT_SIGNALED,  /* wait_index names the object */
+  THREAD_WAIT_TIMED_OUT, /* the deadline passed first; also a finished sleep */
+} Thread_Wait_Status;
+
+struct Wait_Object; /* scheduler.h */
+
 /* What every thread needs from the process it belongs to. Borrowed
  * pointers; all outlive the threads. */
 typedef struct Thread_Env {
@@ -76,7 +101,22 @@ typedef struct Guest_Thread {
   uint64_t entry_point;
   uint64_t stack_top;
   uint32_t priority;
-  uint32_t preferred_core;
+  uint32_t preferred_core; /* Horizon's ideal core */
+
+  /* Scheduler fields (§7; written only by scheduler.c). */
+  uint64_t affinity_mask;  /* cores it may run on; bit n = core n */
+  uint32_t assigned_core;  /* the core whose queue it is on */
+  uint32_t current_core;   /* core it last ran on (GetCurrentProcessorNumber) */
+  Thread_Run_State run_state;
+  uint64_t wake_at_vt;     /* deadline in virtual-time cycles; UINT64_MAX = none */
+  struct Wait_Object *waiting_on[THREAD_MAX_WAIT_OBJECTS];
+  uint32_t wait_count;
+  Thread_Wait_Status wait_status;
+  uint32_t wait_index;     /* valid when wait_status == THREAD_WAIT_SIGNALED */
+  uint64_t queue_seq;      /* order within a priority: lower runs first */
+  uint64_t last_round;     /* scheduler round it last ran in (0 = never) */
+  uint64_t clock_vt;       /* its virtual-time clock when it last stopped: a thread's
+                            * CNTVCT_EL0 never goes back, even across cores */
 } Guest_Thread;
 
 /* Allocates a TLS block, creates a CPU_State bound to env->vmm with the
