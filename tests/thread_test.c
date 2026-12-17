@@ -39,6 +39,12 @@ static void expect_armed(const CPU_Backend *cpu, const Guest_Thread *thread,
   CHECK(thread->stack_top == params->stack_top);
   CHECK(thread->priority == params->priority);
   CHECK(thread->preferred_core == params->preferred_core);
+  /* Scheduler fields: CREATED, on its ideal core only, no deadline. */
+  CHECK(thread->run_state == THREAD_CREATED);
+  CHECK(thread->affinity_mask == (uint64_t)1 << params->preferred_core);
+  CHECK(thread->assigned_core == params->preferred_core);
+  CHECK(thread->current_core == params->preferred_core);
+  CHECK(thread->wake_at_vt == UINT64_MAX);
 }
 
 int main(void) {
@@ -50,10 +56,12 @@ int main(void) {
   const CPU_Backend *cpu = cpu_get_active_backend();
   CHECK(cpu != NULL);
   HLE_Context hle;
+  memset(&hle, 0xAB, sizeof(hle)); /* init must not rely on zeroed memory */
   /* No Process/pages here - this test only exercises SVC dispatch
    * generically (below), never a memory SVC, so NULL is fine (hle_on_svc
    * guards its borrow-scope calls on `vmm` being non-NULL too). */
   hle_context_init(&hle, cpu, vmm, NULL, NULL);
+  CHECK(hle.scheduler == NULL); /* bound later by the owner */
   TLS_Allocator tls;
   const Address_Region region = {TLS_REGION_BASE, 2 * PAGE};
   CHECK_OK(tls_allocator_init(&tls, vmm, &pages, region));
