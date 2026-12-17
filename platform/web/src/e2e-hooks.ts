@@ -13,6 +13,13 @@ export interface VolandE2EBootMilestone {
   readonly allocatedMemoryBytes: number;
   /** Set once the CPU worker's layout handshake arrives (§16). */
   readonly guestRamBytes?: number;
+  /** §6 driver: the guest's virtual time in ms, read from the control
+   * region's heartbeat word in shared memory (no postMessage). */
+  readonly guestVtMs?: () => number;
+  /** Sends the CPU worker a lifecycle "halt", as a UI would. */
+  readonly haltCpu?: () => void;
+  /** How the driver last ended: "halted", or "stopped:<reason>". */
+  readonly driverEnd?: string;
 }
 
 declare global {
@@ -32,4 +39,16 @@ export function publishLayoutMilestone(guestRamBytes: number): void {
   const boot = window.__VOLAND_E2E__;
   if (!boot) return;
   window.__VOLAND_E2E__ = { ...boot, guestRamBytes };
+}
+
+export function publishDriverHooks(guestVtMs: () => number, haltCpu: () => void): void {
+  const boot = window.__VOLAND_E2E__;
+  if (!boot) return;
+  window.__VOLAND_E2E__ = { ...boot, guestVtMs, haltCpu };
+}
+
+export function publishDriverEnd(driverEnd: string): void {
+  const boot = window.__VOLAND_E2E__;
+  if (!boot) return;
+  window.__VOLAND_E2E__ = { ...boot, driverEnd };
 }

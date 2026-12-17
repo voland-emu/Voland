@@ -6,7 +6,15 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { MEMORY_LAYOUT_STRUCT_SIZE, readMemoryLayout, toWasm32Address } from "../../bindings/layout.ts";
+import {
+  CONTROL_REGION_BYTES,
+  CONTROL_VT_MS_WORD,
+  CONTROL_WAKE_WORD,
+  MEMORY_LAYOUT_STRUCT_SIZE,
+  controlRegionView,
+  readMemoryLayout,
+  toWasm32Address,
+} from "../../bindings/layout.ts";
 
 function memoryWithLayoutFields(values: readonly bigint[]): WebAssembly.Memory {
   const memory = new WebAssembly.Memory({ initial: 1, maximum: 1 });
@@ -15,8 +23,8 @@ function memoryWithLayoutFields(values: readonly bigint[]): WebAssembly.Memory {
   return memory;
 }
 
-test("readMemoryLayout parses all 11 fields in declared order", () => {
-  const values = Array.from({ length: 11 }, (_, i) => BigInt(i + 1));
+test("readMemoryLayout parses all 12 fields in declared order", () => {
+  const values = Array.from({ length: 12 }, (_, i) => BigInt(i + 1));
   const memory = memoryWithLayoutFields(values);
 
   const layout = readMemoryLayout(memory, 0);
@@ -32,10 +40,11 @@ test("readMemoryLayout parses all 11 fields in declared order", () => {
   assert.equal(layout.traceBufferBase, 9);
   assert.equal(layout.breakpointRegionBase, 10);
   assert.equal(layout.outputRegionBase, 11);
+  assert.equal(layout.controlRegionBase, 12);
 });
 
 test("readMemoryLayout honors a non-zero base pointer", () => {
-  const values = Array.from({ length: 11 }, (_, i) => BigInt(100 + i));
+  const values = Array.from({ length: 12 }, (_, i) => BigInt(100 + i));
   const memory = new WebAssembly.Memory({ initial: 1, maximum: 1 });
   const offset = 256;
   const view = new DataView(memory.buffer, offset, MEMORY_LAYOUT_STRUCT_SIZE);
@@ -48,13 +57,13 @@ test("readMemoryLayout honors a non-zero base pointer", () => {
 });
 
 test("readMemoryLayout yields Numbers, not bigints (wasm32, §4)", () => {
-  const values = Array.from({ length: 11 }, (_, i) => BigInt(0x1000 * (i + 1)));
+  const values = Array.from({ length: 12 }, (_, i) => BigInt(0x1000 * (i + 1)));
   const layout = readMemoryLayout(memoryWithLayoutFields(values), 0);
   Object.values(layout).forEach(value => assert.equal(typeof value, "number"));
 });
 
 test("readMemoryLayout rejects a field that is not a wasm32 address", () => {
-  const values = Array.from({ length: 11 }, () => 0n);
+  const values = Array.from({ length: 12 }, () => 0n);
   values[3] = 2n ** 32n;
   assert.throws(() => readMemoryLayout(memoryWithLayoutFields(values), 0), RangeError);
 });
@@ -70,4 +79,16 @@ test("toWasm32Address rejects 2^32 and beyond", () => {
   assert.throws(() => toWasm32Address(2n ** 32n), RangeError);
   assert.throws(() => toWasm32Address(BigInt(Number.MAX_SAFE_INTEGER) + 1n), RangeError);
   assert.throws(() => toWasm32Address(-1n), RangeError);
+});
+
+test("controlRegionView covers the control region's int32 words (layout.h LAYOUT_CONTROL_*)", () => {
+  const values = Array.from({ length: 12 }, () => 0n);
+  values[11] = 1024n;
+  const memory = memoryWithLayoutFields(values);
+  const view = controlRegionView(memory, readMemoryLayout(memory, 0));
+  assert.equal(view.byteOffset, 1024);
+  assert.equal(view.byteLength, CONTROL_REGION_BYTES);
+  assert.equal(CONTROL_REGION_BYTES, 64);
+  assert.equal(CONTROL_WAKE_WORD, 0);
+  assert.equal(CONTROL_VT_MS_WORD, 1);
 });
