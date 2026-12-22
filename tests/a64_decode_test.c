@@ -159,11 +159,17 @@ static void test_rejections(void) {
   /* Not decoded yet: each is a Phase 2 follow-up and must reach the undefined exit. */
   expect_rejected(0x1E622820u, "fadd d0, d1, d2");
   expect_rejected(0x3DC00000u, "ldr q0, [x0]");
-  expect_rejected(0xC85F7C20u, "ldxr x0, [x1]");
-  expect_rejected(0xC802FC20u, "stlxr w2, x0, [x1]");
-  expect_rejected(0xC8DFFC20u, "ldar x0, [x1]");
   expect_rejected(0x9E670000u, "fmov d0, x0");
   expect_rejected(0x4C407800u, "ld1 {v0.4s}, [x0]");
+
+  /* The rest of the load/store-exclusive class: ARMv8.1 (not on the Cortex-A57) or unallocated. */
+  expect_rejected(0xC8A07C41u, "cas x0, x1, [x2]: ARMv8.1 LSE");
+  expect_rejected(0xC8E0FC41u, "casal x0, x1, [x2]: ARMv8.1 LSE");
+  expect_rejected(0xC8DF7C20u, "ldlar x0, [x1]: ARMv8.1 LORegion");
+  expect_rejected(0xC89F7C20u, "stllr x0, [x1]: ARMv8.1 LORegion");
+  expect_rejected(0x087F7C20u, "ldxp with size 00: a CASP encoding, ARMv8.1");
+  expect_rejected(0x4822FC20u, "stlxp with size 01: a CASP encoding, ARMv8.1");
+  expect_rejected(0x0C5F7C20u, "exclusive class with bit 26 set: SIMD space, not decoded");
 
   /* Accepted by hardware, so accepted here. */
   expect_decoded(0x9B420020u, A64_OP_SMULH, "smulh ignores Ra");

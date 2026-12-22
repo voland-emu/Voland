@@ -14,10 +14,16 @@
  *     leave the thread waiting; the scheduler decides what runs next.
  *   - BRK, an undefined encoding and a memory fault leave PC at the
  *     instruction. YIELD, WFE and WFI retire and end the quantum early.
+ *   - The exclusive monitor (WASM_JIT.md J7.4) is one flag and one address.
+ *     Entering run() closes it, as a context switch does. A check event is
+ *     skipped while it is open, up to CPU_EXCLUSIVE_GRACE_CYCLES past the
+ *     budget, so preemption never lands between a load-exclusive and its
+ *     store-exclusive (DESIGN.md section 7).
  *
  * Not implemented yet, so they exit through the undefined-instruction path:
- * FP/SIMD, exclusives and atomics, the crypto extensions. Each is a
- * follow-up on the Phase 2 list (docs/DESIGN.md section 25).
+ * FP/SIMD and the crypto extensions. Each is a follow-up on the Phase 2 list
+ * (docs/DESIGN.md section 25). The ARMv8.1 LSE atomics are undefined on the
+ * Cortex-A57 and stay that way.
  */
 #include "cpu/backends/interpreter/interpreter.h"
 
@@ -54,6 +60,13 @@ typedef struct InterpreterState {
   uint64_t tpidr_el0;
   uint64_t fpcr;
   uint64_t fpsr;
+
+  /* The exclusive monitor (WASM_JIT.md J7.4): opened by a load-exclusive on
+   * its address, consumed by the next store-exclusive, closed by CLREX and by
+   * every entry to run(). Not part of CPU_Register_File, whose layout the
+   * JIT pins. */
+  bool monitor_open;
+  uint64_t monitor_address;
 
   VMM_Context *vmm;
   const uint64_t *l1; /* the vmm's L1 table, fetched once at create */
@@ -697,6 +710,64 @@ static Outcome exec_ldst_literal(InterpreterState *s, const A64_Insn *insn, cons
   return retire_sequential(s);
 }
 
+/* Exclusives, LDAR and STLR (WASM_JIT.md J7.3, J7.4). Every access must be
+ * naturally aligned over the whole transfer, and that is checked first, before
+ * the monitor is consulted. Nothing else runs between two instructions of a
+ * thread (green threading), so the monitor needs no host atomics. */
+static Outcome exec_ldst_excl(InterpreterState *s, const A64_Insn *insn, const A64_Op_Info *info) {
+  const bool exclusive = (insn->aux & A64_AUX_EXCL_EXCLUSIVE_MASK) != 0;
+  const uint32_t size = info->mem_bytes;
+  const uint32_t total = size * info->mem_count;
+  const uint64_t address = read_gpr(s, insn->rn, true);
+  uint8_t buffer[BYTES_IN_PAIR_MAX];
+  SWITCH_ASSERT(total <= sizeof(buffer), "ldst_excl: transfer size");
+
+  if ((address & (total - 1u)) != 0) {
+    s->fault_address = address;
+    return OUTCOME_FAULT;
+  }
+
+  if (info->mem_kind == A64_MEM_LOAD) {
+    if (!guest_read(s, address, buffer, total)) return OUTCOME_FAULT;
+    uint64_t first = 0, second = 0;
+    memcpy(&first, buffer, size);
+    write_gpr(s, insn->rd, false, first & width_mask(info->datasize));
+    if (info->mem_count == 2u) {
+      memcpy(&second, buffer + size, size);
+      write_gpr(s, insn->ra, false, second & width_mask(info->datasize));
+    }
+    if (exclusive) {
+      s->monitor_open = true;
+      s->monitor_address = address;
+    }
+    return retire_sequential(s);
+  }
+
+  /* A store. A store-exclusive writes only if the monitor is open on this
+   * address; either way it closes the monitor and reports in Rs. A failed one
+   * does not touch memory, so it cannot fault on it. */
+  const bool pass = !exclusive || (s->monitor_open && s->monitor_address == address);
+  if (pass) {
+    const uint64_t first = read_gpr(s, insn->rd, false);
+    memcpy(buffer, &first, size);
+    if (info->mem_count == 2u) {
+      const uint64_t second = read_gpr(s, insn->ra, false);
+      memcpy(buffer + size, &second, size);
+    }
+    if (!guest_write(s, address, buffer, total)) return OUTCOME_FAULT;
+  }
+  if (exclusive) {
+    s->monitor_open = false;
+    write_gpr(s, insn->rm, false, pass ? 0u : 1u);
+  }
+  return retire_sequential(s);
+}
+
+static Outcome exec_clrex(InterpreterState *s) {
+  s->monitor_open = false;
+  return retire_sequential(s);
+}
+
 /* ---- System ---- */
 
 static bool sysreg_read(const InterpreterState *s, uint32_t encoding, uint64_t *value) {
@@ -802,6 +873,8 @@ static Outcome execute_one(InterpreterState *s) {
     case A64_FAMILY_LDST_SINGLE: return exec_ldst_single(s, &insn, info);
     case A64_FAMILY_LDST_PAIR: return exec_ldst_pair(s, &insn, info);
     case A64_FAMILY_LDST_LITERAL: return exec_ldst_literal(s, &insn, info);
+    case A64_FAMILY_LDST_EXCL: return exec_ldst_excl(s, &insn, info);
+    case A64_FAMILY_CLREX: return exec_clrex(s);
 
     case A64_FAMILY_SYSREG_READ: return exec_sysreg_read(s, &insn, word);
     case A64_FAMILY_SYSREG_WRITE: return exec_sysreg_write(s, &insn, word);
@@ -851,12 +924,17 @@ static void interpreter_destroy(CPU_State *state) { free(state); }
 static CPU_ExitReason interpreter_run(CPU_State *state, uint64_t cycle_budget) {
   InterpreterState *s = (InterpreterState *)state;
   s->cycles_consumed = 0;
+  s->monitor_open = false; /* entering run() is a context switch (DESIGN.md section 7) */
   for (;;) {
     const Outcome outcome = execute_one(s);
     if (outcome == OUTCOME_CONTINUE) continue;
     if (outcome == OUTCOME_CHECK_EVENT) {
-      if (s->cycles_consumed >= cycle_budget) return CPU_EXIT_CYCLES_ELAPSED;
-      continue;
+      if (s->cycles_consumed < cycle_budget) continue;
+      /* Budget spent. An open monitor defers the preemption, but only by the
+       * grace cap, so a guest that never stores cannot hold the scheduler. */
+      if (s->monitor_open && s->cycles_consumed - cycle_budget <= CPU_EXCLUSIVE_GRACE_CYCLES) continue;
+      s->monitor_open = false;
+      return CPU_EXIT_CYCLES_ELAPSED;
     }
     return outcome_exit_reason(outcome);
   }

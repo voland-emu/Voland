@@ -232,6 +232,20 @@ typedef struct A64_Op_Info {
   ((uint32_t)(signext) | ((uint32_t)(mode) << A64_AUX_LS_MODE_POS) | \
    ((uint32_t)(option) << A64_AUX_LS_OPTION_POS) | ((uint32_t)(scaled) << A64_AUX_LS_SCALED_POS))
 
+/* LDST_EXCL: exclusives and the ordered accesses LDAR and STLR.
+ * [0] exclusive: a load opens the exclusive monitor on its address, a store
+ *     consumes it and reports success or failure in the status register (rm);
+ * [1] ordered: acquire (load) or release (store). Ordering is a no-op under
+ *     green threading (DESIGN.md section 7), but the JIT and tooling read it.
+ * Fields: rd = Rt, rn = Rn (31 = SP), rm = Rs (status register of a
+ * store-exclusive), ra = Rt2 (pairs). The required alignment is the natural
+ * alignment of the whole transfer, mem_bytes * mem_count (WASM_JIT.md J7.3). */
+#define A64_AUX_EXCL_EXCLUSIVE_MASK 0x1u
+#define A64_AUX_EXCL_ORDERED_POS 1u
+#define A64_AUX_EXCL_ORDERED_MASK 0x1u
+#define A64_AUX_LDEXCL(exclusive, ordered) \
+  ((uint32_t)(exclusive) | ((uint32_t)(ordered) << A64_AUX_EXCL_ORDERED_POS))
+
 /* Extend options shared by ADDSUB_EXT and register-offset accesses. */
 #define A64_EXTEND_UXTB 0u
 #define A64_EXTEND_UXTH 1u
