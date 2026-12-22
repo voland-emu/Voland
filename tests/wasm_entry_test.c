@@ -84,8 +84,9 @@ static void load_ok(void) {
 
 /* The heartbeat word (layout.h LAYOUT_CONTROL_VT_MS_WORD). */
 static uint32_t heartbeat(void) {
-  const int32_t *words = (const int32_t *)(uintptr_t)layout_get()->control_region_base;
-  return (uint32_t)__atomic_load_n(&words[LAYOUT_CONTROL_VT_MS_WORD], __ATOMIC_SEQ_CST);
+  const _Atomic uint32_t *words =
+      (const _Atomic uint32_t *)(uintptr_t)layout_get()->control_region_base;
+  return atomic_load(&words[LAYOUT_CONTROL_VT_MS_WORD]);
 }
 
 static uint32_t vt_ms(void) {

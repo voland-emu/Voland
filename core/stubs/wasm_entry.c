@@ -15,6 +15,7 @@
 #include "hle/kernel/scheduler.h"
 #include "hle/loader/byte_source.h"
 
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -234,9 +235,9 @@ static void publish_vt_ms(void)
   const Memory_Layout *layout = layout_get();
   if (!layout)
     return;
-  int32_t *words = (int32_t *)(uintptr_t)layout->control_region_base;
+  _Atomic uint32_t *words = (_Atomic uint32_t *)(uintptr_t)layout->control_region_base;
   const uint32_t vt_ms = (uint32_t)(g_emulator.scheduler.vt / VT_CYCLES_PER_MILLISECOND);
-  __atomic_store_n(&words[LAYOUT_CONTROL_VT_MS_WORD], (int32_t)vt_ms, __ATOMIC_SEQ_CST);
+  atomic_store(&words[LAYOUT_CONTROL_VT_MS_WORD], vt_ms);
 }
 
 EXPORT uint32_t emulator_run_slice_ffi(uint32_t slice_ms, double host_now_ms)
