@@ -194,7 +194,7 @@ Two consequences:
 
 ### J4.7 Hotness
 
-Regions are formed for hot code only. The predecoded interpreter keeps a saturating entry counter per block and requests a region when it reaches `WASM_JIT_HOT_THRESHOLD` (initially 8; tuned in Phase 5). DESIGN.md v3.27 §11 compiled on the first miss, which floods the compiler with boot code that runs once; the predecoded interpreter is fast enough that warming up costs little.
+Regions are formed for hot code only. The predecoded interpreter keeps a saturating entry counter per block and requests a region when it reaches `WASM_JIT_HOT_THRESHOLD` (initially 8; tuned in Phase 5). DESIGN.md v3.27 §11 compiled on the first miss, which floods the compiler with boot code that runs once; the predecoded interpreter is fast enough that warming up costs little. Treat 8 as a placeholder: the two Switch projects that measured this settled on 8,192 and 32,768 ([PRIOR_ART.md](PRIOR_ART.md), J17 question 4).
 
 ---
 
@@ -695,6 +695,8 @@ C8 makes the interpreter and `wasm_jit` observationally identical: the same regi
 
 The interpreter-vs-JIT differential cannot see decoder bugs, because both sides consume the same records. The decoder is covered by fuzzing the interpreter against an external reference (DESIGN.md §10, inherited ideas), which lands with the Phase 2 interpreter.
 
+**Harness checks**, each from a mistake another project made ([PRIOR_ART.md](PRIOR_ART.md)): a differential run asserts that regions were compiled *and entered*, since comparing registers also passes when nothing compiled; it runs the production code path, inline stores included; it reports how many cases it skipped, and why; and an A/B measurement proves that its two builds differ.
+
 **Debug aids:** a switch that disables the JIT globally; a per-GVA-range disable for bisecting; the fallback counters (J4.6); `name` sections for profiling; and trace events `TRACE_JIT_REGION_FORMED`, `TRACE_JIT_COMPILED`, `TRACE_JIT_INSTALLED`, `TRACE_JIT_INVALIDATED` and `TRACE_JIT_COMPILE_FAILED`.
 
 ---
@@ -792,7 +794,7 @@ Decisions this document does not make, each with a recommendation where there is
 1. **Crypto Extension instructions vs. the `aes` tripwire.** *Decided 2026-10-28, as recommended (J18).* The A57 implements AESE/AESD/AESMC/AESIMC, SHA1\*/SHA256\* and PMULL, and games use them through the SDK for their own purposes. Implementing them is CPU semantics, not decryption of Nintendo content: they are operations of the guest program, like an XOR, and nothing in Voland's loader path uses them. The review tripwire (`grep -rin "aes\|decrypt"`) flags them, and hard rule 1 was the maintainer's to interpret. Only the four AES forms match; SHA, PMULL and CRC32 do not. They hit wherever their names appear: the generated decoder and metadata tables in `core/cpu/a64/`, and the semantics file. Tier 1 as specified adds no hits: J7.9 gives these forms no helper, so they run on the interpreter (`jit_tier` 0, J4.6), and a later helper would add its own. *Decision:* implement them as plain architectural semantics, shared by both backends, in one clearly named file. DESIGN.md §1.6 records why this is not decryption, and CONTRIBUTING.md lists hits under `core/cpu/` that name or implement the four AES forms as a standing tripwire exception, next to `arena.c`'s `malloc`. Titles that use them would fault otherwise. The first implementation is the Phase 2 interpreter's.
 2. **License of ARM's machine-readable specification**, which generates the decoder (J3). *Decided with the maintainer, December 2026 (J18): avoided.* The generator reads a Voland-authored encoding table in the style of ARM's encoding diagrams, so no ARM data is committed and no license applies. The cost is that the table's correctness is Voland's to establish: it is checked against LLVM's assembler and disassembler now, and by the Unicorn differential fuzzer (DESIGN.md §10) when that lands. If the table is ever regenerated from ARM's XML, this question reopens for that release.
 3. **Emscripten's table under wasm64.** *Resolved by DESIGN.md v3.29:* the core is wasm32, so `__indirect_function_table` is 32-bit-indexed, `call_indirect` takes an `i32`, and JS passes a Number to `table.set`. Only the table-growth flag's spelling remains to verify on Emscripten 6.0.9+ (DESIGN.md §24).
-4. **Defaults** for `WASM_JIT_HOT_THRESHOLD`, batch size, in-flight limit and slot capacity, to be set by Phase 5 measurement.
+4. **Defaults** for `WASM_JIT_HOT_THRESHOLD`, batch size, in-flight limit and slot capacity, to be set by Phase 5 measurement. *Recommendation:* sweep the threshold from 256 to 32,768 rather than around 8, on gameplay as well as loading. Outside measurements favor the thousands ([PRIOR_ART.md](PRIOR_ART.md)), and a low threshold also fills J8.3's slots, which flushes the whole cache.
 5. **Relaxed-SIMD FMA** (J11): gather the evidence, or keep exact emulation permanently?
 6. **YIELD/WFE exits** map to `CPU_EXIT_CYCLES_ELAPSED`. A distinct `CPU_EXIT_YIELD` would let the scheduler skip virtual time forward when every thread is waiting. That is a `cpu.h` change, best decided with the Phase 2 scheduler.
 7. **FPSR cumulative exception flags** are not computed (J7.8). Accept that as a documented divergence, or require them? Computing IXC exactly would roughly double the cost of FP.
@@ -814,6 +816,14 @@ Decisions this document does not make, each with a recommendation where there is
     - the CPU worker's synchronous `new WebAssembly.Instance` (J8.4) does the rest. It runs between slices, but blocks the worker's event loop and delays the next slice.
 
     The J12 measurement decides it. *Recommendation:* if JSC's instantiation is costly, use the asynchronous `WebAssembly.instantiate(module)` on that engine, so the driver keeps running slices while the compile finishes, provided JSC does that work off the worker's thread. Otherwise, shrink that engine's batches. Keep the synchronous path wherever instantiation is cheap.
+
+Questions 12 to 16 come from other projects' measurements, which Voland has not reproduced. [PRIOR_ART.md](PRIOR_ART.md) has the sources and numbers.
+
+12. **Where V8 does its compile work.** Switch-Wasm reports that V8 compiles a region lazily, on its first call and on the calling thread, even when the module was compiled asynchronously. If that holds for Voland's batches, the compiler worker (J8.4) mostly validates on V8 too, and each region's first call stalls the CPU worker. *Recommendation:* add first-call time to J12's engine compile costs before building the pipeline around the worker. J11's compilation hints would be one way to get eager code.
+13. **Inline page walk.** J7.3 keeps `$walk` out of line because a TLB miss is a cold path. The helloimthesigma-blip fork found that it isn't in Unity games, and that the call cost more than the smaller code saved. *Recommendation:* build both forms behind one emitter helper and measure them, together with a separate TLB entry for SP-based accesses.
+14. **A cap on registers held in locals.** J6.3 caches every register a region touches. The same fork found 8 or fewer faster than all 32, because every cached register is moved at each transition. *Recommendation:* make the cap a named constant. Registers over the cap are read and written in the context, so J6.4's rule becomes "every register is current in its local or in the context".
+15. **Translation-cache hits and the threshold.** A region found in the cache (J10) was hot in an earlier session. Should it compile on first use instead of waiting for the threshold? *Recommendation:* yes, if measurement confirms it. It changes only when code is compiled, so C8 holds. Lookup needs region formation (J10), so the cache would also store entry offsets per module build id.
+16. **AArch32 titles.** J1 excludes them, and no phase in DESIGN.md §25 schedules them. Supporting them, Mario Kart 8 Deluxe included, needs a second decoder, interpreter and translator front end over the same dispatcher and cache. *Recommendation:* decide before Phase 5 fixes the record format and `A64_State`, even if the work comes much later.
 
 ---
 
