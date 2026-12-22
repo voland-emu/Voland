@@ -177,6 +177,10 @@ Error process_bootstrap(const Process_Bootstrap_Params *params, Process *out);
 #define PROCESS_NRO_MAIN_THREAD_STACK_SIZE ((uint32_t)0x100000)
 #define PROCESS_NRO_MAIN_THREAD_PRIORITY ((uint8_t)44)
 #define PROCESS_NRO_MAIN_THREAD_CORE ((uint8_t)0)
+/* Thread info: what homebrew may ask CreateThread for. Cores 0 to 2 are
+ * the application cores; without this it would be held to core 0. */
+#define PROCESS_NRO_HIGHEST_PRIORITY ((uint8_t)24)
+#define PROCESS_NRO_MAX_CORE ((uint8_t)2)
 #define PROCESS_NRO_MODULE_NAME "nro"
 
 typedef struct Process_Bootstrap_NRO_Params {

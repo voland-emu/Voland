@@ -289,6 +289,11 @@ static void synthesize_nro_npdm(NPDM *npdm) {
   npdm->main_thread_core_number = PROCESS_NRO_MAIN_THREAD_CORE;
   npdm->main_thread_stack_size = PROCESS_NRO_MAIN_THREAD_STACK_SIZE;
   copy_name(npdm->name, PROCESS_NRO_MODULE_NAME);
+  npdm->capabilities.has_thread_info = true;
+  npdm->capabilities.lowest_priority = NPDM_PRIORITY_MAX;
+  npdm->capabilities.highest_priority = PROCESS_NRO_HIGHEST_PRIORITY;
+  npdm->capabilities.min_core = 0;
+  npdm->capabilities.max_core = PROCESS_NRO_MAX_CORE;
   npdm->capabilities.has_program_type = true;
   npdm->capabilities.program_type = NPDM_PROGRAM_TYPE_APPLICATION;
   for (uint32_t word = 0; word < NPDM_SVC_MASK_WORDS; word++) {
