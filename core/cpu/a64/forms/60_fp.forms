@@ -1,0 +1,65 @@
+# Scalar floating-point moves (Arm ARM: "Data Processing -- Scalar Floating-
+# Point and Advanced SIMD"). FP-1 decodes only the FMOVs, which copy bits and
+# do no floating-point arithmetic: they ignore FPCR (fpmode no), raise no
+# exception and set no FPSR bit. The arithmetic, compares and conversions
+# (FP-2, FP-3) come later (DESIGN.md section 25).
+#
+# Every form here is single precision (type 0) or double (type 1). Type 3,
+# half precision, is ARMv8.2-FP16, which the Cortex-A57 does not implement:
+# those encodings match no form and are undefined.
+#
+# A write to Sd or Dd zeros the rest of the 128-bit register. FMOV Vd.D[1], Xn
+# writes only the upper half and keeps the lower one.
+
+# FMOV (register): M=0 S=0 11110 type 1 opcode=000000 10000 Rn Rd.
+form FMOV_REG_{T}
+  vary T: S(type=0,dsz=32) D(type=1,dsz=64)
+  family FP_MOV_REG
+  enc 0 0 0 11110 $type:2 1 000000 10000 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  datasize $dsz
+  vreads rn
+  vwrites rd
+
+# FMOV (scalar, immediate): M=0 S=0 11110 type 1 imm8 100 imm5=00000 Rd.
+# imm is the expanded bit pattern.
+form FMOV_IMM_{T}
+  vary T: S(type=0,dsz=32) D(type=1,dsz=64)
+  family FP_MOV_IMM
+  enc 0 0 0 11110 $type:2 1 imm8:8 100 00000 Rd:5
+  rd Rd
+  imm a64_vfp_expand_imm(imm8, $dsz)
+  datasize $dsz
+  vwrites rd
+
+# FMOV (general): sf 0 S=0 11110 type 1 rmode opcode 000000 Rn Rd. opcode 6
+# moves to the general-purpose register, 7 from it. Only the sf/type/rmode
+# combinations below exist; aux bit 0 selects the upper half, Vn.D[1].
+group GV: W_S(sf=0,type=0,rmode=0,dsz=32,hi=0,keep=-) X_D(sf=1,type=1,rmode=0,dsz=64,hi=0,keep=-) X_D1(sf=1,type=2,rmode=1,dsz=64,hi=1,keep=rd)
+
+# To the general-purpose register: Wd/Xd = Sn, Dn or Vn.D[1].
+form FMOV_TO_GPR_{V}
+  vary V @GV
+  family FP_MOV_TO_GPR
+  enc $sf 0 0 11110 $type:2 1 $rmode:2 110 000000 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  aux $hi
+  datasize $dsz
+  writes rd:zr
+  vreads rn
+
+# From the general-purpose register: Sd, Dd or Vd.D[1] = Wn/Xn. The D[1]
+# form keeps the lower half of Vd, so it also reads Vd (keep).
+form FMOV_FROM_GPR_{V}
+  vary V @GV
+  family FP_MOV_FROM_GPR
+  enc $sf 0 0 11110 $type:2 1 $rmode:2 111 000000 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  aux $hi
+  datasize $dsz
+  reads rn:zr
+  vreads $keep
+  vwrites rd

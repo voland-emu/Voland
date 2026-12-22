@@ -7,6 +7,8 @@
  * CPU_Backend.step() and then checks:
  *   - the registers it lists, and that every other register is unchanged;
  *   - SP and NZCV (unchanged unless listed);
+ *   - all 32 SIMD&FP registers, FPCR and FPSR: the ones listed, and that
+ *     every other one is unchanged;
  *   - the memory it lists, and that the rest of the data window is unchanged;
  *   - PC, relative to the instruction or absolute;
  *   - that exactly one cycle retired and the exit reason is
@@ -24,6 +26,7 @@
 
 #define VECTOR_MAX_REGS 6u
 #define VECTOR_MAX_MEM 4u
+#define VECTOR_MAX_VECS 2u
 
 typedef struct Reg_Value {
   uint8_t index;
@@ -36,6 +39,12 @@ typedef struct Mem_Value {
   uint8_t size;
 } Mem_Value;
 
+typedef struct Vec_Value {
+  uint8_t index;
+  uint64_t lo; /* bits 63:0 */
+  uint64_t hi; /* bits 127:64 */
+} Vec_Value;
+
 typedef struct Vector_State {
   Reg_Value regs[VECTOR_MAX_REGS];
   uint8_t reg_count;
@@ -45,6 +54,12 @@ typedef struct Vector_State {
   uint64_t sp;
   bool has_nzcv;
   uint32_t nzcv;
+  Vec_Value vecs[VECTOR_MAX_VECS];
+  uint8_t vec_count;
+  bool has_fpcr;
+  uint32_t fpcr;
+  bool has_fpsr;
+  uint32_t fpsr;
 } Vector_State;
 
 typedef struct Vector {
@@ -91,6 +106,21 @@ static void run_vector(Harness *h, const Vector *vector) {
       vector->post.has_nzcv ? vector->post.nzcv : (h->regs->pstate >> CPU_PSTATE_NZCV_SHIFT);
   for (uint8_t i = 0; i < vector->pre.mem_count; i++) store_value(h, &vector->pre.mem[i]);
 
+  uint64_t expected_lo[CPU_VECTOR_REGISTER_COUNT], expected_hi[CPU_VECTOR_REGISTER_COUNT];
+  for (uint8_t i = 0; i < CPU_VECTOR_REGISTER_COUNT; i++) harness_get_vec(h, i, &expected_lo[i], &expected_hi[i]);
+  for (uint8_t i = 0; i < vector->pre.vec_count; i++) {
+    const Vec_Value *vec = &vector->pre.vecs[i];
+    harness_set_vec(h, vec->index, vec->lo, vec->hi);
+    expected_lo[vec->index] = vec->lo;
+    expected_hi[vec->index] = vec->hi;
+  }
+  if (vector->pre.has_fpcr) h->cpu->set_sys_reg(h->state, CPU_SYSREG_FPCR, vector->pre.fpcr);
+  if (vector->pre.has_fpsr) h->cpu->set_sys_reg(h->state, CPU_SYSREG_FPSR, vector->pre.fpsr);
+  const uint64_t expected_fpcr =
+      vector->post.has_fpcr ? vector->post.fpcr : h->cpu->get_sys_reg(h->state, CPU_SYSREG_FPCR);
+  const uint64_t expected_fpsr =
+      vector->post.has_fpsr ? vector->post.fpsr : h->cpu->get_sys_reg(h->state, CPU_SYSREG_FPSR);
+
   /* Expected data window: the pre-state with the listed post writes applied. */
   uint8_t expected_data[HARNESS_DATA_BYTES];
   CHECK_OK(vmm_read_block(h->vmm, HARNESS_DATA_BASE, expected_data, HARNESS_DATA_BYTES));
@@ -124,6 +154,24 @@ static void run_vector(Harness *h, const Vector *vector) {
   if ((h->regs->pstate >> CPU_PSTATE_NZCV_SHIFT) != expected_nzcv) {
     fail_vector(vector, "nzcv", h->regs->pstate >> CPU_PSTATE_NZCV_SHIFT, expected_nzcv);
   }
+
+  for (uint8_t i = 0; i < vector->post.vec_count; i++) {
+    expected_lo[vector->post.vecs[i].index] = vector->post.vecs[i].lo;
+    expected_hi[vector->post.vecs[i].index] = vector->post.vecs[i].hi;
+  }
+  for (uint8_t i = 0; i < CPU_VECTOR_REGISTER_COUNT; i++) {
+    uint64_t lo, hi;
+    harness_get_vec(h, i, &lo, &hi);
+    char what[24];
+    snprintf(what, sizeof(what), "v%u bits 63:0", i);
+    if (lo != expected_lo[i]) fail_vector(vector, what, lo, expected_lo[i]);
+    snprintf(what, sizeof(what), "v%u bits 127:64", i);
+    if (hi != expected_hi[i]) fail_vector(vector, what, hi, expected_hi[i]);
+  }
+  const uint64_t fpcr = h->cpu->get_sys_reg(h->state, CPU_SYSREG_FPCR);
+  const uint64_t fpsr = h->cpu->get_sys_reg(h->state, CPU_SYSREG_FPSR);
+  if (fpcr != expected_fpcr) fail_vector(vector, "fpcr", fpcr, expected_fpcr);
+  if (fpsr != expected_fpsr) fail_vector(vector, "fpsr", fpsr, expected_fpsr);
 
   uint8_t actual_data[HARNESS_DATA_BYTES];
   CHECK_OK(vmm_read_block(h->vmm, HARNESS_DATA_BASE, actual_data, HARNESS_DATA_BYTES));

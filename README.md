@@ -4,8 +4,7 @@ A Nintendo Switch emulator targeting the web as a primary platform, with native 
 
 Play Switch games in your browser. No installation. No setup beyond providing your own keys and games.
 
-> **Status:** Early development: **Phase 2 (First Instructions)** of [DESIGN.md §25](docs/DESIGN.md#25-development-phases). Phases 0 and 1 are complete: the softmmu, decrypted-NCA and NSO loading with process bootstrap, the memory SVCs, minimal IPC and the input region all pass CI natively and under Emscripten. Phase 2 has begun with the interpreter backend: a generated A64 decoder and an interpreter for the integer instruction set, branches, loads and stores (exclusives included) and the system instructions a Horizon title uses, tested by data-driven instruction vectors and an opt-in Unicorn differential fuzzer. Next in Phase 2 are the NRO loader and the guest scheduler, so no real program runs yet; FP/SIMD is still to come, and the web JIT (`wasm_jit`, [WASM_JIT.md](docs/WASM_JIT.md)) lands in Phase 5.
-
+> **Status:** Utilized some AI to make voland-full, complete with interpreter
 ---
 
 ## Why web-first
@@ -67,7 +66,7 @@ The CPU backend vtable means Voland is not blocked on any recompiler. Current ba
 | Backend | Status | Notes |
 |---|---|---|
 | noop | Complete | Default - everything except game execution is testable |
-| interpreter | Partial (Phase 2: integer A64, no FP/SIMD yet; predecoded form in Phase 5) | Slow but correct, unblocks homebrew; the execution path on every platform until a JIT lands |
+| interpreter | Partial (Phase 2: integer A64, SIMD&FP loads/stores and FMOV; no FP arithmetic or SIMD yet; predecoded form in Phase 5) | Slow but correct, unblocks homebrew; the execution path on every platform until a JIT lands |
 | wasm_jit | Designed, Phase 5 | Primary target on web - ARM64 → WASM translation of hot code regions |
 | ballistic | Optional | Desktop x86 only, wired in when upstream instruction coverage is sufficient |
 

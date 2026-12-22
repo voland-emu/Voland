@@ -2,7 +2,7 @@
  * Interpreter backend behaviour that the per-instruction vectors cannot
  * express (DESIGN.md sections 7, 8, 10): bounded execution and check
  * events, exit reasons, handlers, precise faults, the exclusive monitor, system
- * registers and virtual time. Encodings are LLVM's assembly of the text in the comments.
+ * registers, virtual time, and SIMD&FP register state and transfers (FP-1). Encodings are LLVM's assembly of the text in the comments.
  */
 #define CHECK_NAME "interpreter_test"
 #include "check.h"
@@ -52,6 +52,25 @@
 #define INSN_STLRH_W0_X1 0x489FFC20u          /* stlrh w0, [x1] */
 #define INSN_SUBS_X6_X6_1 0xF10004C6u         /* subs x6, x6, #1 */
 #define INSN_CBNZ_W2_BACK_12 0x35FFFFA2u      /* cbnz w2, #-12 */
+#define INSN_LDR_Q0_X1 0x3DC00020u            /* ldr q0, [x1] */
+#define INSN_STR_Q0_X1 0x3D800020u            /* str q0, [x1] */
+#define INSN_LDR_Q0_X1_PRE16 0x3CC10C20u      /* ldr q0, [x1, #16]! */
+#define INSN_LDP_Q0_Q1_X1_PRE16 0xADC08420u   /* ldp q0, q1, [x1, #16]! */
+#define INSN_STP_Q0_Q1_X1 0xAD000420u         /* stp q0, q1, [x1] */
+#define INSN_STP_Q0_Q1_X1_PRE_M32 0xADBF0420u /* stp q0, q1, [x1, #-32]! */
+#define INSN_LDP_Q0_Q1_X1_POST32 0xACC10420u  /* ldp q0, q1, [x1], #32 */
+#define INSN_STP_Q0_Q1_X2_POST32 0xAC810440u  /* stp q0, q1, [x2], #32 */
+#define INSN_SUBS_X3_X3_1 0xF1000463u         /* subs x3, x3, #1 */
+#define INSN_BNE_BACK_12 0x54FFFFA1u          /* b.ne #-12 */
+#define INSN_FMOV_D0_X0 0x9E670000u           /* fmov d0, x0 */
+#define INSN_FMOV_V0D1_X1 0x9EAF0020u         /* fmov v0.d[1], x1 */
+#define INSN_STR_Q0_X2 0x3D800040u            /* str q0, [x2] */
+#define INSN_LDR_Q1_X2 0x3DC00041u            /* ldr q1, [x2] */
+#define INSN_FMOV_X3_D1 0x9E660023u           /* fmov x3, d1 */
+#define INSN_FMOV_X4_V1D1 0x9EAE0024u         /* fmov x4, v1.d[1] */
+/* ldp q0, q0, [x1]: CONSTRAINED UNPREDICTABLE (Rt == Rt2), so LLVM refuses
+ * it; hand-packed from the pair encoding (opc 10, V 1, mode 010, L 1). */
+#define INSN_LDP_Q0_Q0_X1 0xAD400020u
 
 #define BUDGET_UNLIMITED ((uint64_t)1 << 40)
 #define LOOP_ITERATIONS 10u
@@ -639,6 +658,201 @@ static void test_virtual_time(void) {
   h.cpu->destroy(state);
 }
 
+/* ---- SIMD&FP registers and transfers (FP-1) ---- */
+
+#define VEC_PATTERN_LO 0x0807060504030201ull
+#define VEC_PATTERN_HI 0x100F0E0D0C0B0A09ull
+#define VEC_OTHER_LO 0x1111111111111111ull
+#define VEC_OTHER_HI 0x2222222222222222ull
+#define MEMCPY_CHUNKS 4u           /* 32 bytes each */
+#define MEMCPY_SRC (HARNESS_DATA_BASE + 0x400)
+#define MEMCPY_DST (HARNESS_DATA_BASE + 0x800)
+
+static void check_vec(uint8_t index, uint64_t lo, uint64_t hi) {
+  uint64_t got_lo, got_hi;
+  harness_get_vec(&h, index, &got_lo, &got_hi);
+  CHECK(got_lo == lo && got_hi == hi);
+}
+
+static void check_vec_background(uint8_t index) {
+  check_vec(index, HARNESS_VEC_BG_LO(index), HARNESS_VEC_BG_HI(index));
+}
+
+/* Accessors on one backend: round trip, V31 is a real register, an
+ * out-of-range index reads zero and its write is ignored, FPCR/FPSR keep
+ * 32 bits. */
+static void check_vector_accessors(const CPU_Backend *cpu, CPU_State *state) {
+  uint8_t in[CPU_VECTOR_REGISTER_BYTES], out[CPU_VECTOR_REGISTER_BYTES];
+  for (uint8_t i = 0; i < CPU_VECTOR_REGISTER_BYTES; i++) in[i] = (uint8_t)(0xC0u + i);
+  cpu->set_vector_register(state, 0, in);
+  cpu->set_vector_register(state, 31, in);
+  cpu->get_vector_register(state, 31, out);
+  CHECK(memcmp(in, out, sizeof(in)) == 0);
+  memset(out, 0xEE, sizeof(out));
+  cpu->get_vector_register(state, 0, out);
+  CHECK(memcmp(in, out, sizeof(in)) == 0);
+
+  uint8_t ignored[CPU_VECTOR_REGISTER_BYTES];
+  memset(ignored, 0x77, sizeof(ignored));
+  cpu->set_vector_register(state, CPU_VECTOR_REGISTER_COUNT, ignored);
+  cpu->set_vector_register(state, 0xFF, ignored);
+  cpu->get_vector_register(state, 31, out); /* the neighbour is intact */
+  CHECK(memcmp(in, out, sizeof(in)) == 0);
+  memset(out, 0xEE, sizeof(out));
+  cpu->get_vector_register(state, CPU_VECTOR_REGISTER_COUNT, out);
+  for (uint8_t i = 0; i < CPU_VECTOR_REGISTER_BYTES; i++) CHECK(out[i] == 0);
+
+  cpu->set_sys_reg(state, CPU_SYSREG_FPCR, 0xFFFFFFFF03C00000ull);
+  cpu->set_sys_reg(state, CPU_SYSREG_FPSR, 0x8000000000000001ull);
+  CHECK(cpu->get_sys_reg(state, CPU_SYSREG_FPCR) == 0x03C00000u);
+  CHECK(cpu->get_sys_reg(state, CPU_SYSREG_FPSR) == 0x1u);
+}
+
+static void test_vector_register_accessors(void) {
+  harness_reset(&h);
+  check_vector_accessors(h.cpu, h.state);
+  CPU_State *noop = CPU_BACKEND_NOOP.create(h.vmm, NULL);
+  CHECK(noop != NULL);
+  check_vector_accessors(&CPU_BACKEND_NOOP, noop);
+  CPU_BACKEND_NOOP.destroy(noop);
+}
+
+static void test_vector_faults_are_precise(void) {
+  const uint64_t end = HARNESS_DATA_BASE + HARNESS_DATA_BYTES;
+
+  /* A Q load straddling into the unmapped page: nothing changes. */
+  const uint32_t ldr[] = {INSN_LDR_Q0_X1};
+  load(ldr, 1);
+  h.regs->x[1] = end - 8;
+  CHECK(h.cpu->step(h.state) == CPU_EXIT_FAULT);
+  CHECK(h.cpu->get_fault_address(h.state) == end);
+  CHECK(h.regs->pc == HARNESS_CODE_BASE && h.cpu->get_cycles_consumed(h.state) == 0);
+  check_vec_background(0);
+
+  /* A pre-indexed Q load that faults does not write back. */
+  const uint32_t ldr_pre[] = {INSN_LDR_Q0_X1_PRE16};
+  load(ldr_pre, 1);
+  h.regs->x[1] = end - 16; /* base + 16 == end */
+  CHECK(h.cpu->step(h.state) == CPU_EXIT_FAULT);
+  CHECK(h.regs->x[1] == end - 16);
+  check_vec_background(0);
+
+  /* A Q pair is one 32-byte access: a fault in the second element leaves
+   * both destinations and the base untouched, though the first is mapped. */
+  const uint32_t ldp[] = {INSN_LDP_Q0_Q1_X1_PRE16};
+  load(ldp, 1);
+  h.regs->x[1] = end - 32; /* access [end - 16, end + 16) */
+  CHECK(h.cpu->step(h.state) == CPU_EXIT_FAULT);
+  CHECK(h.cpu->get_fault_address(h.state) == end);
+  CHECK(h.regs->x[1] == end - 32);
+  check_vec_background(0);
+  check_vec_background(1);
+
+  /* A Q pair store straddling the end writes none of its mapped half. */
+  const uint32_t stp[] = {INSN_STP_Q0_Q1_X1};
+  load(stp, 1);
+  harness_set_vec(&h, 0, VEC_PATTERN_LO, VEC_PATTERN_HI);
+  h.regs->x[1] = end - 16;
+  CHECK(h.cpu->step(h.state) == CPU_EXIT_FAULT);
+  CHECK(h.cpu->get_fault_address(h.state) == end);
+  CHECK(harness_read_u64(&h, end - 16) == 0 && harness_read_u64(&h, end - 8) == 0);
+
+  /* A pre-indexed pair store that faults neither writes nor writes back. */
+  const uint32_t stp_pre[] = {INSN_STP_Q0_Q1_X1_PRE_M32};
+  load(stp_pre, 1);
+  harness_set_vec(&h, 0, VEC_PATTERN_LO, VEC_PATTERN_HI);
+  h.regs->x[1] = HARNESS_RODATA_BASE + 32;
+  CHECK(h.cpu->step(h.state) == CPU_EXIT_FAULT);
+  CHECK(h.cpu->get_fault_address(h.state) == HARNESS_RODATA_BASE);
+  CHECK(h.regs->x[1] == HARNESS_RODATA_BASE + 32);
+  CHECK(harness_read_u64(&h, HARNESS_RODATA_BASE) == 0);
+
+  /* A Q store to a read-only page. */
+  const uint32_t str[] = {INSN_STR_Q0_X1};
+  load(str, 1);
+  harness_set_vec(&h, 0, VEC_PATTERN_LO, VEC_PATTERN_HI);
+  h.regs->x[1] = HARNESS_RODATA_BASE + 8;
+  CHECK(h.cpu->step(h.state) == CPU_EXIT_FAULT);
+  CHECK(h.cpu->get_fault_address(h.state) == HARNESS_RODATA_BASE + 8);
+  CHECK(harness_read_u64(&h, HARNESS_RODATA_BASE + 8) == 0);
+}
+
+/* Unaligned and page-crossing accesses between two mapped pages succeed. */
+static void test_vector_page_crossing(void) {
+  const uint64_t boundary = HARNESS_DATA_BASE + HARNESS_PAGE;
+  const uint32_t str[] = {INSN_STR_Q0_X1};
+  load(str, 1);
+  harness_set_vec(&h, 0, VEC_PATTERN_LO, VEC_PATTERN_HI);
+  h.regs->x[1] = boundary - 5;
+  CHECK(h.cpu->step(h.state) == CPU_EXIT_CYCLES_ELAPSED);
+  uint8_t bytes[CPU_VECTOR_REGISTER_BYTES];
+  CHECK_OK(vmm_read_block(h.vmm, boundary - 5, bytes, sizeof(bytes)));
+  for (uint8_t i = 0; i < CPU_VECTOR_REGISTER_BYTES; i++) CHECK(bytes[i] == i + 1u);
+
+  const uint32_t ldp[] = {INSN_LDP_Q0_Q1_X1_PRE16};
+  load(ldp, 1);
+  harness_write_u64(&h, boundary - 3, VEC_PATTERN_LO);
+  harness_write_u64(&h, boundary + 5, VEC_PATTERN_HI);
+  harness_write_u64(&h, boundary + 13, VEC_OTHER_LO);
+  harness_write_u64(&h, boundary + 21, VEC_OTHER_HI);
+  h.regs->x[1] = boundary - 19;
+  CHECK(h.cpu->step(h.state) == CPU_EXIT_CYCLES_ELAPSED);
+  CHECK(h.regs->x[1] == boundary - 3);
+  check_vec(0, VEC_PATTERN_LO, VEC_PATTERN_HI);
+  check_vec(1, VEC_OTHER_LO, VEC_OTHER_HI);
+}
+
+/* The memcpy shape the toolchain emits: Q pairs with post-increment. */
+static void test_vector_copy_loop(void) {
+  const uint32_t code[] = {INSN_LDP_Q0_Q1_X1_POST32, INSN_STP_Q0_Q1_X2_POST32, INSN_SUBS_X3_X3_1,
+                           INSN_BNE_BACK_12, INSN_SVC_1};
+  load(code, sizeof(code) / sizeof(code[0]));
+  const uint32_t total = MEMCPY_CHUNKS * 2u * CPU_VECTOR_REGISTER_BYTES;
+  uint8_t source[MEMCPY_CHUNKS * 2u * CPU_VECTOR_REGISTER_BYTES];
+  for (uint32_t i = 0; i < total; i++) source[i] = (uint8_t)(i * 7u + 3u);
+  CHECK_OK(vmm_write_block(h.vmm, MEMCPY_SRC, source, total));
+  h.regs->x[1] = MEMCPY_SRC;
+  h.regs->x[2] = MEMCPY_DST;
+  h.regs->x[3] = MEMCPY_CHUNKS;
+  run_to_svc();
+  uint8_t copied[sizeof(source)];
+  CHECK_OK(vmm_read_block(h.vmm, MEMCPY_DST, copied, total));
+  CHECK(memcmp(source, copied, total) == 0);
+  CHECK(h.regs->x[1] == MEMCPY_SRC + total && h.regs->x[2] == MEMCPY_DST + total && h.regs->x[3] == 0);
+  uint64_t tail = 0;
+  CHECK_OK(vmm_read64(h.vmm, MEMCPY_DST + total, &tail));
+  CHECK(tail == 0); /* nothing past the end */
+}
+
+/* General registers through a Q register and memory, and back. */
+static void test_vector_fmov_round_trip(void) {
+  const uint32_t code[] = {INSN_FMOV_D0_X0, INSN_FMOV_V0D1_X1, INSN_STR_Q0_X2, INSN_LDR_Q1_X2,
+                           INSN_FMOV_X3_D1, INSN_FMOV_X4_V1D1, INSN_SVC_1};
+  load(code, sizeof(code) / sizeof(code[0]));
+  h.regs->x[0] = VEC_PATTERN_LO;
+  h.regs->x[1] = VEC_PATTERN_HI;
+  h.regs->x[2] = HARNESS_DATA_BASE + 0x300;
+  run_to_svc();
+  CHECK(h.regs->x[3] == VEC_PATTERN_LO && h.regs->x[4] == VEC_PATTERN_HI);
+  CHECK(harness_read_u64(&h, HARNESS_DATA_BASE + 0x300) == VEC_PATTERN_LO);
+  CHECK(harness_read_u64(&h, HARNESS_DATA_BASE + 0x308) == VEC_PATTERN_HI);
+  check_vec(1, VEC_PATTERN_LO, VEC_PATTERN_HI);
+}
+
+/* LDP with Vt == Vt2 is CONSTRAINED UNPREDICTABLE; Voland's choice (documented
+ * in interpreter.c) is that the second element wins. */
+static void test_vector_pair_same_register(void) {
+  const uint32_t ldp[] = {INSN_LDP_Q0_Q0_X1};
+  load(ldp, 1);
+  harness_write_u64(&h, HARNESS_DATA_BASE + 0x100, VEC_PATTERN_LO);
+  harness_write_u64(&h, HARNESS_DATA_BASE + 0x108, VEC_PATTERN_HI);
+  harness_write_u64(&h, HARNESS_DATA_BASE + 0x110, VEC_OTHER_LO);
+  harness_write_u64(&h, HARNESS_DATA_BASE + 0x118, VEC_OTHER_HI);
+  h.regs->x[1] = HARNESS_DATA_BASE + 0x100;
+  CHECK(h.cpu->step(h.state) == CPU_EXIT_CYCLES_ELAPSED);
+  check_vec(0, VEC_OTHER_LO, VEC_OTHER_HI);
+}
+
 static void test_backend_identity(void) {
   CHECK(strcmp(h.cpu->name, "interpreter") == 0);
   CHECK(!h.cpu->supports_jit);
@@ -673,6 +887,12 @@ int main(void) {
   test_thread_pointer_registers();
   test_nzcv_accessors();
   test_virtual_time();
+  test_vector_register_accessors();
+  test_vector_faults_are_precise();
+  test_vector_page_crossing();
+  test_vector_copy_loop();
+  test_vector_fmov_round_trip();
+  test_vector_pair_same_register();
   test_backend_identity();
   harness_destroy(&h);
   printf("[" CHECK_NAME "] ok\n");

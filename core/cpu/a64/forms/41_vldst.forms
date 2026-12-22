@@ -1,0 +1,131 @@
+# Loads and stores of SIMD&FP registers (Arm ARM: "Loads and Stores", V = 1):
+# the B, H, S, D and Q scalar forms in every addressing mode the general-
+# purpose forms in 40_ldst.forms have, pairs of S, D and Q, and literal
+# loads. The structure loads and stores (LD1-LD4, ST1-ST4) are SIMD work
+# and come later (DESIGN.md section 25).
+#
+# Record layout as 40_ldst.forms: rd = Vt, rn = Rn (31 = SP), rm = Rm
+# (register offset), ra = Vt2 (pairs), imm = the byte offset (already
+# scaled), aux = A64_AUX_LDST with sign-extend 0. Rt and Rt2 name V
+# registers (vreads/vwrites), so 31 is V31.
+#
+# Behaviour (interpreter.c): no alignment is required; a scalar load writes
+# the low bytes of Vt and zeros the rest of the 128-bit register; a pair moves
+# as one access, so a fault leaves registers, base and memory untouched.
+
+# Access types. A Q register is size = 0 with opc bit 1 set; the other sizes
+# with opc bit 1 set are unallocated and match no form.
+#   size  the size field; opc  the opc field
+#   bytes access size; dsz transfer width; lg log2(bytes), the uimm12 scale
+group VACC: STR_B(size=0,opc=0,bytes=1,dsz=8,lg=0,mem=store,vr=rd,vw=-) LDR_B(size=0,opc=1,bytes=1,dsz=8,lg=0,mem=load,vr=-,vw=rd) STR_H(size=1,opc=0,bytes=2,dsz=16,lg=1,mem=store,vr=rd,vw=-) LDR_H(size=1,opc=1,bytes=2,dsz=16,lg=1,mem=load,vr=-,vw=rd) STR_S(size=2,opc=0,bytes=4,dsz=32,lg=2,mem=store,vr=rd,vw=-) LDR_S(size=2,opc=1,bytes=4,dsz=32,lg=2,mem=load,vr=-,vw=rd) STR_D(size=3,opc=0,bytes=8,dsz=64,lg=3,mem=store,vr=rd,vw=-) LDR_D(size=3,opc=1,bytes=8,dsz=64,lg=3,mem=load,vr=-,vw=rd) STR_Q(size=0,opc=2,bytes=16,dsz=128,lg=4,mem=store,vr=rd,vw=-) LDR_Q(size=0,opc=3,bytes=16,dsz=128,lg=4,mem=load,vr=-,vw=rd)
+
+# Unsigned scaled offset: imm = imm12 * access size.
+form {ACC}_UIMM
+  vary ACC @VACC
+  family LDST_VEC_SINGLE
+  enc $size:2 111 1 01 $opc:2 imm12:12 Rn:5 Rt:5
+  rd Rt
+  rn Rn
+  imm (uint64_t)imm12 << $lg
+  aux A64_AUX_LDST(0, A64_LS_MODE_OFFSET, 0, 0)
+  datasize $dsz
+  reads rn:sp
+  vreads $vr
+  vwrites $vw
+  mem $mem $bytes
+
+# Unscaled signed offset (LDUR/STUR).
+form {ACC}_UNSC
+  vary ACC @VACC
+  family LDST_VEC_SINGLE
+  enc $size:2 111 1 00 $opc:2 0 imm9:9 00 Rn:5 Rt:5
+  rd Rt
+  rn Rn
+  imm A64_SEXT(imm9, 9)
+  aux A64_AUX_LDST(0, A64_LS_MODE_OFFSET, 0, 0)
+  datasize $dsz
+  reads rn:sp
+  vreads $vr
+  vwrites $vw
+  mem $mem $bytes
+
+form {ACC}_PRE
+  vary ACC @VACC
+  family LDST_VEC_SINGLE
+  enc $size:2 111 1 00 $opc:2 0 imm9:9 11 Rn:5 Rt:5
+  rd Rt
+  rn Rn
+  imm A64_SEXT(imm9, 9)
+  aux A64_AUX_LDST(0, A64_LS_MODE_PRE, 0, 0)
+  datasize $dsz
+  reads rn:sp
+  writes rn:sp
+  vreads $vr
+  vwrites $vw
+  mem $mem $bytes
+
+form {ACC}_POST
+  vary ACC @VACC
+  family LDST_VEC_SINGLE
+  enc $size:2 111 1 00 $opc:2 0 imm9:9 01 Rn:5 Rt:5
+  rd Rt
+  rn Rn
+  imm A64_SEXT(imm9, 9)
+  aux A64_AUX_LDST(0, A64_LS_MODE_POST, 0, 0)
+  datasize $dsz
+  reads rn:sp
+  writes rn:sp
+  vreads $vr
+  vwrites $vw
+  mem $mem $bytes
+
+# Register offset: option bit 1 must be set (UXTW, LSL, SXTW, SXTX). S scales
+# the offset by the access size (by 16 for Q; a no-op for B).
+form {ACC}_REG
+  vary ACC @VACC
+  family LDST_VEC_SINGLE
+  enc $size:2 111 1 00 $opc:2 1 Rm:5 option:3 S:1 10 Rn:5 Rt:5
+  rd Rt
+  rn Rn
+  rm Rm
+  reject !(option & 2u)
+  aux A64_AUX_LDST(0, A64_LS_MODE_REGISTER, option, S)
+  datasize $dsz
+  reads rn:sp rm:zr
+  vreads $vr
+  vwrites $vw
+  mem $mem $bytes
+
+# Pairs: opc 0 S, 1 D, 2 Q (opc 3 is unallocated). imm7 is scaled by the
+# element size; ra carries Vt2. The non-temporal forms (LDNP/STNP, mode 0)
+# are not decoded, as for the general-purpose pairs.
+group VPAIR: STP_S(opc=0,l=0,bytes=4,dsz=32,scale=2,mem=store,vr=rd ra,vw=-) LDP_S(opc=0,l=1,bytes=4,dsz=32,scale=2,mem=load,vr=-,vw=rd ra) STP_D(opc=1,l=0,bytes=8,dsz=64,scale=3,mem=store,vr=rd ra,vw=-) LDP_D(opc=1,l=1,bytes=8,dsz=64,scale=3,mem=load,vr=-,vw=rd ra) STP_Q(opc=2,l=0,bytes=16,dsz=128,scale=4,mem=store,vr=rd ra,vw=-) LDP_Q(opc=2,l=1,bytes=16,dsz=128,scale=4,mem=load,vr=-,vw=rd ra)
+
+form {ACC}_{MODE}
+  vary ACC @VPAIR
+  vary MODE: OFF(m=2,mode=A64_LS_MODE_OFFSET,wb=-) PRE(m=3,mode=A64_LS_MODE_PRE,wb=rn:sp) POST(m=1,mode=A64_LS_MODE_POST,wb=rn:sp)
+  family LDST_VEC_PAIR
+  enc $opc:2 101 1 $m:3 $l imm7:7 Rt2:5 Rn:5 Rt:5
+  rd Rt
+  rn Rn
+  ra Rt2
+  imm A64_SEXT(imm7, 7) << $scale
+  aux A64_AUX_LDST(0, $mode, 0, 0)
+  datasize $dsz
+  reads rn:sp
+  writes $wb
+  vreads $vr
+  vwrites $vw
+  mem $mem $bytes pair
+
+# PC-relative literal loads: opc 0 S, 1 D, 2 Q (opc 3 is unallocated).
+form {OP}
+  vary OP: LDR_LIT_S(opc=0,bytes=4,dsz=32) LDR_LIT_D(opc=1,bytes=8,dsz=64) LDR_LIT_Q(opc=2,bytes=16,dsz=128)
+  family LDST_VEC_LITERAL
+  enc $opc:2 011 1 00 imm19:19 Rt:5
+  rd Rt
+  imm A64_SEXT(imm19, 19) << 2
+  aux A64_AUX_LDST(0, A64_LS_MODE_OFFSET, 0, 0)
+  datasize $dsz
+  vwrites rd
+  mem load $bytes
