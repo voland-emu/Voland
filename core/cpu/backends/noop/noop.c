@@ -8,6 +8,7 @@
 #include "cpu/backends/noop/noop.h"
 #include "common/assert.h"
 #include "common/log.h"
+#include "cpu/a64/fp.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -26,7 +27,8 @@ typedef struct NoopState
   /* The system registers HLE touches: the TLS block pointer the kernel sets
    * at bootstrap and on every context switch (section 12), and FPCR/FPSR
    * (part of a thread's context). Kept so the plumbing is observable; every
-   * other encoding reads 0. FPCR and FPSR are 32-bit (bits 63:32 RES0). */
+   * other encoding reads 0. FPCR and FPSR keep only their
+   * implemented bits (A64_FPCR_WRITE_MASK, A64_FPSR_WRITE_MASK in fp.h). */
   uint64_t tpidrro_el0;
   uint32_t fpcr;
   uint32_t fpsr;
@@ -141,8 +143,8 @@ static void noop_set_sys_reg(CPU_State *state, uint32_t reg, uint64_t value)
   switch (reg)
   {
   case CPU_SYSREG_TPIDRRO_EL0: s->tpidrro_el0 = value; break;
-  case CPU_SYSREG_FPCR: s->fpcr = (uint32_t)value; break;
-  case CPU_SYSREG_FPSR: s->fpsr = (uint32_t)value; break;
+  case CPU_SYSREG_FPCR: s->fpcr = (uint32_t)value & A64_FPCR_WRITE_MASK; break;
+  case CPU_SYSREG_FPSR: s->fpsr = (uint32_t)value & A64_FPSR_WRITE_MASK; break;
   default: break;
   }
 }

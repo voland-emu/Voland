@@ -18,8 +18,9 @@
  *
  * Scope. The generator derives words from whatever forms exist, then keeps
  * only the families this file models (form_is_modelled). Of FP/SIMD, the
- * SIMD&FP loads/stores and FMOV (FP-1) are modelled; FP arithmetic, SIMD and
- * the Crypto Extension are not decoded yet. A family that lands later stays
+ * SIMD&FP loads/stores and FMOV (FP-1) and scalar FP arithmetic (FP-2) are
+ * modelled; FP conversions, SIMD and the Crypto Extension are not decoded
+ * yet. A family that lands later stays
  * skipped, and is listed in the summary, until the state and comparison
  * below learn about it.
  *
@@ -27,8 +28,8 @@
  * instead of ignoring the output:
  *   - Voland models EL0 (a Horizon title); Unicorn starts at EL1. MRS and
  *     MSR are therefore limited to the registers both treat identically
- *     (NZCV, TPIDR_EL0, and TPIDRRO_EL0 for reads), and SYS to the cache
- *     maintenance an EL0 program may issue.
+ *     (NZCV, TPIDR_EL0, FPCR, FPSR, and TPIDRRO_EL0 for reads), and SYS to
+ *     the cache maintenance an EL0 program may issue.
  *   - WFE and WFI stop a Unicorn CPU until an event that never arrives.
  *   - A faulting access leaves memory architecturally unknown when it is a
  *     multi-part store, so memory is not compared after a fault; registers,
@@ -41,10 +42,14 @@
  *     the state a Horizon title runs in.
  *   - FPCR and FPSR are generated within the bits both sides store the same
  *     way (FPCR's A57 mode bits AHP, DN, FZ, RMode; FPSR's cumulative flags
- *     and QC). MSR FPCR/FPSR are not generated: QEMU keeps FPCR's trap-enable
- *     bits, which the Cortex-A57 implements as RAZ/WI, so a random MSR would
- *     compare two behaviours that both differ from the hardware. MRS FPCR
- *     and FPSR are generated.
+ *     and QC). After MSR FPCR/FPSR, QEMU keeps bits the Cortex-A57 does not
+ *     implement (FPCR's trap enables), so its side is compared through
+ *     A64_FPCR_WRITE_MASK and A64_FPSR_WRITE_MASK, the A57's bits.
+ *   - FPSR's cumulative exception bits are a documented divergence (DESIGN.md
+ *     section 9): QEMU sets them, Voland never does. They are compared only
+ *     after MSR FPSR; otherwise Voland must leave them as they were.
+ *   - V registers are seeded with FP edge values (gen_fp_low_half) so the
+ *     arithmetic meets NaNs, infinities, denormals and exact halfway sums.
  *   - Four Unicorn differences are tolerated, in results_match. A faulting
  *     DC ZVA leaves Unicorn's PC on the next instruction; Voland's PC is
  *     checked against the architecture (the DC ZVA itself). QEMU checks the
@@ -84,6 +89,7 @@
 #include "a64_harness.h"
 #include "cpu/a64/decode_support.h"
 #include "cpu/a64/decoder.h"
+#include "cpu/a64/fp.h"
 
 /* ------------------------------------------------------------------ */
 /* Constants.                                                          */
@@ -112,7 +118,7 @@
 #define VECTOR_MAX_REGS 6u              /* a64_vector_test.c limits */
 #define VECTOR_MAX_MEM 4u
 #define VECTOR_CHUNK_BYTES 8u
-#define VECTOR_MAX_VECS 2u
+#define VECTOR_MAX_VECS 3u
 
 /* SIMD&FP state. FPCR: AHP (26), DN (25), FZ (24), RMode (23:22), the mode
  * bits the Cortex-A57 implements. FPSR: QC (27) and the cumulative flags
@@ -230,6 +236,12 @@ static bool form_is_modelled(uint16_t op) {
     case A64_FAMILY_FP_MOV_IMM:
     case A64_FAMILY_FP_MOV_TO_GPR:
     case A64_FAMILY_FP_MOV_FROM_GPR:
+    case A64_FAMILY_FP_ARITH1:
+    case A64_FAMILY_FP_ARITH2:
+    case A64_FAMILY_FP_FMA:
+    case A64_FAMILY_FP_CMP:
+    case A64_FAMILY_FP_CCMP:
+    case A64_FAMILY_FP_CSEL:
       return true;
     case A64_FAMILY_WAIT:
       /* YIELD is a hint; WFE and WFI halt a Unicorn CPU with no wake-up. */
@@ -244,7 +256,8 @@ static bool form_is_modelled(uint16_t op) {
 /* The system registers and cache operations both sides treat the same way. */
 static const uint32_t MRS_REGISTERS[] = {CPU_SYSREG_NZCV, CPU_SYSREG_TPIDR_EL0,
                                          CPU_SYSREG_TPIDRRO_EL0, CPU_SYSREG_FPCR, CPU_SYSREG_FPSR};
-static const uint32_t MSR_REGISTERS[] = {CPU_SYSREG_NZCV, CPU_SYSREG_TPIDR_EL0};
+static const uint32_t MSR_REGISTERS[] = {CPU_SYSREG_NZCV, CPU_SYSREG_TPIDR_EL0, CPU_SYSREG_FPCR,
+                                         CPU_SYSREG_FPSR};
 static const uint32_t SYS_OPERANDS[] = {
     A64_SYS_OPERAND_PACK(3u, 7u, 4u, 1u),   /* DC ZVA   */
     A64_SYS_OPERAND_PACK(3u, 7u, 10u, 1u),  /* DC CVAC  */
@@ -359,6 +372,53 @@ static uint64_t gen_register_value(Rng *r) {
   }
 }
 
+/* FP operands: zeros, infinities, NaNs of both kinds, denormals, the
+ * extremes, values around 1, and numbers built from a random fraction with a
+ * small exponent spread (so sums cancel and products neither overflow nor
+ * underflow). Used as a binary64 value or as two binary32 values. */
+#define FP_SHORT_FRACTION 0x7u
+
+static uint32_t gen_fp32(Rng *r) {
+  static const uint32_t special[] = {
+      0x00000000u, 0x80000000u, 0x7F800000u, 0xFF800000u, 0x7FC00000u, 0xFFC00001u, 0x7F800001u,
+      0xFFA00000u, 0x00000001u, 0x807FFFFFu, 0x00800000u, 0x7F7FFFFFu, 0xFF7FFFFFu, 0x3F800000u,
+      0xBF800000u, 0x3F7FFFFFu, 0x3F800001u, 0x40000000u, 0x00400000u};
+  const uint32_t sign = (uint32_t)rng_below(r, 2) << 31;
+  switch (rng_below(r, 5)) {
+    case 0: return special[rng_below(r, ARRAY_COUNT(special))];
+    case 1: return sign | ((uint32_t)(0x7Cu + rng_below(r, 8)) << 23) | ((uint32_t)rng_next(r) & 0x7FFFFFu);
+    case 3: /* few low fraction bits: sums of these round exactly halfway */
+      return sign | ((uint32_t)(0x7Cu + rng_below(r, 8)) << 23) | ((uint32_t)rng_next(r) & FP_SHORT_FRACTION);
+    case 2: return sign | ((uint32_t)rng_next(r) & 0x7FFFFFu); /* denormal */
+    default: return (uint32_t)rng_next(r);
+  }
+}
+
+static uint64_t gen_fp64(Rng *r) {
+  static const uint64_t special[] = {
+      0x0000000000000000ull, 0x8000000000000000ull, 0x7FF0000000000000ull, 0xFFF0000000000000ull,
+      0x7FF8000000000000ull, 0xFFF8000000000001ull, 0x7FF0000000000001ull, 0xFFF4000000000000ull,
+      0x0000000000000001ull, 0x800FFFFFFFFFFFFFull, 0x0010000000000000ull, 0x7FEFFFFFFFFFFFFFull,
+      0xFFEFFFFFFFFFFFFFull, 0x3FF0000000000000ull, 0xBFF0000000000000ull, 0x3FEFFFFFFFFFFFFFull,
+      0x3FF0000000000001ull, 0x4000000000000000ull, 0x0008000000000000ull};
+  const uint64_t sign = (uint64_t)rng_below(r, 2) << 63;
+  switch (rng_below(r, 5)) {
+    case 0: return special[rng_below(r, ARRAY_COUNT(special))];
+    case 1: return sign | ((0x3FCull + rng_below(r, 8)) << 52) | (rng_next(r) & 0xFFFFFFFFFFFFFull);
+    case 3: return sign | ((0x3FCull + rng_below(r, 8)) << 52) | (rng_next(r) & FP_SHORT_FRACTION);
+    case 2: return sign | (rng_next(r) & 0xFFFFFFFFFFFFFull); /* denormal */
+    default: return rng_next(r);
+  }
+}
+
+static uint64_t gen_fp_low_half(Rng *r) {
+  switch (rng_below(r, 3)) {
+    case 0: return gen_fp64(r);
+    case 1: return ((uint64_t)gen_fp32(r) << 32) | gen_fp32(r);
+    default: return rng_next(r);
+  }
+}
+
 static void gen_state(Rng *r, Fuzz_State *s, uint32_t word) {
   for (uint32_t i = 0; i < GPR_COUNT; i++) s->x[i] = gen_register_value(r);
   s->sp = rng_below(r, 10) ? (data_pointer(r) & ~(uint64_t)0xF) : gen_register_value(r);
@@ -366,9 +426,10 @@ static void gen_state(Rng *r, Fuzz_State *s, uint32_t word) {
   s->tpidr_el0 = rng_next(r);
   s->tpidrro_el0 = rng_next(r);
   /* V registers: random, or with one half zero, so both a value that
-   * survives in the upper half and one that must be cleared are seen. */
+   * survives in the upper half and one that must be cleared are seen. The
+   * low half is often an FP edge value, for the arithmetic. */
   for (uint32_t i = 0; i < VEC_COUNT; i++) {
-    const uint64_t lo = rng_next(r);
+    const uint64_t lo = gen_fp_low_half(r);
     const uint64_t hi = rng_below(r, 4) ? rng_next(r) : 0;
     memcpy(s->v[i], &lo, sizeof(lo));
     memcpy(s->v[i] + sizeof(lo), &hi, sizeof(hi));
@@ -817,8 +878,14 @@ static bool vec_is_unknown_after_fault(uint32_t word, const Fuzz_Result *voland,
   return index == insn.rd || ((info->vec_writes & A64_VEC_RA) != 0 && index == insn.ra);
 }
 
-static bool results_match(uint32_t word, const Fuzz_Result *voland, const Fuzz_Result *unicorn,
-                          char *detail) {
+static bool writes_fpsr(uint32_t word) {
+  A64_Insn insn;
+  return a64_decode(word, &insn) && a64_op_info(insn.op)->family == A64_FAMILY_SYSREG_WRITE &&
+         insn.imm == CPU_SYSREG_FPSR;
+}
+
+static bool results_match(uint32_t word, uint32_t pre_fpsr, const Fuzz_Result *voland,
+                          const Fuzz_Result *unicorn, char *detail) {
   if (is_known_exclusive_difference(word, voland, unicorn)) return true;
   if (voland->exit != unicorn->exit) {
     detail_printf(detail, "exit: voland %s, unicorn %s", exit_name(voland->exit),
@@ -872,9 +939,22 @@ static bool results_match(uint32_t word, const Fuzz_Result *voland, const Fuzz_R
       return false;
     }
   }
-  if (voland->state.fpcr != unicorn->state.fpcr || voland->state.fpsr != unicorn->state.fpsr) {
+  /* FPSR's cumulative exception bits are a documented divergence: QEMU sets
+   * them, Voland never does (DESIGN.md section 9), so they are compared only
+   * after MSR FPSR, and are otherwise required to keep their old value. FPCR
+   * and FPSR bits the A57 does not implement read as zero on Voland; QEMU
+   * keeps some of them (fp.h, A64_FPCR_WRITE_MASK). */
+  const uint32_t ignored = writes_fpsr(word) ? 0u : A64_FPSR_CUMULATIVE_MASK;
+  const uint32_t want_fpcr = unicorn->state.fpcr & A64_FPCR_WRITE_MASK;
+  const uint32_t want_fpsr = unicorn->state.fpsr & A64_FPSR_WRITE_MASK & ~ignored;
+  const uint32_t got_fpsr = voland->state.fpsr & ~ignored;
+  if (voland->state.fpcr != want_fpcr || got_fpsr != want_fpsr) {
     detail_printf(detail, "fpcr/fpsr: got 0x%x/0x%x, want 0x%x/0x%x", voland->state.fpcr,
                   voland->state.fpsr, unicorn->state.fpcr, unicorn->state.fpsr);
+    return false;
+  }
+  if ((voland->state.fpsr & ignored) != (pre_fpsr & ignored)) {
+    detail_printf(detail, "fpsr cumulative bits changed: 0x%x -> 0x%x", pre_fpsr, voland->state.fpsr);
     return false;
   }
   if (voland->exit == EXIT_FAULT) return true; /* memory is unspecified after an abort */
@@ -906,7 +986,7 @@ typedef struct Sides {
 static bool run_and_compare(Sides *sides, const Fuzz_State *pre, char *detail) {
   voland_run(&sides->voland, pre, &sides->voland_result);
   unicorn_run(&sides->unicorn, pre, &sides->unicorn_result);
-  return results_match(sides->word, &sides->voland_result, &sides->unicorn_result, detail);
+  return results_match(sides->word, pre->fpsr, &sides->voland_result, &sides->unicorn_result, detail);
 }
 
 /* ------------------------------------------------------------------ */
