@@ -40,9 +40,8 @@
  *   - a core outside the process's cores (the scheduler's core mask):
  *     HLE_RESULT_INVALID_CORE_ID;
  *   - SetThreadCoreMask: core -2 means the process's default core with a
- *     mask of that core alone; -3 keeps the thread's preferred core (the
- *     mask's highest core if the new mask leaves it out); -1 ("don't
- *     care") has no equivalent in the scheduler, which always needs a
+ *     mask of that core alone; -3 keeps the thread's preferred core,
+ *     which the new mask must still hold; -1 ("don't care") has no equivalent in the scheduler, which always needs a
  *     preferred core, and takes the mask's lowest core. Any other
  *     negative core is HLE_RESULT_INVALID_CORE_ID; an empty mask, or a
  *     core outside its mask, HLE_RESULT_INVALID_COMBINATION;

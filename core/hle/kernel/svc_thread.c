@@ -77,12 +77,6 @@ static uint32_t lowest_core(uint64_t mask) {
   return core;
 }
 
-static uint32_t highest_core(uint64_t mask) {
-  uint32_t core = THREAD_CORE_COUNT - 1;
-  while (((mask >> core) & 1u) == 0) core--;
-  return core;
-}
-
 static bool pool_has_free_slot(Thread_Pool *pool) {
   for (uint32_t slot = 0; slot < THREAD_POOL_CAPACITY; slot++) {
     if (!thread_pool_get(pool, slot)) return true;
@@ -282,7 +276,10 @@ void hle_svc_set_thread_core_mask(HLE_Context *context, CPU_State *cpu_state) {
       core = (int32_t)lowest_core(mask);
     } else if (core == SVC_CORE_NO_UPDATE) {
       core = (int32_t)thread->preferred_core;
-      if ((mask & ((uint64_t)1 << core)) == 0) core = (int32_t)highest_core(mask);
+      if ((mask & ((uint64_t)1 << core)) == 0) {
+        regs->x[0] = HLE_RESULT_INVALID_COMBINATION;
+        return;
+      }
     } else {
       regs->x[0] = HLE_RESULT_INVALID_CORE_ID;
       return;

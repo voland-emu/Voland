@@ -310,9 +310,9 @@ static void test_core_mask(Test_Env *env) {
   /* -3 keeps the preferred core while the mask still holds it... */
   CHECK(set_core_mask(env, handle, SVC_CORE_NO_UPDATE, 0x3) == 0);
   CHECK(t->preferred_core == 1 && t->affinity_mask == 0x3);
-  /* ...else takes the mask's highest core. */
-  CHECK(set_core_mask(env, handle, SVC_CORE_NO_UPDATE, 0x5) == 0);
-  CHECK(t->preferred_core == 2 && t->affinity_mask == 0x5);
+  /* ...else fails and changes nothing. */
+  CHECK(set_core_mask(env, handle, SVC_CORE_NO_UPDATE, 0x5) == EXPECT_INVALID_COMBINATION);
+  CHECK(t->preferred_core == 1 && t->affinity_mask == 0x3);
   /* -1: the mask's lowest core. */
   CHECK(set_core_mask(env, handle, SVC_CORE_DONT_CARE, 0x6) == 0);
   CHECK(t->preferred_core == 1 && t->affinity_mask == 0x6);
