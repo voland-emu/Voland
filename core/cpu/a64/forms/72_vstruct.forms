@@ -1,0 +1,331 @@
+# Advanced SIMD structure loads and stores (SIMD-3, DESIGN.md section 25):
+# LD1-LD4 and ST1-ST4 (multiple structures and single structure, to or from
+# one lane) and LD1R-LD4R (load and replicate). Arm ARM: "Advanced SIMD
+# load/store multiple structures" and "... single structure", Armv8.0.
+#
+# Record layout: rd = Vt, the first register of the list (A64_VEC_LIST:
+# mem_count registers from Vt, wrapping from V31 to V0), rn = Rn (31 = SP),
+# rm = Rm (post-index by register), imm = the post-index immediate, which
+# the architecture fixes at the transfer size; aux = A64_AUX_VSTRUCT (lane
+# size, mode, structure elements, lane index).
+#
+# Three addressing modes each: [Xn|SP]; [Xn|SP], #size (Rm = 31); and
+# [Xn|SP], Xm. mem_bytes * mem_count is the whole transfer: mem_bytes is
+# the register width for multiple structures and the lane size for the
+# single-structure and replicate forms, which therefore have one form per
+# lane size.
+#
+# Behaviour (interpreter.c): the whole transfer is one access, so a fault
+# changes no register, base or memory (WASM_JIT.md J7); no alignment is
+# required. A lane load keeps the other lanes of each register (so it reads
+# the list); a multiple-structure or replicate load with Q = 0 zeros bits
+# 127:64.
+
+group VSQ: D(q=0,dsz=64,bytes=8) Q(q=1,dsz=128,bytes=16)
+group VSLM: LD(l=1,mem=load,vr=-,vw=rd+) ST(l=0,mem=store,vr=rd+,vw=-)
+
+# ---- Multiple structures ----------------------------------------------------
+# 0 Q 0011000 L 0 00000 opcode size Rn Rt (no offset), 0 Q 0011001 L 0 Rm
+# opcode size Rn Rt (post-index). opcode: 0000 LD4, 0010 LD1 (4 registers),
+# 0100 LD3, 0110 LD1 (3), 0111 LD1 (1), 1000 LD2, 1010 LD1 (2); the others
+# are unallocated. LD2-LD4 and ST2-ST4 have no .1D (size 3 with Q = 0).
+group VSMUL: 4(op=0,regs=4,sel=4,nod=1) 1X4(op=2,regs=4,sel=1,nod=0) 3(op=4,regs=3,sel=3,nod=1) 1X3(op=6,regs=3,sel=1,nod=0) 1X1(op=7,regs=1,sel=1,nod=0) 2(op=8,regs=2,sel=2,nod=1) 1X2(op=10,regs=2,sel=1,nod=0)
+
+form {L}{S}_{Q}
+  vary L @VSLM
+  vary S @VSMUL
+  vary Q @VSQ
+  family VEC_LDST_MULTI
+  enc 0 $q 001100 0 $l 0 00000 $op:4 size:2 Rn:5 Rt:5
+  rd Rt
+  rn Rn
+  reads rn:sp
+  aux A64_AUX_VSTRUCT(size, A64_VSTRUCT_MODE_NONE, $sel, 0)
+  reject $nod && size == 3 && !$q
+  datasize $dsz
+  vreads $vr
+  vwrites $vw
+  mem $mem $bytes count $regs
+
+form {L}{S}_{Q}_POST
+  vary L @VSLM
+  vary S @VSMUL
+  vary Q @VSQ
+  family VEC_LDST_MULTI
+  enc 0 $q 001100 1 $l 0 11111 $op:4 size:2 Rn:5 Rt:5
+  rd Rt
+  rn Rn
+  reads rn:sp
+  writes rn:sp
+  imm $regs * $bytes
+  aux A64_AUX_VSTRUCT(size, A64_VSTRUCT_MODE_POST_IMM, $sel, 0)
+  reject $nod && size == 3 && !$q
+  datasize $dsz
+  vreads $vr
+  vwrites $vw
+  mem $mem $bytes count $regs
+
+form {L}{S}_{Q}_POSTREG
+  vary L @VSLM
+  vary S @VSMUL
+  vary Q @VSQ
+  family VEC_LDST_MULTI
+  enc 0 $q 001100 1 $l 0 Rm:5 $op:4 size:2 Rn:5 Rt:5
+  rd Rt
+  rn Rn
+  rm Rm
+  reads rn:sp rm
+  writes rn:sp
+  aux A64_AUX_VSTRUCT(size, A64_VSTRUCT_MODE_POST_REG, $sel, 0)
+  reject $nod && size == 3 && !$q
+  datasize $dsz
+  vreads $vr
+  vwrites $vw
+  mem $mem $bytes count $regs
+
+# ---- Single structure, one lane ------------------------------------------
+# 0 Q 0011010 L R 00000 opcode S size Rn Rt (no offset), 0 Q 0011011 L R Rm
+# opcode S size Rn Rt (post-index). opcode<2:1> is the lane size (00 B,
+# 01 H, 10 S or D) and opcode<0>:R + 1 the structure elements. The lane
+# index is Q:S:size for B, Q:S:size<1> for H (size<0> = 1 is unallocated),
+# Q:S for S (size 00) and Q for D (size 01, S = 0); the other S/size values
+# match no form. Rt..Rt+n-1 are all read: a load changes one lane of each.
+group VSLL: LD(l=1,mem=load,vw=rd+) ST(l=0,mem=store,vw=-)
+group VSN: 1(o0=0,r=0,n=1) 2(o0=0,r=1,n=2) 3(o0=1,r=0,n=3) 4(o0=1,r=1,n=4)
+
+form {L}{N}_B_LANE
+  vary L @VSLL
+  vary N @VSN
+  family VEC_LDST_LANE
+  enc 0 Q:1 001101 0 $l $r 00000 00 $o0 S:1 size:2 Rn:5 Rt:5
+  rd Rt
+  rn Rn
+  reads rn:sp
+  aux A64_AUX_VSTRUCT(0, A64_VSTRUCT_MODE_NONE, $n, (Q << 3) | (S << 2) | size)
+  datasize 8
+  vreads rd+
+  vwrites $vw
+  mem $mem 1 count $n
+
+form {L}{N}_B_LANE_POST
+  vary L @VSLL
+  vary N @VSN
+  family VEC_LDST_LANE
+  enc 0 Q:1 001101 1 $l $r 11111 00 $o0 S:1 size:2 Rn:5 Rt:5
+  rd Rt
+  rn Rn
+  reads rn:sp
+  writes rn:sp
+  imm $n * 1
+  aux A64_AUX_VSTRUCT(0, A64_VSTRUCT_MODE_POST_IMM, $n, (Q << 3) | (S << 2) | size)
+  datasize 8
+  vreads rd+
+  vwrites $vw
+  mem $mem 1 count $n
+
+form {L}{N}_B_LANE_POSTREG
+  vary L @VSLL
+  vary N @VSN
+  family VEC_LDST_LANE
+  enc 0 Q:1 001101 1 $l $r Rm:5 00 $o0 S:1 size:2 Rn:5 Rt:5
+  rd Rt
+  rn Rn
+  rm Rm
+  reads rn:sp rm
+  writes rn:sp
+  aux A64_AUX_VSTRUCT(0, A64_VSTRUCT_MODE_POST_REG, $n, (Q << 3) | (S << 2) | size)
+  datasize 8
+  vreads rd+
+  vwrites $vw
+  mem $mem 1 count $n
+
+form {L}{N}_H_LANE
+  vary L @VSLL
+  vary N @VSN
+  family VEC_LDST_LANE
+  enc 0 Q:1 001101 0 $l $r 00000 01 $o0 S:1 size1:1 0 Rn:5 Rt:5
+  rd Rt
+  rn Rn
+  reads rn:sp
+  aux A64_AUX_VSTRUCT(1, A64_VSTRUCT_MODE_NONE, $n, (Q << 2) | (S << 1) | size1)
+  datasize 16
+  vreads rd+
+  vwrites $vw
+  mem $mem 2 count $n
+
+form {L}{N}_H_LANE_POST
+  vary L @VSLL
+  vary N @VSN
+  family VEC_LDST_LANE
+  enc 0 Q:1 001101 1 $l $r 11111 01 $o0 S:1 size1:1 0 Rn:5 Rt:5
+  rd Rt
+  rn Rn
+  reads rn:sp
+  writes rn:sp
+  imm $n * 2
+  aux A64_AUX_VSTRUCT(1, A64_VSTRUCT_MODE_POST_IMM, $n, (Q << 2) | (S << 1) | size1)
+  datasize 16
+  vreads rd+
+  vwrites $vw
+  mem $mem 2 count $n
+
+form {L}{N}_H_LANE_POSTREG
+  vary L @VSLL
+  vary N @VSN
+  family VEC_LDST_LANE
+  enc 0 Q:1 001101 1 $l $r Rm:5 01 $o0 S:1 size1:1 0 Rn:5 Rt:5
+  rd Rt
+  rn Rn
+  rm Rm
+  reads rn:sp rm
+  writes rn:sp
+  aux A64_AUX_VSTRUCT(1, A64_VSTRUCT_MODE_POST_REG, $n, (Q << 2) | (S << 1) | size1)
+  datasize 16
+  vreads rd+
+  vwrites $vw
+  mem $mem 2 count $n
+
+form {L}{N}_S_LANE
+  vary L @VSLL
+  vary N @VSN
+  family VEC_LDST_LANE
+  enc 0 Q:1 001101 0 $l $r 00000 10 $o0 S:1 00 Rn:5 Rt:5
+  rd Rt
+  rn Rn
+  reads rn:sp
+  aux A64_AUX_VSTRUCT(2, A64_VSTRUCT_MODE_NONE, $n, (Q << 1) | S)
+  datasize 32
+  vreads rd+
+  vwrites $vw
+  mem $mem 4 count $n
+
+form {L}{N}_S_LANE_POST
+  vary L @VSLL
+  vary N @VSN
+  family VEC_LDST_LANE
+  enc 0 Q:1 001101 1 $l $r 11111 10 $o0 S:1 00 Rn:5 Rt:5
+  rd Rt
+  rn Rn
+  reads rn:sp
+  writes rn:sp
+  imm $n * 4
+  aux A64_AUX_VSTRUCT(2, A64_VSTRUCT_MODE_POST_IMM, $n, (Q << 1) | S)
+  datasize 32
+  vreads rd+
+  vwrites $vw
+  mem $mem 4 count $n
+
+form {L}{N}_S_LANE_POSTREG
+  vary L @VSLL
+  vary N @VSN
+  family VEC_LDST_LANE
+  enc 0 Q:1 001101 1 $l $r Rm:5 10 $o0 S:1 00 Rn:5 Rt:5
+  rd Rt
+  rn Rn
+  rm Rm
+  reads rn:sp rm
+  writes rn:sp
+  aux A64_AUX_VSTRUCT(2, A64_VSTRUCT_MODE_POST_REG, $n, (Q << 1) | S)
+  datasize 32
+  vreads rd+
+  vwrites $vw
+  mem $mem 4 count $n
+
+form {L}{N}_D_LANE
+  vary L @VSLL
+  vary N @VSN
+  family VEC_LDST_LANE
+  enc 0 Q:1 001101 0 $l $r 00000 10 $o0 0 01 Rn:5 Rt:5
+  rd Rt
+  rn Rn
+  reads rn:sp
+  aux A64_AUX_VSTRUCT(3, A64_VSTRUCT_MODE_NONE, $n, Q)
+  datasize 64
+  vreads rd+
+  vwrites $vw
+  mem $mem 8 count $n
+
+form {L}{N}_D_LANE_POST
+  vary L @VSLL
+  vary N @VSN
+  family VEC_LDST_LANE
+  enc 0 Q:1 001101 1 $l $r 11111 10 $o0 0 01 Rn:5 Rt:5
+  rd Rt
+  rn Rn
+  reads rn:sp
+  writes rn:sp
+  imm $n * 8
+  aux A64_AUX_VSTRUCT(3, A64_VSTRUCT_MODE_POST_IMM, $n, Q)
+  datasize 64
+  vreads rd+
+  vwrites $vw
+  mem $mem 8 count $n
+
+form {L}{N}_D_LANE_POSTREG
+  vary L @VSLL
+  vary N @VSN
+  family VEC_LDST_LANE
+  enc 0 Q:1 001101 1 $l $r Rm:5 10 $o0 0 01 Rn:5 Rt:5
+  rd Rt
+  rn Rn
+  rm Rm
+  reads rn:sp rm
+  writes rn:sp
+  aux A64_AUX_VSTRUCT(3, A64_VSTRUCT_MODE_POST_REG, $n, Q)
+  datasize 64
+  vreads rd+
+  vwrites $vw
+  mem $mem 8 count $n
+
+# ---- Load and replicate ---------------------------------------------------
+# 0 Q 0011010 1 R 00000 11 o0 0 size Rn Rt (no offset), 0 Q 0011011 1 R Rm
+# 11 o0 0 size Rn Rt (post-index): LD1R (o0:R = 00), LD2R (01), LD3R (10),
+# LD4R (11). Every size is allocated, .1D included. S = 1 and the store
+# encodings (L = 0) are unallocated.
+group VSRE: B(sz=0,nbytes=1) H(sz=1,nbytes=2) S(sz=2,nbytes=4) D(sz=3,nbytes=8)
+
+form LD{N}R_{E}_{Q}
+  vary N @VSN
+  vary E @VSRE
+  vary Q @VSQ
+  family VEC_LD_REPL
+  enc 0 $q 001101 0 1 $r 00000 11 $o0 0 $sz:2 Rn:5 Rt:5
+  rd Rt
+  rn Rn
+  reads rn:sp
+  aux A64_AUX_VSTRUCT($sz, A64_VSTRUCT_MODE_NONE, $n, 0)
+  datasize $dsz
+  vwrites rd+
+  mem load $nbytes count $n
+
+form LD{N}R_{E}_{Q}_POST
+  vary N @VSN
+  vary E @VSRE
+  vary Q @VSQ
+  family VEC_LD_REPL
+  enc 0 $q 001101 1 1 $r 11111 11 $o0 0 $sz:2 Rn:5 Rt:5
+  rd Rt
+  rn Rn
+  reads rn:sp
+  writes rn:sp
+  imm $n * $nbytes
+  aux A64_AUX_VSTRUCT($sz, A64_VSTRUCT_MODE_POST_IMM, $n, 0)
+  datasize $dsz
+  vwrites rd+
+  mem load $nbytes count $n
+
+form LD{N}R_{E}_{Q}_POSTREG
+  vary N @VSN
+  vary E @VSRE
+  vary Q @VSQ
+  family VEC_LD_REPL
+  enc 0 $q 001101 1 1 $r Rm:5 11 $o0 0 $sz:2 Rn:5 Rt:5
+  rd Rt
+  rn Rn
+  rm Rm
+  reads rn:sp rm
+  writes rn:sp
+  aux A64_AUX_VSTRUCT($sz, A64_VSTRUCT_MODE_POST_REG, $n, 0)
+  datasize $dsz
+  vwrites rd+
+  mem load $nbytes count $n

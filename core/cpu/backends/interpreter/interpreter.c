@@ -1825,6 +1825,112 @@ static Outcome exec_vec_fp_elem(InterpreterState *s, const A64_Insn *insn, const
   return retire_sequential(s);
 }
 
+/* ---- Advanced SIMD structure loads and stores (SIMD-3) ---- */
+
+/* The list is mem_count registers from Vt, wrapping from V31 to V0. The
+ * whole transfer (at most four Q registers) is one guest access, so a fault
+ * changes no register, base or memory (WASM_JIT.md J7); the base is written
+ * back only after it succeeds. */
+#define VSTRUCT_MAX_REGS 4u
+#define VSTRUCT_MAX_BYTES (VSTRUCT_MAX_REGS * VEC_BYTES)
+
+static inline uint32_t vstruct_reg(const A64_Insn *insn, uint32_t i) {
+  return (insn->rd + i) % CPU_VECTOR_REGISTER_COUNT;
+}
+
+static inline uint32_t vstruct_mode(uint16_t aux) {
+  return (aux >> A64_AUX_VSTRUCT_MODE_POS) & A64_AUX_VSTRUCT_MODE_MASK;
+}
+
+/* Post-index: by the immediate (the transfer size) or by Xm. */
+static void vstruct_writeback(InterpreterState *s, const A64_Insn *insn, uint64_t base) {
+  switch (vstruct_mode(insn->aux)) {
+    case A64_VSTRUCT_MODE_POST_IMM: write_gpr(s, insn->rn, true, base + insn->imm); break;
+    case A64_VSTRUCT_MODE_POST_REG: write_gpr(s, insn->rn, true, base + read_gpr(s, insn->rm, false)); break;
+    default: break;
+  }
+}
+
+/* Multiple structures. Memory holds the structures one after another; with
+ * selem elements per structure, element e of register r + s is at
+ * ((r * lanes + e) * selem + s) * esize, which for LD1 (selem 1) is each
+ * register's bytes in turn and for LDn (one repeat) interleaves the n
+ * registers lane by lane. A load replaces whole registers: with Q = 0 bits
+ * 127:64 are zeroed. */
+static Outcome exec_vec_ldst_multi(InterpreterState *s, const A64_Insn *insn, const A64_Op_Info *info) {
+  const uint32_t esize = 1u << (insn->aux & A64_AUX_VSTRUCT_SIZE_MASK);
+  const uint32_t selem = (insn->aux >> A64_AUX_VSTRUCT_SELEM_POS) & A64_AUX_VSTRUCT_SELEM_MASK;
+  const uint32_t regs = info->mem_count, reg_bytes = info->mem_bytes, total = regs * reg_bytes;
+  const uint32_t lanes = reg_bytes / esize, repeats = regs / selem;
+  SWITCH_ASSERT(regs <= VSTRUCT_MAX_REGS && selem >= 1u && regs % selem == 0, "vec_ldst_multi: list");
+  const uint64_t base = read_gpr(s, insn->rn, true);
+  uint8_t memory[VSTRUCT_MAX_BYTES];
+  uint8_t r[VSTRUCT_MAX_REGS][VEC_BYTES] = {{0}};
+  const bool load = info->mem_kind == A64_MEM_LOAD;
+  if (load) {
+    if (!guest_read(s, base, memory, total)) return OUTCOME_FAULT;
+  } else {
+    for (uint32_t i = 0; i < regs; i++) memcpy(r[i], s->v[vstruct_reg(insn, i)], VEC_BYTES);
+  }
+  uint32_t offset = 0;
+  for (uint32_t rep = 0; rep < repeats; rep++) {
+    for (uint32_t e = 0; e < lanes; e++) {
+      for (uint32_t k = 0; k < selem; k++, offset += esize) {
+        uint8_t *lane = r[rep + k] + e * esize;
+        if (load) {
+          memcpy(lane, memory + offset, esize);
+        } else {
+          memcpy(memory + offset, lane, esize);
+        }
+      }
+    }
+  }
+  if (load) {
+    for (uint32_t i = 0; i < regs; i++) memcpy(s->v[vstruct_reg(insn, i)], r[i], VEC_BYTES);
+  } else if (!guest_write(s, base, memory, total)) {
+    return OUTCOME_FAULT;
+  }
+  vstruct_writeback(s, insn, base);
+  return retire_sequential(s);
+}
+
+/* Single structure: element k of the structure is lane `index` of register
+ * Vt + k. A load leaves every other lane, and both halves, as they were. */
+static Outcome exec_vec_ldst_lane(InterpreterState *s, const A64_Insn *insn, const A64_Op_Info *info) {
+  const uint32_t n = info->mem_count, esize = info->mem_bytes, total = n * esize;
+  const uint32_t index = (insn->aux >> A64_AUX_VSTRUCT_INDEX_POS) & A64_AUX_VSTRUCT_INDEX_MASK;
+  SWITCH_ASSERT(n <= VSTRUCT_MAX_REGS && (index + 1u) * esize <= VEC_BYTES, "vec_ldst_lane: lane");
+  const uint64_t base = read_gpr(s, insn->rn, true);
+  uint8_t memory[VSTRUCT_MAX_REGS * VEC_HALF_BYTES];
+  if (info->mem_kind == A64_MEM_LOAD) {
+    if (!guest_read(s, base, memory, total)) return OUTCOME_FAULT;
+    for (uint32_t k = 0; k < n; k++) memcpy(s->v[vstruct_reg(insn, k)] + index * esize, memory + k * esize, esize);
+  } else {
+    for (uint32_t k = 0; k < n; k++) memcpy(memory + k * esize, s->v[vstruct_reg(insn, k)] + index * esize, esize);
+    if (!guest_write(s, base, memory, total)) return OUTCOME_FAULT;
+  }
+  vstruct_writeback(s, insn, base);
+  return retire_sequential(s);
+}
+
+/* Load and replicate: element k fills every lane of Vt + k; with Q = 0
+ * (datasize 64) bits 127:64 are zeroed. */
+static Outcome exec_vec_ld_repl(InterpreterState *s, const A64_Insn *insn, const A64_Op_Info *info) {
+  const uint32_t n = info->mem_count, esize = info->mem_bytes, total = n * esize;
+  const uint32_t bytes = info->datasize / BITS_PER_BYTE;
+  SWITCH_ASSERT(n <= VSTRUCT_MAX_REGS && bytes <= VEC_BYTES, "vec_ld_repl: list");
+  const uint64_t base = read_gpr(s, insn->rn, true);
+  uint8_t memory[VSTRUCT_MAX_REGS * VEC_HALF_BYTES];
+  if (!guest_read(s, base, memory, total)) return OUTCOME_FAULT;
+  for (uint32_t k = 0; k < n; k++) {
+    uint8_t r[VEC_BYTES] = {0};
+    for (uint32_t offset = 0; offset < bytes; offset += esize) memcpy(r + offset, memory + k * esize, esize);
+    memcpy(s->v[vstruct_reg(insn, k)], r, VEC_BYTES);
+  }
+  vstruct_writeback(s, insn, base);
+  return retire_sequential(s);
+}
+
 /* ---- System ---- */
 
 static bool sysreg_read(const InterpreterState *s, uint32_t encoding, uint64_t *value) {
@@ -1972,6 +2078,9 @@ static Outcome execute_one(InterpreterState *s) {
     case A64_FAMILY_VEC_FP_CVT_PREC: return exec_vec_fp_cvt_prec(s, &insn, info);
     case A64_FAMILY_VEC_FP_REDUCE: return exec_vec_fp_reduce(s, &insn, info);
     case A64_FAMILY_VEC_FP_ELEM: return exec_vec_fp_elem(s, &insn, info);
+    case A64_FAMILY_VEC_LDST_MULTI: return exec_vec_ldst_multi(s, &insn, info);
+    case A64_FAMILY_VEC_LDST_LANE: return exec_vec_ldst_lane(s, &insn, info);
+    case A64_FAMILY_VEC_LD_REPL: return exec_vec_ld_repl(s, &insn, info);
 
     case A64_FAMILY_SYSREG_READ: return exec_sysreg_read(s, &insn, word);
     case A64_FAMILY_SYSREG_WRITE: return exec_sysreg_write(s, &insn, word);
