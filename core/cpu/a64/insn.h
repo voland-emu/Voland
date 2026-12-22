@@ -312,6 +312,32 @@ typedef struct A64_Op_Info {
   ((uint32_t)(nzcv) | ((uint32_t)(cond) << A64_AUX_CMP_COND_POS) | \
    ((uint32_t)(signal) << A64_AUX_FCCMP_SIGNAL_POS))
 
+/* Scalar FP conversions and rounding to integral (FP-3). datasize is the FP
+ * width: the destination for FP_CVT_PREC and FP_FROM_INT, the source for
+ * FP_TO_INT, both for FP_ROUND_INT. Rounding fields hold A64_FP_RMODE_*,
+ * A64_FP_ROUND_TIES_AWAY (cpu/a64/fp.h) or A64_FP_ROUND_FPCR.
+ *   FP_CVT_PREC  [6:0] source width in bits (16, 32 or 64)
+ *   FP_ROUND_INT [2:0] rounding, [3] exact: inexact results raise IXC (FRINTX)
+ *   FP_TO_INT    [2:0] rounding (never FPCR), [3] unsigned, [4] 64-bit
+ *                integer register, [11:5] fraction bits (0 to 64)
+ *   FP_FROM_INT  [3] unsigned, [4] 64-bit integer register, [11:5] fraction
+ *                bits; the rounding is FPCR's */
+#define A64_AUX_FP_CVT_SRC_MASK 0x7Fu
+
+#define A64_FP_ROUND_FPCR 5u /* round as FPCR.RMode says (FRINTX, FRINTI) */
+#define A64_AUX_FP_ROUND_MASK 0x7u
+#define A64_AUX_FP_EXACT_POS 3u
+#define A64_AUX_FP_RINT(rounding, exact) \
+  ((uint32_t)(rounding) | ((uint32_t)(exact) << A64_AUX_FP_EXACT_POS))
+
+#define A64_AUX_FP_UNSIGNED_POS 3u
+#define A64_AUX_FP_INT64_POS 4u
+#define A64_AUX_FP_FBITS_POS 5u
+#define A64_AUX_FP_FBITS_MASK 0x7Fu
+#define A64_AUX_FP_INT(rounding, is_unsigned, int64, fbits)                 \
+  ((uint32_t)(rounding) | ((uint32_t)(is_unsigned) << A64_AUX_FP_UNSIGNED_POS) | \
+   ((uint32_t)(int64) << A64_AUX_FP_INT64_POS) | ((uint32_t)(fbits) << A64_AUX_FP_FBITS_POS))
+
 /* SVC, BRK: aux is the 16-bit immediate. HINT: aux is CRm:op2 (7 bits).
  * BARRIER: aux is CRm. MRS, MSR: imm is the system register's encoding
  * (instruction bits [20:5], as CPU_SYSREG_ENCODE in cpu.h). SYSTEM_OP:

@@ -14,6 +14,9 @@
  *     differ.
  *   - Flags of a fused multiply-add with a NaN operand (hosts disagree on
  *     0 * infinity + quiet NaN).
+ *   - Conversions to integers outside the target range (x86 returns its
+ *     "integer indefinite" instead of saturating), and half precision when
+ *     the compiler has no _Float16. AHP has no host equivalent.
  *
  * Usage: a64_fp_host_test [--seed N] [--iterations N]  (per op, mode, size)
  */
@@ -238,6 +241,304 @@ static void run(bool dbl, Op op, unsigned mode, uint32_t iterations) {
   }
 }
 
+
+/* ------------------------------------------------------------------ */
+/* FP-3: conversions and rounding to integral.                          */
+/* ------------------------------------------------------------------ */
+
+static void report(const char *what, unsigned mode, uint64_t input, uint64_t extra, uint64_t want,
+                   uint32_t want_flags, uint64_t got, uint32_t got_flags) {
+  if (failures < 20) {
+    fprintf(stderr,
+            "[" CHECK_NAME "] MISMATCH %s mode %u: in=%#" PRIx64 " extra=%#" PRIx64 " host=%#" PRIx64
+            " flags %#x, lib=%#" PRIx64 " flags %#x\n",
+            what, mode, input, extra, want, want_flags, got, got_flags);
+  }
+  failures++;
+}
+
+static double as_double(bool dbl, uint64_t bits) {
+  if (dbl) {
+    double d;
+    memcpy(&d, &bits, 8);
+    return d;
+  }
+  float f;
+  const uint32_t u = (uint32_t)bits;
+  memcpy(&f, &u, 4);
+  return f;
+}
+
+static uint64_t bits_of(bool dbl, double value) {
+  if (dbl) {
+    uint64_t u;
+    memcpy(&u, &value, 8);
+    return u;
+  }
+  const float f = (float)value;  /* exact: callers pass float-representable values */
+  uint32_t u;
+  memcpy(&u, &f, 4);
+  return u;
+}
+
+/* FRINT{N,P,M,Z} against nearbyint under the matching mode; FRINTX against
+ * rint (whose FE_INEXACT is FRINTX's IXC); FRINTA against round(). Only
+ * result bits are compared, except FRINTX's IXC. */
+static void run_round_int(bool dbl, unsigned mode, uint32_t iterations) {
+  const Format *f = dbl ? &F64 : &F32;
+  for (uint32_t i = 0; i < iterations; i++) {
+    uint64_t a = gen(f, 0);
+    if (rng() & 1u) {  /* values near integers and halves */
+      const double base = (double)(int64_t)(rng() % 2000u) - 1000.0;
+      const double offsets[] = {0.0, 0.5, 0.25, 0.75, 0.4999999, 0.5000001};
+      a = bits_of(dbl, base + offsets[rng() % 6]);
+    }
+    const double x = as_double(dbl, a);
+    const bool ties_away = (rng() % 3u) == 0;
+    const bool exact = !ties_away && (rng() & 1u);
+    volatile double vx = x;
+    double r;
+    feclearexcept(FE_ALL_EXCEPT);
+    fesetround(HOST_MODES[mode]);
+    if (dbl) {
+      r = ties_away ? round(vx) : (exact ? rint(vx) : nearbyint(vx));
+    } else {
+      volatile float fx = (float)vx;
+      r = ties_away ? roundf(fx) : (exact ? rintf(fx) : nearbyintf(fx));
+    }
+    const bool host_inexact = fetestexcept(FE_INEXACT) != 0;
+    fesetround(FE_TONEAREST);
+    const uint64_t want = bits_of(dbl, r);
+    A64_FP_Env env = {0, 0};
+    const uint32_t rounding = ties_away ? A64_FP_ROUND_TIES_AWAY : ARM_MODES[mode];
+    const uint64_t got = dbl ? a64_fp64_round_int(a, rounding, exact, &env)
+                             : a64_fp32_round_int((uint32_t)a, rounding, exact, &env);
+    bool ok = is_nan(f, want) ? is_nan(f, got) : got == want;
+    if (exact && !is_nan(f, a) && (((env.flags & A64_FPSR_IXC) != 0) != host_inexact)) ok = false;
+    if (!ok) report(dbl ? "frint64" : "frint32", mode, a, rounding, want, host_inexact, got, env.flags);
+  }
+}
+
+/* FP to integer and fixed point: the host rounds (nearbyint/round/trunc)
+ * and the integer is checked inside its range only (x86 does not saturate);
+ * IXC must agree. Saturation is covered by a64_fp_test. */
+static void run_to_fixed(bool dbl, unsigned mode, uint32_t iterations) {
+  const Format *f = dbl ? &F64 : &F32;
+  for (uint32_t i = 0; i < iterations; i++) {
+    uint64_t a = gen(f, 0);
+    const uint32_t int_bits = (rng() & 1u) ? 64u : 32u;
+    const bool is_unsigned = (rng() & 1u) != 0;
+    const uint32_t fbits = (rng() & 1u) ? 0u : (uint32_t)(1u + rng() % int_bits);
+    const bool ties_away = (rng() % 4u) == 0;
+    if (rng() & 1u) {
+      const double offsets[] = {0.0, 0.5, 0.25, 0.75, -0.5, -0.25};
+      a = bits_of(dbl, ldexp((double)(int64_t)(rng() % 200000u) - 100000.0 + offsets[rng() % 6],
+                             -(int)fbits));
+    }
+    if (is_nan(f, a)) continue;
+    const double scaled = ldexp(as_double(dbl, a), (int)fbits);  /* exact: double has the range */
+    if (!isfinite(scaled)) continue;
+    volatile double vs = scaled;
+    fesetround(HOST_MODES[mode]);
+    const double r = ties_away ? round(vs) : nearbyint(vs);
+    fesetround(FE_TONEAREST);
+    const double lo = is_unsigned ? 0.0 : -ldexp(1.0, (int)int_bits - 1);
+    const double hi = is_unsigned ? ldexp(1.0, (int)int_bits) : ldexp(1.0, (int)int_bits - 1);
+    if (!(r >= lo && r < hi)) continue;  /* saturates */
+    uint64_t want;
+    if (r < 0) {
+      want = (uint64_t)0 - (uint64_t)(-r);
+    } else {
+      want = (uint64_t)r;
+    }
+    if (int_bits == 32u) want &= 0xFFFFFFFFu;
+    const uint32_t want_flags = r != scaled ? A64_FPSR_IXC : 0u;
+    A64_FP_Env env = {0, 0};
+    const uint32_t rounding = ties_away ? A64_FP_ROUND_TIES_AWAY : ARM_MODES[mode];
+    const uint64_t got = dbl ? a64_fp64_to_fixed(a, fbits, int_bits, is_unsigned, rounding, &env)
+                             : a64_fp32_to_fixed((uint32_t)a, fbits, int_bits, is_unsigned, rounding, &env);
+    if (got != want || env.flags != want_flags) {
+      report(dbl ? "fcvt-to-int64" : "fcvt-to-int32", mode, a,
+             ((uint64_t)fbits << 16) | (int_bits << 1) | is_unsigned, want, want_flags, got, env.flags);
+    }
+  }
+}
+
+/* Integer and fixed point to FP: the host's conversion under the mode,
+ * then an exact scaling by 2^-fbits. */
+static uint64_t gen_integer(void) {
+  switch (rng() % 6u) {
+    case 0: return rng() >> (rng() % 64u);
+    case 1: return (uint64_t)0 - (rng() >> (rng() % 64u));
+    case 2: return ((uint64_t)1 << (rng() % 64u)) + (rng() % 3u) - 1u;
+    case 3: return (rng() | 1u) << (rng() % 40u);  /* long runs: ties in single precision */
+    default: return rng();
+  }
+}
+
+static void run_from_fixed(bool dbl, unsigned mode, uint32_t iterations) {
+  for (uint32_t i = 0; i < iterations; i++) {
+    const uint32_t int_bits = (rng() & 1u) ? 64u : 32u;
+    const bool is_unsigned = (rng() & 1u) != 0;
+    const uint32_t fbits = (rng() & 1u) ? 0u : (uint32_t)(1u + rng() % int_bits);
+    uint64_t value = gen_integer();
+    if (int_bits == 32u) value &= 0xFFFFFFFFu;
+    feclearexcept(FE_ALL_EXCEPT);
+    fesetround(HOST_MODES[mode]);
+    uint64_t want;
+    if (dbl) {
+      volatile double d;
+      if (int_bits == 64u) {
+        d = is_unsigned ? (double)value : (double)(int64_t)value;
+      } else {
+        d = is_unsigned ? (double)(uint32_t)value : (double)(int32_t)(uint32_t)value;
+      }
+      const double scaled = ldexp(d, -(int)fbits);
+      memcpy(&want, &scaled, 8);
+    } else {
+      volatile float s;
+      if (int_bits == 64u) {
+        s = is_unsigned ? (float)value : (float)(int64_t)value;
+      } else {
+        s = is_unsigned ? (float)(uint32_t)value : (float)(int32_t)(uint32_t)value;
+      }
+      const float scaled = ldexpf(s, -(int)fbits);
+      uint32_t u;
+      memcpy(&u, &scaled, 4);
+      want = u;
+    }
+    const uint32_t want_flags = fetestexcept(FE_INEXACT) ? A64_FPSR_IXC : 0u;
+    fesetround(FE_TONEAREST);
+    A64_FP_Env env = {ARM_MODES[mode] << A64_FPCR_RMODE_SHIFT, 0};
+    const uint64_t got = dbl ? a64_fixed_to_fp64(value, fbits, int_bits, is_unsigned, &env)
+                             : a64_fixed_to_fp32(value, fbits, int_bits, is_unsigned, &env);
+    if (got != want || env.flags != want_flags) {
+      report(dbl ? "cvtf64" : "cvtf32", mode, value, ((uint64_t)fbits << 16) | (int_bits << 1) | is_unsigned,
+             want, want_flags, got, env.flags);
+    }
+  }
+}
+
+/* FCVT between single and double (widening is exact; narrowing rounds). */
+static void run_fcvt_sd(unsigned mode, uint32_t iterations) {
+  const uint64_t min_normal32 = make(&F32, 0, 1, 0);
+  for (uint32_t i = 0; i < iterations; i++) {
+    const bool narrow = (rng() & 1u) != 0;
+    uint64_t a = narrow ? gen(&F64, 0) : gen(&F32, 0);
+    if (narrow && (rng() & 1u)) {  /* doubles in or near single's range */
+      a = make(&F64, rng() & 1u, 1023u - 160u + rng() % 300u, rng());
+    }
+    feclearexcept(FE_ALL_EXCEPT);
+    fesetround(HOST_MODES[mode]);
+    uint64_t want;
+    if (narrow) {
+      double d;
+      memcpy(&d, &a, 8);
+      volatile double vd = d;
+      const float r = (float)vd;
+      uint32_t u;
+      memcpy(&u, &r, 4);
+      want = u;
+    } else {
+      float s;
+      const uint32_t u = (uint32_t)a;
+      memcpy(&s, &u, 4);
+      volatile float vs = s;
+      const double r = (double)vs;
+      memcpy(&want, &r, 8);
+    }
+    const uint32_t want_flags = host_flags();
+    fesetround(FE_TONEAREST);
+    A64_FP_Env env = {ARM_MODES[mode] << A64_FPCR_RMODE_SHIFT, 0};
+    const uint64_t got = narrow ? a64_fp64_to_fp32(a, &env) : a64_fp32_to_fp64((uint32_t)a, &env);
+    const Format *to = narrow ? &F32 : &F64;
+    bool ok = is_nan(to, want) ? is_nan(to, got) : got == want;
+    uint32_t mask = A64_FPSR_IOC | A64_FPSR_OFC | A64_FPSR_UFC | A64_FPSR_IXC;
+    if (narrow && (want & 0x7FFFFFFFu) == min_normal32) mask &= ~A64_FPSR_UFC;
+    if ((env.flags & mask) != (want_flags & mask)) ok = false;
+    if (!ok) report(narrow ? "fcvt-d-to-s" : "fcvt-s-to-d", mode, a, 0, want, want_flags, got, env.flags);
+  }
+}
+
+#ifdef __FLT16_MAX__
+/* FCVT to and from IEEE half precision (AHP = 0) through the compiler's
+ * _Float16. The compiler's conversions honour the rounding mode and raise
+ * the IEEE flags; widening from half is exact. */
+static const Format F16 = {10, 5};
+__extension__ typedef _Float16 Host_Half; /* GCC/Clang extension; -Wpedantic otherwise */
+
+static void run_fcvt_half(unsigned mode, uint32_t iterations) {
+  const uint64_t min_normal16 = make(&F16, 0, 1, 0);
+  for (uint32_t i = 0; i < iterations; i++) {
+    const unsigned kind = (unsigned)(rng() % 3u);  /* 0: S->H, 1: D->H, 2: H->S and H->D */
+    uint64_t a;
+    if (kind == 2u) {
+      a = gen(&F16, 0) & 0xFFFFu;
+    } else if (rng() & 1u) {  /* in or near half's range */
+      a = kind == 0u ? make(&F32, rng() & 1u, 127u - 30u + rng() % 50u, rng())
+                     : make(&F64, rng() & 1u, 1023u - 30u + rng() % 50u, rng());
+    } else {
+      a = gen(kind == 0u ? &F32 : &F64, 0);
+    }
+    feclearexcept(FE_ALL_EXCEPT);
+    fesetround(HOST_MODES[mode]);
+    uint64_t want, want_wide = 0;
+    if (kind == 0u) {
+      float s;
+      const uint32_t u = (uint32_t)a;
+      memcpy(&s, &u, 4);
+      volatile float vs = s;
+      const Host_Half h = (Host_Half)vs;
+      uint16_t hb;
+      memcpy(&hb, &h, 2);
+      want = hb;
+    } else if (kind == 1u) {
+      double d;
+      memcpy(&d, &a, 8);
+      volatile double vd = d;
+      const Host_Half h = (Host_Half)vd;
+      uint16_t hb;
+      memcpy(&hb, &h, 2);
+      want = hb;
+    } else {
+      Host_Half h;
+      const uint16_t hb = (uint16_t)a;
+      memcpy(&h, &hb, 2);
+      volatile Host_Half vh = h;
+      const float s = (float)vh;
+      const double d = (double)vh;
+      uint32_t u;
+      memcpy(&u, &s, 4);
+      want = u;
+      memcpy(&want_wide, &d, 8);
+    }
+    const uint32_t want_flags = host_flags();
+    fesetround(FE_TONEAREST);
+    A64_FP_Env env = {ARM_MODES[mode] << A64_FPCR_RMODE_SHIFT, 0};
+    uint64_t got, got_wide = 0;
+    if (kind == 0u) {
+      got = a64_fp32_to_fp16((uint32_t)a, &env);
+    } else if (kind == 1u) {
+      got = a64_fp64_to_fp16(a, &env);
+    } else {
+      got = a64_fp16_to_fp32((uint16_t)a, &env);
+      got_wide = a64_fp16_to_fp64((uint16_t)a, &env);
+    }
+    const Format *to = kind == 2u ? &F32 : &F16;
+    bool ok = is_nan(to, want) ? is_nan(to, got) : got == want;
+    if (kind == 2u) ok = ok && (is_nan(&F64, want_wide) ? is_nan(&F64, got_wide) : got_wide == want_wide);
+    uint32_t mask = A64_FPSR_IOC | A64_FPSR_OFC | A64_FPSR_UFC | A64_FPSR_IXC;
+    if (kind != 2u && (want & 0x7FFFu) == min_normal16) mask &= ~A64_FPSR_UFC;
+    if ((env.flags & mask) != (want_flags & mask)) ok = false;
+    if (!ok) report(kind == 0u ? "fcvt-s-to-h" : (kind == 1u ? "fcvt-d-to-h" : "fcvt-h-to-sd"), mode, a, 0,
+                    want, want_flags, got, env.flags);
+  }
+}
+#define HALF_CHECKED 1
+#else
+#define HALF_CHECKED 0
+#endif
+
 int main(int argc, char **argv) {
   uint64_t seed = DEFAULT_SEED;
   uint32_t iterations = DEFAULT_ITERATIONS;
@@ -251,11 +552,23 @@ int main(int argc, char **argv) {
       for (unsigned mode = 0; mode < 4; mode++) run(dbl != 0, (Op)op, mode, iterations);
     }
   }
+  for (unsigned mode = 0; mode < 4; mode++) {
+    for (int dbl = 0; dbl < 2; dbl++) {
+      run_round_int(dbl != 0, mode, iterations);
+      run_to_fixed(dbl != 0, mode, iterations);
+      run_from_fixed(dbl != 0, mode, iterations);
+    }
+    run_fcvt_sd(mode, iterations);
+#if HALF_CHECKED
+    run_fcvt_half(mode, iterations);
+#endif
+  }
   if (failures != 0) {
     fprintf(stderr, "[" CHECK_NAME "] FAIL: %llu mismatches\n", failures);
     return 1;
   }
-  printf("[" CHECK_NAME "] ok (seed %" PRIu64 ", %u per op, mode and size)\n", seed, iterations);
+  printf("[" CHECK_NAME "] ok (seed %" PRIu64 ", %u per op, mode and size%s)\n", seed, iterations,
+         HALF_CHECKED ? "" : "; half precision skipped: no _Float16");
   return 0;
 }
 

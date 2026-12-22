@@ -2,11 +2,14 @@
 # and Advanced SIMD"). FP-1: the FMOVs, which copy bits: they ignore FPCR
 # (fpmode no), raise no exception and set no FPSR bit. FP-2: arithmetic,
 # fused multiply-add, min/max, compares and conditional select, computed by
-# core/cpu/a64/fp.h. Conversions and FRINT* are FP-3 (DESIGN.md section 25).
+# core/cpu/a64/fp.h. FP-3: precision conversions (FCVT, including half
+# precision), rounding to integral (FRINT*) and conversions to and from
+# integer and fixed point.
 #
-# Every form here is single precision (type 0) or double (type 1). Type 3,
-# half precision, is ARMv8.2-FP16, which the Cortex-A57 does not implement:
-# those encodings match no form and are undefined.
+# Arithmetic on half precision (type 3) is ARMv8.2-FP16, which the Cortex-A57
+# does not implement: those encodings match no form and are undefined. The
+# only half-precision forms are the ARMv8.0 FCVTs to and from it. Type 2 is
+# unallocated everywhere except FMOV Vd.D[1].
 #
 # A write to Sd or Dd zeros the rest of the 128-bit register. FMOV Vd.D[1], Xn
 # writes only the upper half and keeps the lower one.
@@ -72,7 +75,7 @@ form FMOV_FROM_GPR_{V}
 group FT: S(type=0,dsz=32) D(type=1,dsz=64)
 
 # FP data-processing (1 source): M=0 S=0 11110 type 1 opcode 10000 Rn Rd.
-# opcode 0 is FMOV (above); 4-7 (FCVT) and 8-15 (FRINT*) are FP-3.
+# opcode 0 is FMOV (above); 4-7 are FCVT and 8-15 FRINT* (FP-3, below).
 form {OP}_{T}
   vary OP: FABS(opc=1,mode=no) FNEG(opc=2,mode=no) FSQRT(opc=3,mode=yes)
   vary T @FT
@@ -177,3 +180,104 @@ form FCSEL_{T}
   vreads rn rm
   vwrites rd
   flags_r NZCV
+
+# ---- FP-3: conversions and rounding to integral ---------------------------
+
+# FCVT (precision): M=0 S=0 11110 type 1 0001 opc 10000 Rn Rd. type is the
+# source (00 S, 01 D, 11 H), opc the destination (same codes). opc == type,
+# and opc 10, are unallocated. datasize is the destination width.
+form FCVT_{V}
+  vary V: S_H(type=3,opc=0,dsz=32,src=16) D_H(type=3,opc=1,dsz=64,src=16) H_S(type=0,opc=3,dsz=16,src=32) D_S(type=0,opc=1,dsz=64,src=32) H_D(type=1,opc=3,dsz=16,src=64) S_D(type=1,opc=0,dsz=32,src=64)
+  family FP_CVT_PREC
+  enc 0 0 0 11110 $type:2 1 0001 $opc:2 10000 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  aux $src
+  datasize $dsz
+  vreads rn
+  vwrites rd
+  fpmode yes
+
+# FRINT*: M=0 S=0 11110 type 1 001 rmode 10000 Rn Rd. rmode 101 is
+# unallocated (FRINT32*/FRINT64* are ARMv8.5 and use other opcodes).
+form {OP}_{T}
+  vary OP: FRINTN(op=0,rnd=A64_FP_RMODE_NEAREST,x=0) FRINTP(op=1,rnd=A64_FP_RMODE_PLUS_INF,x=0) FRINTM(op=2,rnd=A64_FP_RMODE_MINUS_INF,x=0) FRINTZ(op=3,rnd=A64_FP_RMODE_ZERO,x=0) FRINTA(op=4,rnd=A64_FP_ROUND_TIES_AWAY,x=0) FRINTX(op=6,rnd=A64_FP_ROUND_FPCR,x=1) FRINTI(op=7,rnd=A64_FP_ROUND_FPCR,x=0)
+  vary T @FT
+  family FP_ROUND_INT
+  enc 0 0 0 11110 $type:2 1 001 $op:3 10000 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  aux A64_AUX_FP_RINT($rnd, $x)
+  datasize $dsz
+  vreads rn
+  vwrites rd
+  fpmode yes
+
+group IW: W(sf=0) X(sf=1)
+
+# FP to integer: sf 0 S=0 11110 type 1 rmode opcode 000000 Rn Rd. The
+# rounding is fixed by the instruction. FCVTZ* ignore FPCR (fpmode no): FZ
+# changes only the flags, which instructions do not record (J17 Q7). The
+# others are fpmode yes: FZ can turn a denormal's 1 or -1 into 0 (FCVTP*,
+# FCVTM*), and the plan keeps the rest of the family alike.
+form {OP}_{I}_{T}
+  vary OP: FCVTNS(rmode=0,opc=0,rnd=A64_FP_RMODE_NEAREST,u=0,mode=yes) FCVTNU(rmode=0,opc=1,rnd=A64_FP_RMODE_NEAREST,u=1,mode=yes) FCVTAS(rmode=0,opc=4,rnd=A64_FP_ROUND_TIES_AWAY,u=0,mode=yes) FCVTAU(rmode=0,opc=5,rnd=A64_FP_ROUND_TIES_AWAY,u=1,mode=yes) FCVTPS(rmode=1,opc=0,rnd=A64_FP_RMODE_PLUS_INF,u=0,mode=yes) FCVTPU(rmode=1,opc=1,rnd=A64_FP_RMODE_PLUS_INF,u=1,mode=yes) FCVTMS(rmode=2,opc=0,rnd=A64_FP_RMODE_MINUS_INF,u=0,mode=yes) FCVTMU(rmode=2,opc=1,rnd=A64_FP_RMODE_MINUS_INF,u=1,mode=yes) FCVTZS(rmode=3,opc=0,rnd=A64_FP_RMODE_ZERO,u=0,mode=no) FCVTZU(rmode=3,opc=1,rnd=A64_FP_RMODE_ZERO,u=1,mode=no)
+  vary I @IW
+  vary T @FT
+  family FP_TO_INT
+  enc $sf 0 0 11110 $type:2 1 $rmode:2 $opc:3 000000 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  aux A64_AUX_FP_INT($rnd, $u, $sf, 0)
+  datasize $dsz
+  writes rd:zr
+  vreads rn
+  fpmode $mode
+
+# Integer to FP: sf 0 S=0 11110 type 1 00 opcode 000000 Rn Rd. Rounds as
+# FPCR says.
+form {OP}_{I}_{T}
+  vary OP: SCVTF(opc=2,u=0) UCVTF(opc=3,u=1)
+  vary I @IW
+  vary T @FT
+  family FP_FROM_INT
+  enc $sf 0 0 11110 $type:2 1 00 $opc:3 000000 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  aux A64_AUX_FP_INT(0, $u, $sf, 0)
+  datasize $dsz
+  reads rn:zr
+  vwrites rd
+  fpmode yes
+
+# Fixed point: sf 0 S=0 11110 type 0 rmode opcode scale Rn Rd, with
+# fraction bits = 64 - scale. A 32-bit register needs scale >= 32 (at most
+# 32 fraction bits); smaller scales are unallocated.
+form FCVTZ{U}_FIX_{I}_{T}
+  vary U: S(opc=0,u=0) U(opc=1,u=1)
+  vary I @IW
+  vary T @FT
+  family FP_TO_INT
+  enc $sf 0 0 11110 $type:2 0 11 $opc:3 scale:6 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  aux A64_AUX_FP_INT(A64_FP_RMODE_ZERO, $u, $sf, 64u - scale)
+  reject !$sf && !(scale & 0x20u)
+  datasize $dsz
+  writes rd:zr
+  vreads rn
+
+form {U}CVTF_FIX_{I}_{T}
+  vary U: S(opc=2,u=0) U(opc=3,u=1)
+  vary I @IW
+  vary T @FT
+  family FP_FROM_INT
+  enc $sf 0 0 11110 $type:2 0 00 $opc:3 scale:6 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  aux A64_AUX_FP_INT(0, $u, $sf, 64u - scale)
+  reject !$sf && !(scale & 0x20u)
+  datasize $dsz
+  reads rn:zr
+  vwrites rd
+  fpmode yes

@@ -173,6 +173,35 @@ static void test_metadata(void) {
   const A64_Op_Info *fcsel_s = info_of(A64_OP_FCSEL_S);
   CHECK(fcsel_s->flags_read == 0xFu && fcsel_s->flags_written == 0 && fcsel_s->fp_mode_dependent == 0);
   CHECK(fcsel_s->vec_reads == (A64_VEC_RN | A64_VEC_RM) && fcsel_s->vec_writes == A64_VEC_RD);
+  /* FP-3: datasize is the FP width; GPR fields read or write the zero register, never SP. */
+  const A64_Op_Info *fcvt_h_d = info_of(A64_OP_FCVT_H_D);
+  CHECK(fcvt_h_d->datasize == 16 && fcvt_h_d->vec_reads == A64_VEC_RN && fcvt_h_d->vec_writes == A64_VEC_RD);
+  CHECK(fcvt_h_d->fp_mode_dependent == 1 && fcvt_h_d->gpr_reads == 0 && fcvt_h_d->gpr_writes == 0);
+  CHECK(info_of(A64_OP_FCVT_D_H)->datasize == 64);
+  CHECK(info_of(A64_OP_FRINTX_D)->fp_mode_dependent == 1 && info_of(A64_OP_FRINTX_D)->datasize == 64);
+  const A64_Op_Info *fcvtzs = info_of(A64_OP_FCVTZS_X_S);
+  CHECK(fcvtzs->datasize == 32 && fcvtzs->vec_reads == A64_VEC_RN && fcvtzs->vec_writes == 0);
+  CHECK(fcvtzs->gpr_writes == A64_GPR_RD && fcvtzs->gpr_reads == 0 && fcvtzs->sp_operands == 0);
+  CHECK(fcvtzs->fp_mode_dependent == 0 && info_of(A64_OP_FCVTZU_FIX_W_D)->fp_mode_dependent == 0);
+  CHECK(info_of(A64_OP_FCVTMS_W_D)->fp_mode_dependent == 1);
+  const A64_Op_Info *scvtf = info_of(A64_OP_UCVTF_FIX_W_D);
+  CHECK(scvtf->datasize == 64 && scvtf->gpr_reads == A64_GPR_RN && scvtf->gpr_writes == 0);
+  CHECK(scvtf->vec_writes == A64_VEC_RD && scvtf->vec_reads == 0 && scvtf->sp_operands == 0);
+  CHECK(scvtf->fp_mode_dependent == 1 && scvtf->flags_written == 0 && scvtf->mem_kind == A64_MEM_NONE);
+  /* Every FP-3 form: one FP operand and one result, no SP, no flags, no memory. */
+  for (uint32_t op = 1; op < A64_OP_COUNT; op++) {
+    const A64_Op_Info *info = info_of((A64_Op)op);
+    const bool v_to_v = info->family == A64_FAMILY_FP_CVT_PREC || info->family == A64_FAMILY_FP_ROUND_INT;
+    const bool to_int = info->family == A64_FAMILY_FP_TO_INT;
+    const bool from_int = info->family == A64_FAMILY_FP_FROM_INT;
+    if (!v_to_v && !to_int && !from_int) continue;
+    CHECK(info->sp_operands == 0 && info->flags_read == 0 && info->flags_written == 0);
+    CHECK(info->mem_kind == A64_MEM_NONE && info->kind == A64_KIND_SEQ);
+    CHECK(info->vec_reads == (from_int ? 0u : A64_VEC_RN));
+    CHECK(info->vec_writes == (to_int ? 0u : A64_VEC_RD));
+    CHECK(info->gpr_reads == (from_int ? A64_GPR_RN : 0u));
+    CHECK(info->gpr_writes == (to_int ? A64_GPR_RD : 0u));
+  }
 
   /* Every form is interpreter-only for now (J4.6), has a name, and a family.
    * Only FP data processing depends on FPCR's mode bits. */
@@ -181,7 +210,8 @@ static void test_metadata(void) {
     CHECK(info->family != A64_FAMILY_NONE && info->family < A64_FAMILY_COUNT);
     CHECK(info->jit_tier == 0);
     CHECK(!info->fp_mode_dependent ||
-          (info->family >= A64_FAMILY_FP_ARITH1 && info->family <= A64_FAMILY_FP_CCMP));
+          (info->family >= A64_FAMILY_FP_ARITH1 && info->family <= A64_FAMILY_FP_CCMP) ||
+          (info->family >= A64_FAMILY_FP_CVT_PREC && info->family <= A64_FAMILY_FP_FROM_INT));
     CHECK(info->kind <= A64_KIND_WAIT);
     CHECK(a64_op_name((uint16_t)op) != NULL && a64_op_name((uint16_t)op)[0] != '\0');
     CHECK(info->mem_kind == A64_MEM_NONE ? info->mem_count == 0 : info->mem_count >= 1);
@@ -226,12 +256,7 @@ static void test_rejections(void) {
   expect_rejected(0xFA420034u, "ccmp with bit 4 set");
   expect_rejected(0xD5204BABu, "mrs with op0 < 2");
   /* Not decoded yet: each is a Phase 2 follow-up and must reach the undefined exit. */
-  expect_rejected(0x1E22C020u, "fcvt d0, s1 (FP-3)");
-  expect_rejected(0x1E244020u, "frintn s0, s1 (FP-3)");
-  expect_rejected(0x1E380020u, "fcvtzs w0, s1 (FP-3)");
   expect_rejected(0x4C407800u, "ld1 {v0.4s}, [x0]");
-  expect_rejected(0x9E780020u, "fcvtzs x0, d1");
-  expect_rejected(0x1E620020u, "scvtf d0, w1");
   expect_rejected(0x4F000400u, "movi v0.4s, #0");
   expect_rejected(0x4E081C20u, "mov v0.d[0], x1 (INS)");
   /* SIMD&FP loads/stores (FP-1): unallocated members of the classes. */
@@ -258,6 +283,22 @@ static void test_rejections(void) {
   expect_rejected(0x1E201020u, "fmov s0, #2.0 with imm5 != 0");
   expect_rejected(0x9E204020u, "fmov s0, s1 with M = 1");
   expect_rejected(0x3E204020u, "fmov s0, s1 with S = 1");
+  /* Conversions (FP-3): FP16 arithmetic and later extensions are not on the
+   * Cortex-A57; the rest are unallocated. */
+  expect_rejected(0x1E224020u, "fcvt with opc == type (single to single)");
+  expect_rejected(0x1E234020u, "fcvt with opc 10");
+  expect_rejected(0x1EA2C020u, "fcvt from type 10");
+  expect_rejected(0x1E26C020u, "frint with rmode 101");
+  expect_rejected(0x1EE44020u, "frintn h0, h1: ARMv8.2 FP16");
+  expect_rejected(0x1E284020u, "frint32z s0, s1: ARMv8.5");
+  expect_rejected(0x1EF80020u, "fcvtzs w0, h1: ARMv8.2 FP16");
+  expect_rejected(0x1EE20020u, "scvtf h0, w1: ARMv8.2 FP16");
+  expect_rejected(0x1E7E0020u, "fjcvtzs w0, d1: ARMv8.3");
+  expect_rejected(0x1EB80020u, "fcvtzs from type 10");
+  expect_rejected(0x1E2A0020u, "scvtf encoding with rmode 01");
+  expect_rejected(0x1E187C20u, "fcvtzs w0, s1, #33 (scale < 32 with sf = 0)");
+  expect_rejected(0x1E027C20u, "scvtf s0, w1, #33 (scale < 32 with sf = 0)");
+  expect_rejected(0x1E088020u, "fcvtps with a fixed-point scale (rmode 01, opcode 000)");
   /* FP data processing (FP-2): FP16 is ARMv8.2; the rest are unallocated. */
   expect_rejected(0x1EE22820u, "fadd h0, h1, h2: ARMv8.2 FP16");
   expect_rejected(0x1FC20C20u, "fmadd h0, h1, h2, h3: ARMv8.2 FP16");

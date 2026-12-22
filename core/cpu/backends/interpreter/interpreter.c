@@ -897,6 +897,9 @@ static Outcome exec_fp_mov_from_gpr(InterpreterState *s, const A64_Insn *insn, c
  * alias any source. */
 
 #define FP_DOUBLE_BITS 64u
+#define FP_SINGLE_BITS 32u
+#define FP_INT32_BITS 32u
+#define FP_INT64_BITS 64u
 
 static inline uint64_t read_fp_scalar(const InterpreterState *s, uint8_t field, uint32_t datasize) {
   return read_vec_u64(s, field, 0) & width_mask(datasize);
@@ -1004,6 +1007,86 @@ static Outcome exec_fp_csel(InterpreterState *s, const A64_Insn *insn, const A64
   const uint32_t datasize = info->datasize;
   const bool take_n = condition_holds(insn->aux & A64_AUX_COND_MASK, get_nzcv(s));
   write_fp_scalar(s, insn->rd, read_fp_scalar(s, take_n ? insn->rn : insn->rm, datasize), datasize);
+  return retire_sequential(s);
+}
+
+/* FP-3: conversions and rounding to integral. Flags are computed and
+ * discarded, as in FP-2 (FPSR's cumulative bits are not kept: J17 Q7). */
+
+static Outcome exec_fp_cvt_prec(InterpreterState *s, const A64_Insn *insn, const A64_Op_Info *info) {
+  const uint32_t from = insn->aux & A64_AUX_FP_CVT_SRC_MASK;
+  const uint32_t to = info->datasize;
+  const uint64_t operand = read_fp_scalar(s, insn->rn, from);
+  A64_FP_Env env = {s->fpcr, 0};
+  uint64_t result;
+  if (from == FP_DOUBLE_BITS) {
+    result = to == FP_SINGLE_BITS ? a64_fp64_to_fp32(operand, &env) : a64_fp64_to_fp16(operand, &env);
+  } else if (from == FP_SINGLE_BITS) {
+    result = to == FP_DOUBLE_BITS ? a64_fp32_to_fp64((uint32_t)operand, &env)
+                                  : a64_fp32_to_fp16((uint32_t)operand, &env);
+  } else {
+    result = to == FP_DOUBLE_BITS ? a64_fp16_to_fp64((uint16_t)operand, &env)
+                                  : a64_fp16_to_fp32((uint16_t)operand, &env);
+  }
+  write_fp_scalar(s, insn->rd, result, to);
+  return retire_sequential(s);
+}
+
+/* The rounding an FP-3 aux field names; A64_FP_ROUND_FPCR means FPCR.RMode. */
+static inline uint32_t fp_aux_rounding(const InterpreterState *s, uint16_t aux) {
+  const uint32_t rounding = aux & A64_AUX_FP_ROUND_MASK;
+  if (rounding != A64_FP_ROUND_FPCR) return rounding;
+  return (s->fpcr >> A64_FPCR_RMODE_SHIFT) & A64_FPCR_RMODE_MASK;
+}
+
+static Outcome exec_fp_round_int(InterpreterState *s, const A64_Insn *insn, const A64_Op_Info *info) {
+  const uint32_t datasize = info->datasize;
+  const uint64_t operand = read_fp_scalar(s, insn->rn, datasize);
+  const uint32_t rounding = fp_aux_rounding(s, insn->aux);
+  const bool exact = (insn->aux >> A64_AUX_FP_EXACT_POS) & 1u;
+  A64_FP_Env env = {s->fpcr, 0};
+  const uint64_t result = datasize == FP_DOUBLE_BITS
+                              ? a64_fp64_round_int(operand, rounding, exact, &env)
+                              : a64_fp32_round_int((uint32_t)operand, rounding, exact, &env);
+  write_fp_scalar(s, insn->rd, result, datasize);
+  return retire_sequential(s);
+}
+
+static inline uint32_t fp_aux_int_bits(uint16_t aux) {
+  return ((aux >> A64_AUX_FP_INT64_POS) & 1u) ? FP_INT64_BITS : FP_INT32_BITS;
+}
+
+static inline uint32_t fp_aux_fbits(uint16_t aux) {
+  return (aux >> A64_AUX_FP_FBITS_POS) & A64_AUX_FP_FBITS_MASK;
+}
+
+static Outcome exec_fp_to_int(InterpreterState *s, const A64_Insn *insn, const A64_Op_Info *info) {
+  const uint32_t datasize = info->datasize;
+  const uint64_t operand = read_fp_scalar(s, insn->rn, datasize);
+  const uint32_t int_bits = fp_aux_int_bits(insn->aux);
+  const uint32_t fbits = fp_aux_fbits(insn->aux);
+  const bool is_unsigned = (insn->aux >> A64_AUX_FP_UNSIGNED_POS) & 1u;
+  const uint32_t rounding = insn->aux & A64_AUX_FP_ROUND_MASK;
+  A64_FP_Env env = {s->fpcr, 0};
+  const uint64_t result =
+      datasize == FP_DOUBLE_BITS
+          ? a64_fp64_to_fixed(operand, fbits, int_bits, is_unsigned, rounding, &env)
+          : a64_fp32_to_fixed((uint32_t)operand, fbits, int_bits, is_unsigned, rounding, &env);
+  write_gpr(s, insn->rd, false, result & width_mask(int_bits));
+  return retire_sequential(s);
+}
+
+static Outcome exec_fp_from_int(InterpreterState *s, const A64_Insn *insn, const A64_Op_Info *info) {
+  const uint32_t datasize = info->datasize;
+  const uint32_t int_bits = fp_aux_int_bits(insn->aux);
+  const uint64_t value = read_gpr(s, insn->rn, false) & width_mask(int_bits);
+  const uint32_t fbits = fp_aux_fbits(insn->aux);
+  const bool is_unsigned = (insn->aux >> A64_AUX_FP_UNSIGNED_POS) & 1u;
+  A64_FP_Env env = {s->fpcr, 0};
+  const uint64_t result = datasize == FP_DOUBLE_BITS
+                              ? a64_fixed_to_fp64(value, fbits, int_bits, is_unsigned, &env)
+                              : a64_fixed_to_fp32(value, fbits, int_bits, is_unsigned, &env);
+  write_fp_scalar(s, insn->rd, result, datasize);
   return retire_sequential(s);
 }
 
@@ -1129,6 +1212,10 @@ static Outcome execute_one(InterpreterState *s) {
     case A64_FAMILY_FP_CMP: return exec_fp_cmp(s, &insn, info);
     case A64_FAMILY_FP_CCMP: return exec_fp_ccmp(s, &insn, info);
     case A64_FAMILY_FP_CSEL: return exec_fp_csel(s, &insn, info);
+    case A64_FAMILY_FP_CVT_PREC: return exec_fp_cvt_prec(s, &insn, info);
+    case A64_FAMILY_FP_ROUND_INT: return exec_fp_round_int(s, &insn, info);
+    case A64_FAMILY_FP_TO_INT: return exec_fp_to_int(s, &insn, info);
+    case A64_FAMILY_FP_FROM_INT: return exec_fp_from_int(s, &insn, info);
 
     case A64_FAMILY_SYSREG_READ: return exec_sysreg_read(s, &insn, word);
     case A64_FAMILY_SYSREG_WRITE: return exec_sysreg_write(s, &insn, word);
