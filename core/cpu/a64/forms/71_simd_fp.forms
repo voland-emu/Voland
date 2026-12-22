@@ -1,0 +1,339 @@
+# Advanced SIMD floating point (SIMD-2, DESIGN.md section 25): vector and
+# scalar FP arithmetic, compares, estimates, rounding, conversions, the
+# across-lanes and pairwise reductions and the by-element multiplies, in
+# single and double precision. Arm ARM: "Data Processing -- Scalar
+# Floating-Point and Advanced SIMD".
+#
+# Lanes compute through fp.h with FPCR (RMode, FZ, DN, AHP), as the scalar
+# instructions do; FPSR's cumulative bits are never set (DESIGN.md section
+# 9). datasize is the register width for a vector form (64 or 128; a 64-bit
+# operation zeros bits 127:64), the element width for a scalar form (one
+# lane, the rest of Vd zeroed), and the source width for a reduction. The
+# lane width is aux bit 0 (insn.h, A64_AUX_VFP). sz = 1 with Q = 0 (.1D) has
+# no form, so it is undefined. Half-precision arithmetic (Armv8.2) has no
+# form either; FCVTL and FCVTN to and from half precision are Armv8.0.
+#
+# fpmode yes on every form whose result FPCR can change: all but FABS,
+# FNEG, URECPE, URSQRTE and the FCVTZ* conversions (FZ only changes their
+# flags, as in FP-3).
+
+group VF: V2S(q=0,sz=0,dsz=64) V4S(q=1,sz=0,dsz=128) V2D(q=1,sz=1,dsz=128)
+group SF: S(sz=0,dsz=32) D(sz=1,dsz=64)
+
+# ---- Three registers, same arrangement --------------------------------------
+# 0 Q U 01110 a sz 1 Rm 11 opc 1 Rn Rd (vector), 01 U 11110 a sz 1 Rm 11 opc 1
+# Rn Rd (scalar). acc: the form accumulates into Vd.
+form {OP}_{A}
+  vary OP: FMAXNM(u=0,a=0,o=0,acc=-) FMLA(u=0,a=0,o=1,acc=rd) FADD(u=0,a=0,o=2,acc=-) FMULX(u=0,a=0,o=3,acc=-) FCMEQ(u=0,a=0,o=4,acc=-) FMAX(u=0,a=0,o=6,acc=-) FRECPS(u=0,a=0,o=7,acc=-) FMINNM(u=0,a=1,o=0,acc=-) FMLS(u=0,a=1,o=1,acc=rd) FSUB(u=0,a=1,o=2,acc=-) FMIN(u=0,a=1,o=6,acc=-) FRSQRTS(u=0,a=1,o=7,acc=-) FMAXNMP(u=1,a=0,o=0,acc=-) FADDP(u=1,a=0,o=2,acc=-) FMUL(u=1,a=0,o=3,acc=-) FCMGE(u=1,a=0,o=4,acc=-) FACGE(u=1,a=0,o=5,acc=-) FMAXP(u=1,a=0,o=6,acc=-) FDIV(u=1,a=0,o=7,acc=-) FMINNMP(u=1,a=1,o=0,acc=-) FABD(u=1,a=1,o=2,acc=-) FCMGT(u=1,a=1,o=4,acc=-) FACGT(u=1,a=1,o=5,acc=-) FMINP(u=1,a=1,o=6,acc=-)
+  vary A @VF
+  family VEC_FP_ARITH3
+  enc 0 $q $u 01110 $a $sz 1 Rm:5 11 $o:3 1 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  rm Rm
+  aux A64_AUX_VFP($sz, A64_VFP_OP3($u, $a, $o))
+  datasize $dsz
+  vreads rn rm $acc
+  vwrites rd
+  fpmode yes
+
+form {OP}_SCALAR_{T}
+  vary OP: FMULX(u=0,a=0,o=3) FCMEQ(u=0,a=0,o=4) FRECPS(u=0,a=0,o=7) FRSQRTS(u=0,a=1,o=7) FCMGE(u=1,a=0,o=4) FACGE(u=1,a=0,o=5) FABD(u=1,a=1,o=2) FCMGT(u=1,a=1,o=4) FACGT(u=1,a=1,o=5)
+  vary T @SF
+  family VEC_FP_ARITH3
+  enc 01 $u 11110 $a $sz 1 Rm:5 11 $o:3 1 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  rm Rm
+  aux A64_AUX_VFP($sz, A64_VFP_OP3($u, $a, $o))
+  datasize $dsz
+  vreads rn rm
+  vwrites rd
+  fpmode yes
+
+# ---- Two registers: arithmetic, compares against zero, estimates ------------
+# 0 Q U 01110 a sz 10000 opcode 10 Rn Rd (vector), 01 U 11110 ... (scalar).
+form {OP}_{A}
+  vary OP: FCMGT_ZERO(u=0,a=1,opc=12,mode=yes) FCMEQ_ZERO(u=0,a=1,opc=13,mode=yes) FCMLT_ZERO(u=0,a=1,opc=14,mode=yes) FABS(u=0,a=1,opc=15,mode=no) FRECPE(u=0,a=1,opc=29,mode=yes) FCMGE_ZERO(u=1,a=1,opc=12,mode=yes) FCMLE_ZERO(u=1,a=1,opc=13,mode=yes) FNEG(u=1,a=1,opc=15,mode=no) FRSQRTE(u=1,a=1,opc=29,mode=yes) FSQRT(u=1,a=1,opc=31,mode=yes)
+  vary A @VF
+  family VEC_FP_ARITH1
+  enc 0 $q $u 01110 $a $sz 10000 $opc:5 10 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  aux A64_AUX_VFP($sz, A64_VFP_OP2($u, $a, $opc))
+  datasize $dsz
+  vreads rn
+  vwrites rd
+  fpmode $mode
+
+# URECPE and URSQRTE: unsigned fixed point, 32-bit lanes only.
+form {OP}_{Q}
+  vary OP: URECPE(u=0) URSQRTE(u=1)
+  vary Q: V2S(q=0,dsz=64) V4S(q=1,dsz=128)
+  family VEC_FP_ARITH1
+  enc 0 $q $u 01110 1 0 10000 11100 10 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  aux A64_AUX_VFP(0, A64_VFP_OP2($u, 1, 28))
+  datasize $dsz
+  vreads rn
+  vwrites rd
+
+form {OP}_SCALAR_{T}
+  vary OP: FCMGT_ZERO(u=0,opc=12) FCMEQ_ZERO(u=0,opc=13) FCMLT_ZERO(u=0,opc=14) FRECPE(u=0,opc=29) FRECPX(u=0,opc=31) FCMGE_ZERO(u=1,opc=12) FCMLE_ZERO(u=1,opc=13) FRSQRTE(u=1,opc=29)
+  vary T @SF
+  family VEC_FP_ARITH1
+  enc 01 $u 11110 1 $sz 10000 $opc:5 10 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  aux A64_AUX_VFP($sz, A64_VFP_OP2($u, 1, $opc))
+  datasize $dsz
+  vreads rn
+  vwrites rd
+  fpmode yes
+
+# ---- Rounding to integral (vector only) -------------------------------------
+form {OP}_{A}
+  vary OP: FRINTN(u=0,a=0,opc=24,rnd=A64_FP_RMODE_NEAREST,x=0) FRINTM(u=0,a=0,opc=25,rnd=A64_FP_RMODE_MINUS_INF,x=0) FRINTP(u=0,a=1,opc=24,rnd=A64_FP_RMODE_PLUS_INF,x=0) FRINTZ(u=0,a=1,opc=25,rnd=A64_FP_RMODE_ZERO,x=0) FRINTA(u=1,a=0,opc=24,rnd=A64_FP_ROUND_TIES_AWAY,x=0) FRINTX(u=1,a=0,opc=25,rnd=A64_FP_ROUND_FPCR,x=1) FRINTI(u=1,a=1,opc=25,rnd=A64_FP_ROUND_FPCR,x=0)
+  vary A @VF
+  family VEC_FP_ROUND_INT
+  enc 0 $q $u 01110 $a $sz 10000 $opc:5 10 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  aux A64_AUX_VFP_WIDE(A64_AUX_FP_RINT($rnd, $x), $sz)
+  datasize $dsz
+  vreads rn
+  vwrites rd
+  fpmode yes
+
+# ---- FP to integer and integer to FP, same lane width -----------------------
+group CVI: FCVTNS(u=0,a=0,opc=26,rnd=A64_FP_RMODE_NEAREST,mode=yes) FCVTMS(u=0,a=0,opc=27,rnd=A64_FP_RMODE_MINUS_INF,mode=yes) FCVTAS(u=0,a=0,opc=28,rnd=A64_FP_ROUND_TIES_AWAY,mode=yes) FCVTPS(u=0,a=1,opc=26,rnd=A64_FP_RMODE_PLUS_INF,mode=yes) FCVTZS(u=0,a=1,opc=27,rnd=A64_FP_RMODE_ZERO,mode=no) FCVTNU(u=1,a=0,opc=26,rnd=A64_FP_RMODE_NEAREST,mode=yes) FCVTMU(u=1,a=0,opc=27,rnd=A64_FP_RMODE_MINUS_INF,mode=yes) FCVTAU(u=1,a=0,opc=28,rnd=A64_FP_ROUND_TIES_AWAY,mode=yes) FCVTPU(u=1,a=1,opc=26,rnd=A64_FP_RMODE_PLUS_INF,mode=yes) FCVTZU(u=1,a=1,opc=27,rnd=A64_FP_RMODE_ZERO,mode=no)
+
+form {OP}_{A}
+  vary OP @CVI
+  vary A @VF
+  family VEC_FP_TO_INT
+  enc 0 $q $u 01110 $a $sz 10000 $opc:5 10 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  aux A64_AUX_VFP_WIDE(A64_AUX_FP_INT($rnd, $u, $sz, 0), $sz)
+  datasize $dsz
+  vreads rn
+  vwrites rd
+  fpmode $mode
+
+form {OP}_SCALAR_{T}
+  vary OP @CVI
+  vary T @SF
+  family VEC_FP_TO_INT
+  enc 01 $u 11110 $a $sz 10000 $opc:5 10 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  aux A64_AUX_VFP_WIDE(A64_AUX_FP_INT($rnd, $u, $sz, 0), $sz)
+  datasize $dsz
+  vreads rn
+  vwrites rd
+  fpmode $mode
+
+form {OP}_{A}
+  vary OP: SCVTF(u=0) UCVTF(u=1)
+  vary A @VF
+  family VEC_FP_FROM_INT
+  enc 0 $q $u 01110 0 $sz 10000 11101 10 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  aux A64_AUX_VFP_WIDE(A64_AUX_FP_INT(0, $u, $sz, 0), $sz)
+  datasize $dsz
+  vreads rn
+  vwrites rd
+  fpmode yes
+
+form {OP}_SCALAR_{T}
+  vary OP: SCVTF(u=0) UCVTF(u=1)
+  vary T @SF
+  family VEC_FP_FROM_INT
+  enc 01 $u 11110 0 $sz 10000 11101 10 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  aux A64_AUX_VFP_WIDE(A64_AUX_FP_INT(0, $u, $sz, 0), $sz)
+  datasize $dsz
+  vreads rn
+  vwrites rd
+  fpmode yes
+
+# ---- Fixed point (shift by immediate) ---------------------------------------
+# 0 Q U 011110 immh immb opcode 1 Rn Rd (vector), 01 U 111110 ... (scalar).
+# immh 01xx: 32-bit lanes, fbits = 64 - immh:immb; immh 1xxx: 64-bit lanes,
+# fbits = 128 - immh:immb. immh 001x is half precision (Armv8.2) and 0001
+# is reserved: no form. Below, the fixed immh bits leave ih:immb, so fbits
+# is 32 - ih:immb or 64 - ih:immb.
+group FXV: FCVTZS(u=0,opc=31,fam=VEC_FP_TO_INT,rnd=A64_FP_RMODE_ZERO,mode=no) FCVTZU(u=1,opc=31,fam=VEC_FP_TO_INT,rnd=A64_FP_RMODE_ZERO,mode=no) SCVTF(u=0,opc=28,fam=VEC_FP_FROM_INT,rnd=0,mode=yes) UCVTF(u=1,opc=28,fam=VEC_FP_FROM_INT,rnd=0,mode=yes)
+
+form {OP}_FIXED_{Q}
+  vary OP @FXV
+  vary Q: V2S(q=0,dsz=64) V4S(q=1,dsz=128)
+  family $fam
+  enc 0 $q $u 011110 01 ih:2 immb:3 $opc:5 1 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  aux A64_AUX_VFP_WIDE(A64_AUX_FP_INT($rnd, $u, 0, 32u - ((ih << 3) | immb)), 0)
+  datasize $dsz
+  vreads rn
+  vwrites rd
+  fpmode $mode
+
+form {OP}_FIXED_V2D
+  vary OP @FXV
+  family $fam
+  enc 0 1 $u 011110 1 ih:3 immb:3 $opc:5 1 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  aux A64_AUX_VFP_WIDE(A64_AUX_FP_INT($rnd, $u, 1, 64u - ((ih << 3) | immb)), 1)
+  datasize 128
+  vreads rn
+  vwrites rd
+  fpmode $mode
+
+form {OP}_FIXED_SCALAR_S
+  vary OP @FXV
+  family $fam
+  enc 01 $u 111110 01 ih:2 immb:3 $opc:5 1 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  aux A64_AUX_VFP_WIDE(A64_AUX_FP_INT($rnd, $u, 0, 32u - ((ih << 3) | immb)), 0)
+  datasize 32
+  vreads rn
+  vwrites rd
+  fpmode $mode
+
+form {OP}_FIXED_SCALAR_D
+  vary OP @FXV
+  family $fam
+  enc 01 $u 111110 1 ih:3 immb:3 $opc:5 1 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  aux A64_AUX_VFP_WIDE(A64_AUX_FP_INT($rnd, $u, 1, 64u - ((ih << 3) | immb)), 1)
+  datasize 64
+  vreads rn
+  vwrites rd
+  fpmode $mode
+
+# ---- Precision conversions --------------------------------------------------
+# 0 Q U 01110 0 sz 10000 opcode 10 Rn Rd. FCVTN (U 0, opcode 10110), FCVTL
+# (U 0, 10111), FCVTXN (U 1, 10110, sz 1 only). sz 0: H<->S; sz 1: S<->D.
+# Q selects the "2" form (the upper half). datasize is the narrow side's
+# width: 64 for the vector forms, 32 for scalar FCVTXN.
+form {OP}
+  vary OP: FCVTN_4H(u=0,q=0,sz=0,opc=22,kind=A64_VFPCVT_NARROW,keep=-) FCVTN2_8H(u=0,q=1,sz=0,opc=22,kind=A64_VFPCVT_NARROW,keep=rd) FCVTN_2S(u=0,q=0,sz=1,opc=22,kind=A64_VFPCVT_NARROW,keep=-) FCVTN2_4S(u=0,q=1,sz=1,opc=22,kind=A64_VFPCVT_NARROW,keep=rd) FCVTL_4S(u=0,q=0,sz=0,opc=23,kind=A64_VFPCVT_LONG,keep=-) FCVTL2_4S(u=0,q=1,sz=0,opc=23,kind=A64_VFPCVT_LONG,keep=-) FCVTL_2D(u=0,q=0,sz=1,opc=23,kind=A64_VFPCVT_LONG,keep=-) FCVTL2_2D(u=0,q=1,sz=1,opc=23,kind=A64_VFPCVT_LONG,keep=-) FCVTXN_2S(u=1,q=0,sz=1,opc=22,kind=A64_VFPCVT_NARROW_ODD,keep=-) FCVTXN2_4S(u=1,q=1,sz=1,opc=22,kind=A64_VFPCVT_NARROW_ODD,keep=rd)
+  family VEC_FP_CVT_PREC
+  enc 0 $q $u 01110 0 $sz 10000 $opc:5 10 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  aux A64_AUX_VFP_CVT($kind, $sz, $q)
+  datasize 64
+  vreads rn $keep
+  vwrites rd
+  fpmode yes
+
+form FCVTXN_SCALAR
+  family VEC_FP_CVT_PREC
+  enc 01 1 11110 0 1 10000 10110 10 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  aux A64_AUX_VFP_CVT(A64_VFPCVT_NARROW_ODD, 1, 0)
+  datasize 32
+  vreads rn
+  vwrites rd
+  fpmode yes
+
+# ---- Reductions -------------------------------------------------------------
+# Across lanes: 0 1 1 01110 a 0 11000 opcode 10 Rn Rd, .4S only (U = 0 is
+# half precision, Armv8.2). Scalar pairwise: 01 1 11110 a sz 11000 opcode 10
+# Rn Rd, reducing the two lanes of a 2S (datasize 64) or 2D (128) source.
+# Lanes combine pairwise, then the results (Arm's Reduce), so a NaN's
+# position decides which NaN wins.
+form {OP}_V4S
+  vary OP: FMAXNMV(a=0,opc=12) FMAXV(a=0,opc=15) FMINNMV(a=1,opc=12) FMINV(a=1,opc=15)
+  family VEC_FP_REDUCE
+  enc 0 1 1 01110 $a 0 11000 $opc:5 10 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  aux A64_AUX_VFP(0, A64_VFP_OP2(1, $a, $opc))
+  datasize 128
+  vreads rn
+  vwrites rd
+  fpmode yes
+
+form {OP}_SCALAR_{T}
+  vary OP: FMAXNMP(a=0,opc=12) FADDP(a=0,opc=13) FMAXP(a=0,opc=15) FMINNMP(a=1,opc=12) FMINP(a=1,opc=15)
+  vary T: S(sz=0,dsz=64) D(sz=1,dsz=128)
+  family VEC_FP_REDUCE
+  enc 01 1 11110 $a $sz 11000 $opc:5 10 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  aux A64_AUX_VFP($sz, A64_VFP_OP2(1, $a, $opc))
+  datasize $dsz
+  vreads rn
+  vwrites rd
+  fpmode yes
+
+# ---- By element -------------------------------------------------------------
+# 0 Q U 01111 1 sz L M Rm opcode H 0 Rn Rd (vector), 01 U 11111 1 sz ...
+# (scalar). Vm is M:Rm; the index is H:L for 32-bit lanes and H for 64-bit
+# lanes, where L = 1 is reserved. size 00 is half precision (Armv8.2).
+group FEL: FMLA(u=0,opc=1,acc=rd) FMLS(u=0,opc=5,acc=rd) FMUL(u=0,opc=9,acc=-) FMULX(u=1,opc=9,acc=-)
+
+form {OP}_ELEM_{Q}
+  vary OP @FEL
+  vary Q: V2S(q=0,dsz=64) V4S(q=1,dsz=128)
+  family VEC_FP_ELEM
+  enc 0 $q $u 01111 1 0 L:1 M:1 Rm:4 $opc:4 H:1 0 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  rm (M << 4) | Rm
+  aux A64_AUX_VFP_ELEM(0, A64_VFP_OPE($u, $opc), (H << 1) | L)
+  datasize $dsz
+  vreads rn rm $acc
+  vwrites rd
+  fpmode yes
+
+form {OP}_ELEM_V2D
+  vary OP @FEL
+  family VEC_FP_ELEM
+  enc 0 1 $u 01111 1 1 L:1 M:1 Rm:4 $opc:4 H:1 0 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  rm (M << 4) | Rm
+  aux A64_AUX_VFP_ELEM(1, A64_VFP_OPE($u, $opc), H)
+  reject L == 1
+  datasize 128
+  vreads rn rm $acc
+  vwrites rd
+  fpmode yes
+
+form {OP}_ELEM_SCALAR_S
+  vary OP @FEL
+  family VEC_FP_ELEM
+  enc 01 $u 11111 1 0 L:1 M:1 Rm:4 $opc:4 H:1 0 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  rm (M << 4) | Rm
+  aux A64_AUX_VFP_ELEM(0, A64_VFP_OPE($u, $opc), (H << 1) | L)
+  datasize 32
+  vreads rn rm $acc
+  vwrites rd
+  fpmode yes
+
+form {OP}_ELEM_SCALAR_D
+  vary OP @FEL
+  family VEC_FP_ELEM
+  enc 01 $u 11111 1 1 L:1 M:1 Rm:4 $opc:4 H:1 0 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  rm (M << 4) | Rm
+  aux A64_AUX_VFP_ELEM(1, A64_VFP_OPE($u, $opc), H)
+  reject L == 1
+  datasize 64
+  vreads rn rm $acc
+  vwrites rd
+  fpmode yes
