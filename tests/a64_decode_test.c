@@ -188,6 +188,38 @@ static void test_metadata(void) {
   CHECK(scvtf->datasize == 64 && scvtf->gpr_reads == A64_GPR_RN && scvtf->gpr_writes == 0);
   CHECK(scvtf->vec_writes == A64_VEC_RD && scvtf->vec_reads == 0 && scvtf->sp_operands == 0);
   CHECK(scvtf->fp_mode_dependent == 1 && scvtf->flags_written == 0 && scvtf->mem_kind == A64_MEM_NONE);
+  /* SIMD-1: register use per family. Forms that keep part of Vd read it. */
+  CHECK(info_of(A64_OP_ADD_V128)->vec_reads == (A64_VEC_RN | A64_VEC_RM) && info_of(A64_OP_ADD_V64)->datasize == 64);
+  CHECK(info_of(A64_OP_ADD_V128)->datasize == 128 && info_of(A64_OP_ADD_V128)->vec_writes == A64_VEC_RD);
+  static const A64_Op reads_vd[] = {A64_OP_MLA_V64,     A64_OP_MLS_V128,     A64_OP_SABA_V64,   A64_OP_UABA_V128,
+                                    A64_OP_BSL_V64,     A64_OP_BIT_V128,     A64_OP_BIF_V64,    A64_OP_SSRA_V128,
+                                    A64_OP_USRA_V64,    A64_OP_SRSRA_V128,   A64_OP_URSRA_V64,  A64_OP_SRI_V128,
+                                    A64_OP_SLI_V64,     A64_OP_XTN_V128,     A64_OP_SHRN_V128,  A64_OP_RSHRN_V128,
+                                    A64_OP_INS_GPR,     A64_OP_INS_ELEM,     A64_OP_ORR32_LSL8_V64, A64_OP_BIC16_LSL0_V128};
+  for (size_t i = 0; i < sizeof(reads_vd) / sizeof(reads_vd[0]); i++) {
+    CHECK(info_of(reads_vd[i])->vec_reads & A64_VEC_RD);
+  }
+  static const A64_Op keeps_no_vd[] = {A64_OP_MUL_V128, A64_OP_XTN_V64, A64_OP_SHRN_V64, A64_OP_SSHLL_V128,
+                                       A64_OP_MOVI32_LSL0_V128, A64_OP_MVNI_MSL8_V64, A64_OP_DUP_ELEM_V128,
+                                       A64_OP_ADDV_V128, A64_OP_EXT_V64, A64_OP_ZIP2_V128};
+  for (size_t i = 0; i < sizeof(keeps_no_vd) / sizeof(keeps_no_vd[0]); i++) {
+    CHECK(!(info_of(keeps_no_vd[i])->vec_reads & A64_VEC_RD));
+  }
+  CHECK(info_of(A64_OP_DUP_GPR_V128)->gpr_reads == A64_GPR_RN && info_of(A64_OP_DUP_GPR_V128)->vec_reads == 0);
+  CHECK(info_of(A64_OP_INS_GPR)->gpr_reads == A64_GPR_RN && info_of(A64_OP_INS_GPR)->datasize == 128);
+  CHECK(info_of(A64_OP_UMOV_W)->gpr_writes == A64_GPR_RD && info_of(A64_OP_UMOV_W)->datasize == 32);
+  CHECK(info_of(A64_OP_SMOV_X)->vec_reads == A64_VEC_RN && info_of(A64_OP_SMOV_X)->datasize == 64);
+  for (uint32_t op = 1; op < A64_OP_COUNT; op++) {
+    const A64_Op_Info *info = info_of((A64_Op)op);
+    if (info->family < A64_FAMILY_VEC_ARITH3 || info->family > A64_FAMILY_VEC_EXT) continue;
+    CHECK(info->sp_operands == 0 && info->flags_read == 0 && info->flags_written == 0);
+    CHECK(info->mem_kind == A64_MEM_NONE && info->kind == A64_KIND_SEQ && !info->fp_mode_dependent);
+    if (info->family == A64_FAMILY_VEC_MOV_TO_GPR) {
+      CHECK(info->vec_writes == 0 && info->gpr_writes == A64_GPR_RD);
+    } else {
+      CHECK(info->vec_writes == A64_VEC_RD && info->gpr_writes == 0);
+    }
+  }
   /* Every FP-3 form: one FP operand and one result, no SP, no flags, no memory. */
   for (uint32_t op = 1; op < A64_OP_COUNT; op++) {
     const A64_Op_Info *info = info_of((A64_Op)op);
@@ -256,9 +288,51 @@ static void test_rejections(void) {
   expect_rejected(0xFA420034u, "ccmp with bit 4 set");
   expect_rejected(0xD5204BABu, "mrs with op0 < 2");
   /* Not decoded yet: each is a Phase 2 follow-up and must reach the undefined exit. */
-  expect_rejected(0x4C407800u, "ld1 {v0.4s}, [x0]");
-  expect_rejected(0x4F000400u, "movi v0.4s, #0");
-  expect_rejected(0x4E081C20u, "mov v0.d[0], x1 (INS)");
+  expect_rejected(0x4C407800u, "ld1 {v0.4s}, [x0] (SIMD-3)");
+  expect_rejected(0x4E220C20u, "sqadd v0.4s, v1.4s, v2.4s (SIMD-4)");
+  expect_rejected(0x4FA28020u, "mul v0.4s, v1.4s, v2.s[1] (SIMD-4)");
+  expect_rejected(0x6E229C20u, "pmul v0.16b, v1.16b, v2.16b (SIMD-4)");
+  expect_rejected(0x2EA2C020u, "umull v0.2d, v1.2s, v2.2s (SIMD-4)");
+  expect_rejected(0x5EE28420u, "add d0, d1, d2 (SIMD-4)");
+  expect_rejected(0x4E020020u, "tbl v0.16b, {v1.16b}, v2.16b (SIMD-4)");
+  expect_rejected(0x0E614820u, "sqxtn v0.4h, v1.4s (SIMD-4)");
+  expect_rejected(0x6E602820u, "uaddlp v0.4s, v1.8h (SIMD-4)");
+  expect_rejected(0x4F237420u, "sqshl v0.4s, v1.4s, #3 (SIMD-4)");
+  expect_rejected(0x4E22D420u, "fadd v0.4s, v1.4s, v2.4s (SIMD-2)");
+  expect_rejected(0x4F3DE420u, "scvtf v0.4s, v1.4s, #3 (SIMD-2)");
+  expect_rejected(0x4F03FE00u, "fmov v0.8h, #1.0: ARMv8.2 FP16");
+  expect_rejected(0x4E829420u, "sdot v0.4s, v1.16b, v2.16b: ARMv8.2 dot product");
+  /* Advanced SIMD integer (SIMD-1): reserved arrangements and fields. */
+  expect_rejected(0x0EE28420u, "add with 64-bit lanes and Q = 0");
+  expect_rejected(0x4EE29C20u, "mul with 64-bit lanes");
+  expect_rejected(0x4EE20420u, "shadd with 64-bit lanes");
+  expect_rejected(0x4EE00820u, "rev64 with 64-bit lanes");
+  expect_rejected(0x6EA00820u, "rev32 with 32-bit lanes");
+  expect_rejected(0x4E601820u, "rev16 with 16-bit lanes");
+  expect_rejected(0x4E605820u, "cnt with 16-bit lanes");
+  expect_rejected(0x6EA05820u, "not/rbit with size 10");
+  expect_rejected(0x0EE0B820u, "abs with 64-bit lanes and Q = 0");
+  expect_rejected(0x0EE12820u, "xtn from 128-bit lanes (size 11)");
+  expect_rejected(0x0EB1B820u, "addv of 2S (size 10, Q = 0)");
+  expect_rejected(0x4EF1B820u, "addv of 64-bit lanes");
+  expect_rejected(0x0F400420u, "sshr with 64-bit lanes and Q = 0");
+  expect_rejected(0x4F408420u, "shrn with immh = 1xxx");
+  expect_rejected(0x4F40A420u, "sshll with immh = 1xxx");
+  expect_rejected(0x2F03F600u, "fmov v0.2d with Q = 0");
+  expect_rejected(0x4E000420u, "dup element with imm5 = 0");
+  expect_rejected(0x4E100420u, "dup element with imm5 = 10000");
+  expect_rejected(0x0E080420u, "dup of a D lane with Q = 0");
+  expect_rejected(0x0E080C20u, "dup general of a D lane with Q = 0");
+  expect_rejected(0x0E083C20u, "umov w from a D lane");
+  expect_rejected(0x4E043C20u, "umov x from an S lane");
+  expect_rejected(0x0E042C20u, "smov w from an S lane");
+  expect_rejected(0x4E082C20u, "smov x from a D lane");
+  expect_rejected(0x4E001C20u, "ins general with imm5 = 0");
+  expect_rejected(0x0E041C20u, "ins general with Q = 0");
+  expect_rejected(0x4E041420u, "copy class with imm4 = 0010");
+  expect_rejected(0x0EC23820u, "zip1 with 64-bit lanes and Q = 0");
+  expect_rejected(0x4E020820u, "permute opcode 000");
+  expect_rejected(0x2E024020u, "ext with Q = 0 and imm4 = 8");
   /* SIMD&FP loads/stores (FP-1): unallocated members of the classes. */
   expect_rejected(0xEC400440u, "ldnp with opc 3 and V = 1");
   expect_rejected(0xEC000440u, "stnp with opc 3 and V = 1");

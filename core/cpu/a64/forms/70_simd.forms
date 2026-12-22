@@ -1,0 +1,287 @@
+# Advanced SIMD integer (SIMD-1, DESIGN.md section 25): moves, permutes,
+# logic, arithmetic, compares, shifts by immediate and reductions on the
+# vector registers. Arm ARM: "Data Processing -- Scalar Floating-Point and
+# Advanced SIMD".
+#
+# datasize is the vector width the encoding's Q selects (64 or 128); a
+# 64-bit operation zeros bits 127:64 of Vd. The element size travels in aux
+# [1:0] (insn.h). size 11 (64-bit lanes) needs Q = 1 wherever it exists.
+# Saturating forms, multiply by element, polynomial multiply, widening and
+# narrowing long arithmetic and the scalar integer forms are SIMD-4; vector
+# FP is SIMD-2. None of these forms reads FPCR or touches FPSR.
+
+group VQ: V64(q=0,dsz=64) V128(q=1,dsz=128)
+# The "2" forms (Q = 1) of a narrowing write keep Vd's lower half.
+group VQK: V64(q=0,dsz=64,keep=-) V128(q=1,dsz=128,keep=rd)
+
+# ---- Three registers, same arrangement --------------------------------------
+# 0 Q U 01110 size 1 Rm opcode 1 Rn Rd. nod: size 11 is reserved even with
+# Q = 1. acc: the form accumulates into Vd.
+form {OP}_{Q}
+  vary OP: SHADD(u=0,opc=0,nod=1,acc=-) UHADD(u=1,opc=0,nod=1,acc=-) SRHADD(u=0,opc=2,nod=1,acc=-) URHADD(u=1,opc=2,nod=1,acc=-) SHSUB(u=0,opc=4,nod=1,acc=-) UHSUB(u=1,opc=4,nod=1,acc=-) CMGT(u=0,opc=6,nod=0,acc=-) CMHI(u=1,opc=6,nod=0,acc=-) CMGE(u=0,opc=7,nod=0,acc=-) CMHS(u=1,opc=7,nod=0,acc=-) SSHL(u=0,opc=8,nod=0,acc=-) USHL(u=1,opc=8,nod=0,acc=-) SRSHL(u=0,opc=10,nod=0,acc=-) URSHL(u=1,opc=10,nod=0,acc=-) SMAX(u=0,opc=12,nod=1,acc=-) UMAX(u=1,opc=12,nod=1,acc=-) SMIN(u=0,opc=13,nod=1,acc=-) UMIN(u=1,opc=13,nod=1,acc=-) SABD(u=0,opc=14,nod=1,acc=-) UABD(u=1,opc=14,nod=1,acc=-) SABA(u=0,opc=15,nod=1,acc=rd) UABA(u=1,opc=15,nod=1,acc=rd) ADD(u=0,opc=16,nod=0,acc=-) SUB(u=1,opc=16,nod=0,acc=-) CMTST(u=0,opc=17,nod=0,acc=-) CMEQ(u=1,opc=17,nod=0,acc=-) MLA(u=0,opc=18,nod=1,acc=rd) MLS(u=1,opc=18,nod=1,acc=rd) MUL(u=0,opc=19,nod=1,acc=-) SMAXP(u=0,opc=20,nod=1,acc=-) UMAXP(u=1,opc=20,nod=1,acc=-) SMINP(u=0,opc=21,nod=1,acc=-) UMINP(u=1,opc=21,nod=1,acc=-) ADDP(u=0,opc=23,nod=0,acc=-)
+  vary Q @VQ
+  family VEC_ARITH3
+  enc 0 $q $u 01110 size:2 1 Rm:5 $opc:5 1 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  rm Rm
+  aux A64_AUX_VEC(size, A64_VEC_U_OP($u, $opc))
+  reject size == 3 && ($nod || !$q)
+  datasize $dsz
+  vreads rn rm $acc
+  vwrites rd
+
+# Logic: opcode 00011, where U:size names the operation (MOV is ORR with
+# Rm == Rn). BSL, BIT and BIF also read Vd.
+form {OP}_{Q}
+  vary OP: AND(u=0,sz=0,acc=-) BIC(u=0,sz=1,acc=-) ORR(u=0,sz=2,acc=-) ORN(u=0,sz=3,acc=-) EOR(u=1,sz=0,acc=-) BSL(u=1,sz=1,acc=rd) BIT(u=1,sz=2,acc=rd) BIF(u=1,sz=3,acc=rd)
+  vary Q @VQ
+  family VEC_LOGIC
+  enc 0 $q $u 01110 $sz:2 1 Rm:5 00011 1 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  rm Rm
+  aux ($u << 2) | $sz
+  datasize $dsz
+  vreads rn rm $acc
+  vwrites rd
+
+# ---- Two registers, miscellaneous -------------------------------------------
+# 0 Q U 01110 size 10000 opcode 10 Rn Rd. max: the largest size allowed.
+form {OP}_{Q}
+  vary OP: REV64(u=0,opc=0,max=2) REV32(u=1,opc=0,max=1) CLS(u=0,opc=4,max=2) CLZ(u=1,opc=4,max=2) CMGT_ZERO(u=0,opc=8,max=3) CMGE_ZERO(u=1,opc=8,max=3) CMEQ_ZERO(u=0,opc=9,max=3) CMLE_ZERO(u=1,opc=9,max=3) CMLT_ZERO(u=0,opc=10,max=3) ABS(u=0,opc=11,max=3) NEG(u=1,opc=11,max=3)
+  vary Q @VQ
+  family VEC_ARITH1
+  enc 0 $q $u 01110 size:2 10000 $opc:5 10 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  aux A64_AUX_VEC_MISC(size, A64_VEC_U_OP($u, $opc), 0)
+  reject size > $max || (size == 3 && !$q)
+  datasize $dsz
+  vreads rn
+  vwrites rd
+
+# Forms defined for one element size only.
+form {OP}_{Q}
+  vary OP: REV16(u=0,opc=1,sz=0) CNT(u=0,opc=5,sz=0) NOT(u=1,opc=5,sz=0) RBIT(u=1,opc=5,sz=1)
+  vary Q @VQ
+  family VEC_ARITH1
+  enc 0 $q $u 01110 $sz:2 10000 $opc:5 10 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  aux A64_AUX_VEC_MISC($sz, A64_VEC_U_OP($u, $opc), 0)
+  datasize $dsz
+  vreads rn
+  vwrites rd
+
+# XTN (Q = 0) narrows into the lower half and zeros the upper; XTN2 (Q = 1)
+# writes the upper half and keeps the lower. size is the destination's.
+form XTN_{Q}
+  vary Q @VQK
+  family VEC_ARITH1
+  enc 0 $q 0 01110 size:2 10000 10010 10 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  aux A64_AUX_VEC_MISC(size, A64_VEC2_XTN, $q)
+  reject size == 3
+  datasize $dsz
+  vreads rn $keep
+  vwrites rd
+
+# ---- Across lanes -----------------------------------------------------------
+# 0 Q U 01110 size 11000 opcode 10 Rn Rd. There is no 2S or D form.
+form {OP}_{Q}
+  vary OP: SADDLV(u=0,opc=3) UADDLV(u=1,opc=3) SMAXV(u=0,opc=10) UMAXV(u=1,opc=10) SMINV(u=0,opc=26) UMINV(u=1,opc=26) ADDV(u=0,opc=27)
+  vary Q @VQ
+  family VEC_REDUCE
+  enc 0 $q $u 01110 size:2 11000 $opc:5 10 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  aux A64_AUX_VEC(size, A64_VEC_U_OP($u, $opc))
+  reject size == 3 || (size == 2 && !$q)
+  datasize $dsz
+  vreads rn
+  vwrites rd
+
+# ---- Shift by immediate -----------------------------------------------------
+# 0 Q U 011110 immh immb opcode 1 Rn Rd, immh != 0 (immh = 0 is the
+# modified-immediate class). The highest set bit of immh gives the element
+# size; immh:immb gives the shift: 2 * esize - immh:immb to the right,
+# immh:immb - esize to the left.
+form {OP}_{Q}
+  vary OP: SSHR(u=0,opc=0,acc=-) USHR(u=1,opc=0,acc=-) SSRA(u=0,opc=2,acc=rd) USRA(u=1,opc=2,acc=rd) SRSHR(u=0,opc=4,acc=-) URSHR(u=1,opc=4,acc=-) SRSRA(u=0,opc=6,acc=rd) URSRA(u=1,opc=6,acc=rd) SRI(u=1,opc=8,acc=rd)
+  vary Q @VQ
+  family VEC_SHIFT_IMM
+  enc 0 $q $u 011110 immh:4 immb:3 $opc:5 1 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  aux A64_AUX_VEC_SHIFT(a64_highest_set_bit(immh), A64_VEC_U_OP($u, $opc), (16u << a64_highest_set_bit(immh)) - ((immh << 3) | immb), 0)
+  reject immh == 0 || ((immh & 8u) && !$q)
+  datasize $dsz
+  vreads rn $acc
+  vwrites rd
+
+form {OP}_{Q}
+  vary OP: SHL(u=0,opc=10,acc=-) SLI(u=1,opc=10,acc=rd)
+  vary Q @VQ
+  family VEC_SHIFT_IMM
+  enc 0 $q $u 011110 immh:4 immb:3 $opc:5 1 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  aux A64_AUX_VEC_SHIFT(a64_highest_set_bit(immh), A64_VEC_U_OP($u, $opc), ((immh << 3) | immb) - (8u << a64_highest_set_bit(immh)), 0)
+  reject immh == 0 || ((immh & 8u) && !$q)
+  datasize $dsz
+  vreads rn $acc
+  vwrites rd
+
+# Narrowing (destination elements of the immh size, sources twice as wide):
+# Q = 1 is SHRN2/RSHRN2, which writes the upper half and keeps the lower.
+form {OP}_{Q}
+  vary OP: SHRN(opc=16) RSHRN(opc=17)
+  vary Q @VQK
+  family VEC_SHIFT_IMM
+  enc 0 $q 0 011110 immh:4 immb:3 $opc:5 1 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  aux A64_AUX_VEC_SHIFT(a64_highest_set_bit(immh), A64_VEC_U_OP(0, $opc), (16u << a64_highest_set_bit(immh)) - ((immh << 3) | immb), $q)
+  reject immh == 0 || (immh & 8u)
+  datasize $dsz
+  vreads rn $keep
+  vwrites rd
+
+# Lengthening (SXTL/UXTL are shift 0): Q = 1 takes the upper half of Vn.
+form {OP}_{Q}
+  vary OP: SSHLL(u=0) USHLL(u=1)
+  vary Q @VQ
+  family VEC_SHIFT_IMM
+  enc 0 $q $u 011110 immh:4 immb:3 10100 1 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  aux A64_AUX_VEC_SHIFT(a64_highest_set_bit(immh), A64_VEC_U_OP($u, 20u), ((immh << 3) | immb) - (8u << a64_highest_set_bit(immh)), $q)
+  reject immh == 0 || (immh & 8u)
+  datasize $dsz
+  vreads rn
+  vwrites rd
+
+# ---- Modified immediate -----------------------------------------------------
+# 0 Q op 0111100000 a b c cmode o2=0 1 d e f g h Rd. One form per op:cmode;
+# imm is the 64-bit pattern (a64_advsimd_expand_imm), inverted for MVNI and
+# BIC (inv). ORR and BIC also read Vd. FMOV (vector, immediate) of a double
+# needs Q = 1 (below); o2 = 1 is ARMv8.2 FP16 and undefined.
+form {C}_{Q}
+  vary C: MOVI32_LSL0(op=0,cmode=0,kind=A64_VIMM_SET,inv=0,keep=-) ORR32_LSL0(op=0,cmode=1,kind=A64_VIMM_ORR,inv=0,keep=rd) MOVI32_LSL8(op=0,cmode=2,kind=A64_VIMM_SET,inv=0,keep=-) ORR32_LSL8(op=0,cmode=3,kind=A64_VIMM_ORR,inv=0,keep=rd) MOVI32_LSL16(op=0,cmode=4,kind=A64_VIMM_SET,inv=0,keep=-) ORR32_LSL16(op=0,cmode=5,kind=A64_VIMM_ORR,inv=0,keep=rd) MOVI32_LSL24(op=0,cmode=6,kind=A64_VIMM_SET,inv=0,keep=-) ORR32_LSL24(op=0,cmode=7,kind=A64_VIMM_ORR,inv=0,keep=rd) MOVI16_LSL0(op=0,cmode=8,kind=A64_VIMM_SET,inv=0,keep=-) ORR16_LSL0(op=0,cmode=9,kind=A64_VIMM_ORR,inv=0,keep=rd) MOVI16_LSL8(op=0,cmode=10,kind=A64_VIMM_SET,inv=0,keep=-) ORR16_LSL8(op=0,cmode=11,kind=A64_VIMM_ORR,inv=0,keep=rd) MOVI_MSL8(op=0,cmode=12,kind=A64_VIMM_SET,inv=0,keep=-) MOVI_MSL16(op=0,cmode=13,kind=A64_VIMM_SET,inv=0,keep=-) MOVI8(op=0,cmode=14,kind=A64_VIMM_SET,inv=0,keep=-) FMOV_VS(op=0,cmode=15,kind=A64_VIMM_SET,inv=0,keep=-) MVNI32_LSL0(op=1,cmode=0,kind=A64_VIMM_SET,inv=A64_SIMD_IMM_INVERT,keep=-) BIC32_LSL0(op=1,cmode=1,kind=A64_VIMM_AND,inv=A64_SIMD_IMM_INVERT,keep=rd) MVNI32_LSL8(op=1,cmode=2,kind=A64_VIMM_SET,inv=A64_SIMD_IMM_INVERT,keep=-) BIC32_LSL8(op=1,cmode=3,kind=A64_VIMM_AND,inv=A64_SIMD_IMM_INVERT,keep=rd) MVNI32_LSL16(op=1,cmode=4,kind=A64_VIMM_SET,inv=A64_SIMD_IMM_INVERT,keep=-) BIC32_LSL16(op=1,cmode=5,kind=A64_VIMM_AND,inv=A64_SIMD_IMM_INVERT,keep=rd) MVNI32_LSL24(op=1,cmode=6,kind=A64_VIMM_SET,inv=A64_SIMD_IMM_INVERT,keep=-) BIC32_LSL24(op=1,cmode=7,kind=A64_VIMM_AND,inv=A64_SIMD_IMM_INVERT,keep=rd) MVNI16_LSL0(op=1,cmode=8,kind=A64_VIMM_SET,inv=A64_SIMD_IMM_INVERT,keep=-) BIC16_LSL0(op=1,cmode=9,kind=A64_VIMM_AND,inv=A64_SIMD_IMM_INVERT,keep=rd) MVNI16_LSL8(op=1,cmode=10,kind=A64_VIMM_SET,inv=A64_SIMD_IMM_INVERT,keep=-) BIC16_LSL8(op=1,cmode=11,kind=A64_VIMM_AND,inv=A64_SIMD_IMM_INVERT,keep=rd) MVNI_MSL8(op=1,cmode=12,kind=A64_VIMM_SET,inv=A64_SIMD_IMM_INVERT,keep=-) MVNI_MSL16(op=1,cmode=13,kind=A64_VIMM_SET,inv=A64_SIMD_IMM_INVERT,keep=-) MOVI64(op=1,cmode=14,kind=A64_VIMM_SET,inv=0,keep=-)
+  vary Q @VQ
+  family VEC_IMM
+  enc 0 $q $op 0111100000 abc:3 $cmode:4 0 1 defgh:5 Rd:5
+  rd Rd
+  imm a64_advsimd_expand_imm($op, $cmode, (abc << 5) | defgh) ^ $inv
+  aux $kind
+  datasize $dsz
+  vreads $keep
+  vwrites rd
+
+form FMOV_VD_V128
+  family VEC_IMM
+  enc 0 1 1 0111100000 abc:3 1111 0 1 defgh:5 Rd:5
+  rd Rd
+  imm a64_advsimd_expand_imm(1, 15, (abc << 5) | defgh)
+  aux A64_VIMM_SET
+  datasize 128
+  vwrites rd
+
+# ---- Copies -----------------------------------------------------------------
+# 0 Q op 01110000 imm5 0 imm4 1 Rn Rd. The lowest set bit of imm5 gives the
+# element size; the bits above it the element index (imm5 = x0000 is
+# reserved).
+form DUP_ELEM_{Q}
+  vary Q @VQ
+  family VEC_DUP_ELEM
+  enc 0 $q 0 01110000 imm5:5 0 0000 1 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  aux A64_AUX_VEC_COPY(a64_lowest_set_bit(imm5), 0, imm5 >> (a64_lowest_set_bit(imm5) + 1u), 0)
+  reject (imm5 & 0xFu) == 0 || ((imm5 & 0xFu) == 8u && !$q)
+  datasize $dsz
+  vreads rn
+  vwrites rd
+
+form DUP_GPR_{Q}
+  vary Q @VQ
+  family VEC_DUP_GPR
+  enc 0 $q 0 01110000 imm5:5 0 0001 1 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  aux A64_AUX_VEC_COPY(a64_lowest_set_bit(imm5), 0, 0, 0)
+  reject (imm5 & 0xFu) == 0 || ((imm5 & 0xFu) == 8u && !$q)
+  datasize $dsz
+  reads rn:zr
+  vwrites rd
+
+# SMOV: to W from B or H lanes (Q = 0), to X from B, H or S lanes (Q = 1).
+# UMOV: to W from B, H or S lanes (Q = 0), to X from a D lane (Q = 1).
+form {OP}_{I}
+  vary OP: SMOV(imm4=5,sgn=1) UMOV(imm4=7,sgn=0)
+  vary I: W(q=0,dsz=32) X(q=1,dsz=64)
+  family VEC_MOV_TO_GPR
+  enc 0 $q 0 01110000 imm5:5 0 $imm4:4 1 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  aux A64_AUX_VEC_COPY(a64_lowest_set_bit(imm5), 0, imm5 >> (a64_lowest_set_bit(imm5) + 1u), $sgn)
+  reject $sgn ? ($q ? (imm5 & 7u) == 0 : (imm5 & 3u) == 0) : ($q ? (imm5 & 0xFu) != 8u : (imm5 & 7u) == 0)
+  datasize $dsz
+  writes rd:zr
+  vreads rn
+
+# INS (general) and INS (element) write one lane and keep the rest of Vd.
+form INS_GPR
+  family VEC_INS_GPR
+  enc 0 1 0 01110000 imm5:5 0 0011 1 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  aux A64_AUX_VEC_COPY(a64_lowest_set_bit(imm5), imm5 >> (a64_lowest_set_bit(imm5) + 1u), 0, 0)
+  reject (imm5 & 0xFu) == 0
+  datasize 128
+  reads rn:zr
+  vreads rd
+  vwrites rd
+
+form INS_ELEM
+  family VEC_INS_ELEM
+  enc 0 1 1 01110000 imm5:5 0 imm4:4 1 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  aux A64_AUX_VEC_COPY(a64_lowest_set_bit(imm5), imm5 >> (a64_lowest_set_bit(imm5) + 1u), imm4 >> a64_lowest_set_bit(imm5), 0)
+  reject (imm5 & 0xFu) == 0
+  datasize 128
+  vreads rn rd
+  vwrites rd
+
+# ---- Permutes ---------------------------------------------------------------
+# 0 Q 0 01110 size 0 Rm 0 opcode 10 Rn Rd.
+form {OP}_{Q}
+  vary OP: UZP1(opc=1) TRN1(opc=2) ZIP1(opc=3) UZP2(opc=5) TRN2(opc=6) ZIP2(opc=7)
+  vary Q @VQ
+  family VEC_PERMUTE
+  enc 0 $q 0 01110 size:2 0 Rm:5 0 $opc:3 10 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  rm Rm
+  aux A64_AUX_VEC_PERM(size, $opc)
+  reject size == 3 && !$q
+  datasize $dsz
+  vreads rn rm
+  vwrites rd
+
+# EXT: 0 Q 101110 00 0 Rm 0 imm4 0 Rn Rd; a 64-bit EXT takes imm4 < 8.
+form EXT_{Q}
+  vary Q @VQ
+  family VEC_EXT
+  enc 0 $q 101110 00 0 Rm:5 0 imm4:4 0 Rn:5 Rd:5
+  rd Rd
+  rn Rn
+  rm Rm
+  imm imm4
+  reject !$q && (imm4 & 8u)
+  datasize $dsz
+  vreads rn rm
+  vwrites rd

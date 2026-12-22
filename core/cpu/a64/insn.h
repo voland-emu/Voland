@@ -338,6 +338,158 @@ typedef struct A64_Op_Info {
   ((uint32_t)(rounding) | ((uint32_t)(is_unsigned) << A64_AUX_FP_UNSIGNED_POS) | \
    ((uint32_t)(int64) << A64_AUX_FP_INT64_POS) | ((uint32_t)(fbits) << A64_AUX_FP_FBITS_POS))
 
+/* Advanced SIMD integer (SIMD-1). datasize is the vector width, 64 or 128
+ * (the encoding's Q); UMOV and SMOV give the general register's width, INS
+ * 128. Every family keeps the element size in aux [1:0] as log2(bytes):
+ * 0 B, 1 H, 2 S, 3 D. Operation codes are the encoding's U:opcode bits.
+ *   VEC_ARITH3, VEC_REDUCE  [1:0] size, [7:2] U:opcode (A64_VEC3_*, A64_VREDUCE_*)
+ *   VEC_ARITH1              [1:0] size, [7:2] U:opcode (A64_VEC2_*),
+ *                           [8] upper half (XTN2)
+ *   VEC_SHIFT_IMM           [1:0] size, [7:2] U:opcode (A64_VSHIFT_*), [14:8]
+ *                           shift amount (right shifts 1 to 64, left 0 to 63),
+ *                           [15] upper half (SHRN2, RSHRN2, SSHLL2, USHLL2).
+ *                           size is the destination's for SHRN/RSHRN and the
+ *                           source's for SSHLL/USHLL
+ *   VEC_LOGIC               [2:0] U:size (A64_VLOGIC_*)
+ *   VEC_PERMUTE             [1:0] size, [4:2] opcode (A64_VPERM_*)
+ *   VEC_EXT                 imm is the first byte taken
+ *   VEC_DUP_ELEM, VEC_DUP_GPR, VEC_INS_ELEM, VEC_INS_GPR, VEC_MOV_TO_GPR
+ *                           [1:0] size, [5:2] destination element, [9:6]
+ *                           source element, [10] sign-extend (SMOV)
+ *   VEC_IMM                 [1:0] operation (A64_VIMM_*); imm is the 64-bit
+ *                           pattern, already inverted for MVNI and BIC */
+#define A64_AUX_VEC_SIZE_MASK 0x3u
+#define A64_AUX_VEC_OP_POS 2u
+#define A64_AUX_VEC_OP_MASK 0x3Fu
+#define A64_AUX_VEC_UPPER_MISC_POS 8u
+#define A64_AUX_VEC_SHIFT_POS 8u
+#define A64_AUX_VEC_SHIFT_MASK 0x7Fu
+#define A64_AUX_VEC_UPPER_SHIFT_POS 15u
+#define A64_VEC_U_POS 5u
+#define A64_VEC_U_OP(u, opcode) (((uint32_t)(u) << A64_VEC_U_POS) | (uint32_t)(opcode))
+
+#define A64_AUX_VEC(size, op) ((uint32_t)(size) | ((uint32_t)(op) << A64_AUX_VEC_OP_POS))
+#define A64_AUX_VEC_MISC(size, op, upper) \
+  (A64_AUX_VEC(size, op) | ((uint32_t)(upper) << A64_AUX_VEC_UPPER_MISC_POS))
+#define A64_AUX_VEC_SHIFT(size, op, shift, upper)                         \
+  (A64_AUX_VEC(size, op) | ((uint32_t)(shift) << A64_AUX_VEC_SHIFT_POS) | \
+   ((uint32_t)(upper) << A64_AUX_VEC_UPPER_SHIFT_POS))
+
+/* Three registers, same arrangement. */
+#define A64_VEC3_SHADD 0x00u
+#define A64_VEC3_SRHADD 0x02u
+#define A64_VEC3_SHSUB 0x04u
+#define A64_VEC3_CMGT 0x06u
+#define A64_VEC3_CMGE 0x07u
+#define A64_VEC3_SSHL 0x08u
+#define A64_VEC3_SRSHL 0x0Au
+#define A64_VEC3_SMAX 0x0Cu
+#define A64_VEC3_SMIN 0x0Du
+#define A64_VEC3_SABD 0x0Eu
+#define A64_VEC3_SABA 0x0Fu
+#define A64_VEC3_ADD 0x10u
+#define A64_VEC3_CMTST 0x11u
+#define A64_VEC3_MLA 0x12u
+#define A64_VEC3_MUL 0x13u
+#define A64_VEC3_SMAXP 0x14u
+#define A64_VEC3_SMINP 0x15u
+#define A64_VEC3_ADDP 0x17u
+#define A64_VEC3_UHADD 0x20u
+#define A64_VEC3_URHADD 0x22u
+#define A64_VEC3_UHSUB 0x24u
+#define A64_VEC3_CMHI 0x26u
+#define A64_VEC3_CMHS 0x27u
+#define A64_VEC3_USHL 0x28u
+#define A64_VEC3_URSHL 0x2Au
+#define A64_VEC3_UMAX 0x2Cu
+#define A64_VEC3_UMIN 0x2Du
+#define A64_VEC3_UABD 0x2Eu
+#define A64_VEC3_UABA 0x2Fu
+#define A64_VEC3_SUB 0x30u
+#define A64_VEC3_CMEQ 0x31u
+#define A64_VEC3_MLS 0x32u
+#define A64_VEC3_UMAXP 0x34u
+#define A64_VEC3_UMINP 0x35u
+
+/* Two registers, miscellaneous. NOT and RBIT share a code: size 0 is NOT. */
+#define A64_VEC2_REV64 0x00u
+#define A64_VEC2_REV16 0x01u
+#define A64_VEC2_CLS 0x04u
+#define A64_VEC2_CNT 0x05u
+#define A64_VEC2_CMGT_ZERO 0x08u
+#define A64_VEC2_CMEQ_ZERO 0x09u
+#define A64_VEC2_CMLT_ZERO 0x0Au
+#define A64_VEC2_ABS 0x0Bu
+#define A64_VEC2_XTN 0x12u
+#define A64_VEC2_REV32 0x20u
+#define A64_VEC2_CLZ 0x24u
+#define A64_VEC2_NOT_RBIT 0x25u
+#define A64_VEC2_CMGE_ZERO 0x28u
+#define A64_VEC2_CMLE_ZERO 0x29u
+#define A64_VEC2_NEG 0x2Bu
+
+/* Shift by immediate. */
+#define A64_VSHIFT_SSHR 0x00u
+#define A64_VSHIFT_SSRA 0x02u
+#define A64_VSHIFT_SRSHR 0x04u
+#define A64_VSHIFT_SRSRA 0x06u
+#define A64_VSHIFT_SHL 0x0Au
+#define A64_VSHIFT_SHRN 0x10u
+#define A64_VSHIFT_RSHRN 0x11u
+#define A64_VSHIFT_SSHLL 0x14u
+#define A64_VSHIFT_USHR 0x20u
+#define A64_VSHIFT_USRA 0x22u
+#define A64_VSHIFT_URSHR 0x24u
+#define A64_VSHIFT_URSRA 0x26u
+#define A64_VSHIFT_SRI 0x28u
+#define A64_VSHIFT_SLI 0x2Au
+#define A64_VSHIFT_USHLL 0x34u
+
+/* Across lanes. */
+#define A64_VREDUCE_SADDLV 0x03u
+#define A64_VREDUCE_SMAXV 0x0Au
+#define A64_VREDUCE_SMINV 0x1Au
+#define A64_VREDUCE_ADDV 0x1Bu
+#define A64_VREDUCE_UADDLV 0x23u
+#define A64_VREDUCE_UMAXV 0x2Au
+#define A64_VREDUCE_UMINV 0x3Au
+
+/* Logic: U:size of the three-same encoding with opcode 00011. */
+#define A64_AUX_VLOGIC_MASK 0x7u
+#define A64_VLOGIC_AND 0u
+#define A64_VLOGIC_BIC 1u
+#define A64_VLOGIC_ORR 2u
+#define A64_VLOGIC_ORN 3u
+#define A64_VLOGIC_EOR 4u
+#define A64_VLOGIC_BSL 5u
+#define A64_VLOGIC_BIT 6u
+#define A64_VLOGIC_BIF 7u
+
+/* Permutes: the opcode field; bit 2 picks the second half / odd elements. */
+#define A64_AUX_VPERM_POS 2u
+#define A64_AUX_VPERM_MASK 0x7u
+#define A64_AUX_VEC_PERM(size, opcode) ((uint32_t)(size) | ((uint32_t)(opcode) << A64_AUX_VPERM_POS))
+#define A64_VPERM_KIND_MASK 0x3u
+#define A64_VPERM_SECOND 0x4u
+#define A64_VPERM_UZP 1u
+#define A64_VPERM_TRN 2u
+#define A64_VPERM_ZIP 3u
+
+/* Element copies. */
+#define A64_AUX_VCOPY_DST_POS 2u
+#define A64_AUX_VCOPY_SRC_POS 6u
+#define A64_AUX_VCOPY_INDEX_MASK 0xFu
+#define A64_AUX_VCOPY_SIGNED_POS 10u
+#define A64_AUX_VEC_COPY(size, dst, src, is_signed)                                         \
+  ((uint32_t)(size) | ((uint32_t)(dst) << A64_AUX_VCOPY_DST_POS) |                          \
+   ((uint32_t)(src) << A64_AUX_VCOPY_SRC_POS) | ((uint32_t)(is_signed) << A64_AUX_VCOPY_SIGNED_POS))
+
+/* Modified immediate. */
+#define A64_AUX_VIMM_MASK 0x3u
+#define A64_VIMM_SET 0u /* MOVI, MVNI, FMOV */
+#define A64_VIMM_ORR 1u /* ORR (vector, immediate) */
+#define A64_VIMM_AND 2u /* BIC (vector, immediate), with the pattern inverted */
+
 /* SVC, BRK: aux is the 16-bit immediate. HINT: aux is CRm:op2 (7 bits).
  * BARRIER: aux is CRm. MRS, MSR: imm is the system register's encoding
  * (instruction bits [20:5], as CPU_SYSREG_ENCODE in cpu.h). SYSTEM_OP:
