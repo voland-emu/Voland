@@ -76,6 +76,17 @@
 #define INSN_ADD_X3_X3_1 0x91000463u          /* add x3, x3, #1 */
 #define INSN_FCMP_D0_D2 0x1E622000u           /* fcmp d0, d2 */
 #define INSN_BMI_BACK_12 0x54FFFFA4u          /* b.mi #-12 */
+#define INSN_SCVTF_D0_X1 0x9E620020u          /* scvtf d0, x1 */
+#define INSN_SCVTF_D1_X2 0x9E620041u          /* scvtf d1, x2 */
+#define INSN_FDIV_D2_D0_D1 0x1E611802u        /* fdiv d2, d0, d1 */
+#define INSN_FRINTN_D3_D2 0x1E644043u         /* frintn d3, d2 */
+#define INSN_FCVT_S4_D2 0x1E624044u           /* fcvt s4, d2 */
+#define INSN_FCVT_H5_S4 0x1E23C085u           /* fcvt h5, s4 */
+#define INSN_FCVT_D6_H5 0x1EE2C0A6u           /* fcvt d6, h5 */
+#define INSN_FCVTZS_X3_D6_4 0x9E58F0C3u       /* fcvtzs x3, d6, #4 */
+#define INSN_FCVTZS_W4_D3 0x1E780064u         /* fcvtzs w4, d3 */
+#define INSN_UCVTF_S7_W3_4 0x1E03F067u        /* ucvtf s7, w3, #4 */
+#define INSN_FMOV_W5_S7 0x1E2600E5u           /* fmov w5, s7 */
 /* ldp q0, q0, [x1]: CONSTRAINED UNPREDICTABLE (Rt == Rt2), so LLVM refuses
  * it; hand-packed from the pair encoding (opc 10, V 1, mode 010, L 1). */
 #define INSN_LDP_Q0_Q0_X1 0xAD400020u
@@ -277,11 +288,11 @@ static void test_breakpoint_and_undefined(void) {
   CHECK(h.cpu->get_fault_address(state) == HARNESS_CODE_BASE);
   CHECK(h.cpu->get_cycles_consumed(state) == 0); /* an undefined instruction does not retire */
 
-  /* A real instruction that the decoder does not cover yet (fcvt d0, s1, FP-3) takes the same path. */
-  const uint32_t fcvt[] = {0x1E22C020u};
-  harness_write_code(&h, HARNESS_CODE_BASE, fcvt, 1);
+  /* A real instruction that the decoder does not cover yet (ld1 {v0.4s}, [x0], SIMD) takes the same path. */
+  const uint32_t ld1[] = {0x4C407800u};
+  harness_write_code(&h, HARNESS_CODE_BASE, ld1, 1);
   regs->pc = HARNESS_CODE_BASE;
-  CHECK(h.cpu->step(state) == CPU_EXIT_FAULT && rec.undefined_word == 0x1E22C020u);
+  CHECK(h.cpu->step(state) == CPU_EXIT_FAULT && rec.undefined_word == 0x4C407800u);
 
   /* Writing a read-only system register is undefined at EL0, not silently ignored. */
   const uint32_t msr_ro[] = {INSN_MSR_TPIDRRO};
@@ -863,6 +874,40 @@ static void test_fp_accumulate_loop(void) {
   CHECK(h.cpu->get_sys_reg(h.state, CPU_SYSREG_FPSR) == 0);
 }
 
+/* 7 / 2 = 3.5 through every FP-3 path: integer to double, FRINTN (a tie, to
+ * even: 4), double -> single -> half -> double (3.5 is exact in each), to
+ * fixed point with 4 fraction bits (56) and back to single. */
+#define CVT_DIVIDEND 7u
+#define CVT_DIVISOR 2u
+#define CVT_HALF_3_5 0x4300ull          /* 3.5 in binary16 */
+#define CVT_DOUBLE_3_5 0x400C000000000000ull
+#define CVT_DOUBLE_4 0x4010000000000000ull
+#define CVT_SINGLE_3_5 0x40600000u
+#define CVT_FIXED_3_5 56u               /* 3.5 * 2^4 */
+#define CVT_ROUNDED 4u
+#define CVT_JUNK 0xFFFFFFFF00000000ull  /* must not survive a W write */
+
+static void test_fp_conversion_chain(void) {
+  const uint32_t code[] = {INSN_SCVTF_D0_X1,   INSN_SCVTF_D1_X2,    INSN_FDIV_D2_D0_D1, INSN_FRINTN_D3_D2,
+                           INSN_FCVT_S4_D2,    INSN_FCVT_H5_S4,     INSN_FCVT_D6_H5,    INSN_FCVTZS_X3_D6_4,
+                           INSN_FCVTZS_W4_D3,  INSN_UCVTF_S7_W3_4,  INSN_FMOV_W5_S7,    INSN_SVC_1};
+  load(code, sizeof(code) / sizeof(code[0]));
+  h.regs->x[1] = CVT_DIVIDEND;
+  h.regs->x[2] = CVT_DIVISOR;
+  h.regs->x[4] = CVT_JUNK;
+  h.regs->x[5] = CVT_JUNK;
+  run_to_svc();
+  check_vec(2, CVT_DOUBLE_3_5, 0);
+  check_vec(3, CVT_DOUBLE_4, 0);
+  check_vec(4, CVT_SINGLE_3_5, 0);
+  check_vec(5, CVT_HALF_3_5, 0);
+  check_vec(6, CVT_DOUBLE_3_5, 0);
+  CHECK(h.regs->x[3] == CVT_FIXED_3_5);
+  CHECK(h.regs->x[4] == CVT_ROUNDED);
+  CHECK(h.regs->x[5] == CVT_SINGLE_3_5);
+  CHECK(h.cpu->get_sys_reg(h.state, CPU_SYSREG_FPSR) == 0);
+}
+
 /* General registers through a Q register and memory, and back. */
 static void test_vector_fmov_round_trip(void) {
   const uint32_t code[] = {INSN_FMOV_D0_X0, INSN_FMOV_V0D1_X1, INSN_STR_Q0_X2, INSN_LDR_Q1_X2,
@@ -932,6 +977,7 @@ int main(void) {
   test_vector_copy_loop();
   test_vector_fmov_round_trip();
   test_fp_accumulate_loop();
+  test_fp_conversion_chain();
   test_vector_pair_same_register();
   test_backend_identity();
   harness_destroy(&h);

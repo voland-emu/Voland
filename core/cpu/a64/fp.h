@@ -49,6 +49,9 @@ typedef struct A64_FP_Env {
 #define A64_FP_RMODE_PLUS_INF 1u
 #define A64_FP_RMODE_MINUS_INF 2u
 #define A64_FP_RMODE_ZERO 3u
+/* Round to nearest, ties away from zero: FRINTA and FCVTA* only (FP-3);
+ * it is not an FPCR mode. */
+#define A64_FP_ROUND_TIES_AWAY 4u
 
 /* The bits MSR FPCR and MSR FPSR keep on the Cortex-A57; the others read as
  * zero. FPCR: AHP, DN, FZ, RMode, Stride, Len (Stride and Len only matter to
@@ -68,6 +71,7 @@ typedef struct A64_FP_Env {
 /* The default NaN (FPCR.DN = 1, and invalid operations). */
 #define A64_FP32_DEFAULT_NAN 0x7FC00000u
 #define A64_FP64_DEFAULT_NAN UINT64_C(0x7FF8000000000000)
+#define A64_FP16_DEFAULT_NAN 0x7E00u
 
 /* Single precision. */
 uint32_t a64_fp32_add(uint32_t a, uint32_t b, A64_FP_Env *env);
@@ -96,5 +100,40 @@ uint64_t a64_fp64_minnum(uint64_t a, uint64_t b, A64_FP_Env *env);
 uint64_t a64_fp64_sqrt(uint64_t a, A64_FP_Env *env);
 uint64_t a64_fp64_muladd(uint64_t addend, uint64_t a, uint64_t b, A64_FP_Env *env);
 uint32_t a64_fp64_compare(uint64_t a, uint64_t b, bool signal_all_nans, A64_FP_Env *env);
+
+/* Precision conversions (FPConvert; FP-3), rounding with FPCR. Half
+ * precision follows FPCR.AHP: the alternative format has no infinities or
+ * NaNs, so converting an infinity to it gives the largest value and a NaN
+ * gives zero, each raising IOC. FZ does not apply to half precision in
+ * Armv8.0. A NaN keeps its sign and the top of its payload, and is quieted;
+ * DN gives the default NaN. */
+uint32_t a64_fp16_to_fp32(uint16_t a, A64_FP_Env *env);
+uint64_t a64_fp16_to_fp64(uint16_t a, A64_FP_Env *env);
+uint16_t a64_fp32_to_fp16(uint32_t a, A64_FP_Env *env);
+uint64_t a64_fp32_to_fp64(uint32_t a, A64_FP_Env *env);
+uint16_t a64_fp64_to_fp16(uint64_t a, A64_FP_Env *env);
+uint32_t a64_fp64_to_fp32(uint64_t a, A64_FP_Env *env);
+
+/* FPRoundInt: rounding is an A64_FP_RMODE_* or A64_FP_ROUND_TIES_AWAY.
+ * exact (FRINTX) raises IXC when the result differs from the operand. A
+ * zero result keeps the operand's sign. */
+uint32_t a64_fp32_round_int(uint32_t a, uint32_t rounding, bool exact, A64_FP_Env *env);
+uint64_t a64_fp64_round_int(uint64_t a, uint32_t rounding, bool exact, A64_FP_Env *env);
+
+/* FPToFixed: a * 2^fbits rounded as `rounding` says and saturated to an
+ * int_bits-wide (32 or 64) signed or unsigned integer, returned zero-
+ * extended. A NaN gives 0. NaN or saturation raises IOC; otherwise an
+ * inexact result raises IXC. fbits 0 is the plain integer conversion. */
+uint64_t a64_fp32_to_fixed(uint32_t a, uint32_t fbits, uint32_t int_bits, bool is_unsigned,
+                           uint32_t rounding, A64_FP_Env *env);
+uint64_t a64_fp64_to_fixed(uint64_t a, uint32_t fbits, uint32_t int_bits, bool is_unsigned,
+                           uint32_t rounding, A64_FP_Env *env);
+
+/* FixedToFP: the low int_bits of value, signed or unsigned, divided by
+ * 2^fbits, rounded with FPCR. Zero converts to +0. */
+uint32_t a64_fixed_to_fp32(uint64_t value, uint32_t fbits, uint32_t int_bits, bool is_unsigned,
+                           A64_FP_Env *env);
+uint64_t a64_fixed_to_fp64(uint64_t value, uint32_t fbits, uint32_t int_bits, bool is_unsigned,
+                           A64_FP_Env *env);
 
 #endif /* SWITCH_CPU_A64_FP_H */

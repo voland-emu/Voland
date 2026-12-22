@@ -265,6 +265,206 @@ static void test_env_contract(void) {
   CHECK(env.fpcr == (RN | A64_FPCR_AHP | 0x00370000u));
 }
 
+
+/* ------------------------------------------------------------------ */
+/* FP-3: conversions and rounding to integral.                          */
+/* ------------------------------------------------------------------ */
+
+typedef enum Cvt {
+  H_TO_S, H_TO_D, S_TO_H, D_TO_H, S_TO_D, D_TO_S, RINT_S, RINT_D, S_TO_FIX, D_TO_FIX, FIX_TO_S, FIX_TO_D
+} Cvt;
+
+typedef struct Cvt_Case {
+  int line;
+  Cvt kind;
+  uint32_t fpcr;
+  uint64_t input;
+  uint32_t rounding;  /* RINT, TO_FIX: A64_FP_RMODE_* or A64_FP_ROUND_TIES_AWAY */
+  bool exact;         /* RINT: FRINTX */
+  uint32_t fbits, int_bits;
+  bool is_unsigned;
+  uint64_t expect;
+  uint32_t flags;
+} Cvt_Case;
+
+#define AHP A64_FPCR_AHP
+#define TA A64_FP_ROUND_TIES_AWAY
+#define M_RN A64_FP_RMODE_NEAREST
+#define M_RP A64_FP_RMODE_PLUS_INF
+#define M_RM A64_FP_RMODE_MINUS_INF
+#define M_RZ A64_FP_RMODE_ZERO
+
+#define CV(kind, fpcr, in, expect, flags) {__LINE__, kind, fpcr, in, 0, false, 0, 0, false, expect, flags}
+#define RI(kind, fpcr, in, rounding, exact, expect, flags) \
+  {__LINE__, kind, fpcr, in, rounding, exact, 0, 0, false, expect, flags}
+#define TOFIX(kind, fpcr, in, rounding, fbits, bits, uns, expect, flags) \
+  {__LINE__, kind, fpcr, in, rounding, false, fbits, bits, uns, expect, flags}
+#define FROMFIX(kind, fpcr, in, fbits, bits, uns, expect, flags) \
+  {__LINE__, kind, fpcr, in, 0, false, fbits, bits, uns, expect, flags}
+
+/* Half precision. */
+#define H_ONE 0x3C00u
+#define H_MAX 0x7BFFu
+#define H_INF 0x7C00u
+#define H_ALT_MAX 0x7FFFu  /* AHP: 131008 */
+#define H_DNAN A64_FP16_DEFAULT_NAN
+
+static const Cvt_Case CVT_CASES[] = {
+  /* FCVT to half: rounding, overflow (65520 is halfway to 65536, which
+   * overflows IEEE half; under AHP it is the normal number 65536). */
+  CV(S_TO_H, RN, S_ONE, H_ONE, 0),
+  CV(S_TO_H, RN, 0x477FF000u, H_INF, OFC | IXC),
+  CV(S_TO_H, RZ, 0x477FF000u, H_MAX, IXC),                   /* truncates to 65504: no overflow */
+  CV(S_TO_H, RN | AHP, 0x477FF000u, 0x7C00u, IXC),
+  CV(S_TO_H, RN | AHP, 0x48435000u, H_ALT_MAX, IOC),          /* 200000: saturates, invalid not inexact */
+  CV(S_TO_H, RN | AHP, S_INF, H_ALT_MAX, IOC),
+  CV(S_TO_H, RN | AHP, S_NEG_INF, 0xFFFFu, IOC),
+  CV(S_TO_H, RN | AHP, 0x7FC00001u, 0x0000u, IOC),            /* a NaN becomes zero */
+  CV(S_TO_H, RN | AHP, 0xFFC00000u, 0x8000u, IOC),
+  /* NaNs: quieted, payload truncated from the top, DN. */
+  CV(S_TO_H, RN, 0x7FC02000u, 0x7E01u, 0),
+  CV(S_TO_H, RN, 0x7F802000u, 0x7E01u, IOC),
+  CV(S_TO_H, RN, 0xFFC00001u, 0xFE00u, 0),
+  CV(S_TO_H, RN | DN, 0x7FC02000u, H_DNAN, 0),
+  /* Denormal half results; FZ does not apply to half precision. */
+  CV(S_TO_H, RN, 0x33800000u, 0x0001u, 0),                    /* 2^-24 */
+  CV(S_TO_H, RN, 0x33000000u, 0x0000u, UFC | IXC),            /* 2^-25: a tie, to even */
+  CV(S_TO_H, RP, 0x33000000u, 0x0001u, UFC | IXC),
+  CV(S_TO_H, RN | FZ, 0x33800000u, 0x0001u, 0),
+  CV(S_TO_H, RN | FZ, S_MIN_DENORMAL, 0x0000u, IDC),          /* a single-precision input is flushed */
+  CV(D_TO_H, RN, D_ONE, H_ONE, 0),
+  CV(D_TO_H, RN, UINT64_C(0xFFF0000000000000), 0xFC00u, 0),
+  /* From half: exact; AHP reads exponent 31 as a number. */
+  CV(H_TO_S, RN, 0x0001u, 0x33800000u, 0),
+  CV(H_TO_S, RN | FZ, 0x0001u, 0x33800000u, 0),
+  CV(H_TO_S, RN, H_INF, S_INF, 0),
+  CV(H_TO_S, RN | AHP, H_INF, 0x47800000u, 0),                /* 65536 */
+  CV(H_TO_S, RN | AHP, H_ALT_MAX, 0x47FFE000u, 0),            /* 131008 */
+  CV(H_TO_S, RN, 0x7E01u, 0x7FC02000u, 0),
+  CV(H_TO_S, RN, 0x7C01u, 0x7FC02000u, IOC),
+  CV(H_TO_D, RN, H_ONE, D_ONE, 0),
+  CV(H_TO_D, RN, 0xFE00u, UINT64_C(0xFFF8000000000000), 0),
+  /* Single <-> double. */
+  CV(S_TO_D, RN, 0x7F800001u, UINT64_C(0x7FF8000020000000), IOC),
+  CV(D_TO_S, RN, UINT64_C(0x7FF8000020000000), 0x7FC00001u, 0),
+  CV(D_TO_S, RN, UINT64_C(0x7FF0000000000001), 0x7FC00000u, IOC),
+  CV(D_TO_S, RN, UINT64_C(0x483D6329F1C35CA5), S_INF, OFC | IXC), /* 1e40 */
+  CV(D_TO_S, RZ, UINT64_C(0x483D6329F1C35CA5), S_MAX, OFC | IXC),
+  CV(D_TO_S, RN | FZ, UINT64_C(0x37A16C262777579C), S_ZERO, UFC), /* 1e-40: tiny, flushed */
+  CV(D_TO_S, RN | FZ, D_MIN_DENORMAL, S_ZERO, IDC),
+
+  /* FRINT*: ties by mode, a zero result keeps the sign. */
+  RI(RINT_S, 0, 0x40200000u, M_RN, false, S_TWO, 0),          /* 2.5 */
+  RI(RINT_S, 0, 0x40600000u, M_RN, false, S_FOUR, 0),         /* 3.5 */
+  RI(RINT_S, 0, 0xC0200000u, M_RN, false, S_NEG_TWO, 0),
+  RI(RINT_S, 0, 0x40200000u, TA, false, S_THREE, 0),
+  RI(RINT_S, 0, 0xC0200000u, TA, false, 0xC0400000u, 0),
+  RI(RINT_S, 0, 0x40200000u, M_RP, false, S_THREE, 0),
+  RI(RINT_S, 0, 0xC0200000u, M_RP, false, S_NEG_TWO, 0),
+  RI(RINT_S, 0, 0x40200000u, M_RM, false, S_TWO, 0),
+  RI(RINT_S, 0, 0xC0200000u, M_RM, false, 0xC0400000u, 0),
+  RI(RINT_S, 0, 0xC0200000u, M_RZ, false, S_NEG_TWO, 0),
+  RI(RINT_S, 0, 0xBE99999Au, M_RN, false, S_NEG_ZERO, 0),     /* -0.3 */
+  RI(RINT_S, 0, 0xBE99999Au, M_RP, false, S_NEG_ZERO, 0),
+  RI(RINT_S, 0, 0xBE99999Au, M_RM, false, S_NEG_ONE, 0),
+  RI(RINT_S, 0, S_HALF, M_RN, false, S_ZERO, 0),
+  RI(RINT_S, 0, S_HALF, TA, false, S_ONE, 0),
+  RI(RINT_S, 0, 0x40200000u, M_RN, true, S_TWO, IXC),         /* FRINTX */
+  RI(RINT_S, 0, S_TWO, M_RN, true, S_TWO, 0),
+  RI(RINT_S, 0, 0x4E800000u, M_RP, true, 0x4E800000u, 0),     /* 2^30 is an integer */
+  RI(RINT_S, 0, S_INF, M_RN, true, S_INF, 0),
+  RI(RINT_S, 0, 0x7F800001u, M_RN, false, 0x7FC00001u, IOC),
+  RI(RINT_S, DN, 0x7FC00001u, M_RN, false, S_DNAN, 0),
+  RI(RINT_S, 0, S_MIN_DENORMAL, M_RP, false, S_ONE, 0),
+  RI(RINT_S, FZ, 0x80000001u, M_RP, false, S_NEG_ZERO, IDC),
+  RI(RINT_D, 0, UINT64_C(0x4004000000000000), TA, false, D_THREE, 0),
+  RI(RINT_D, 0, UINT64_C(0x432FFFFFFFFFFFFF), M_RN, true, UINT64_C(0x4330000000000000), IXC), /* 2^52 - 0.5 */
+
+  /* FCVT*S/U and fixed point: rounding, saturation, NaN. */
+  TOFIX(S_TO_FIX, 0, 0x40200000u, M_RN, 0, 32, false, 2, IXC),
+  TOFIX(S_TO_FIX, 0, 0xC0200000u, M_RN, 0, 32, false, 0xFFFFFFFEu, IXC),
+  TOFIX(S_TO_FIX, 0, 0xC0200000u, M_RN, 0, 64, false, UINT64_C(0xFFFFFFFFFFFFFFFE), IXC),
+  TOFIX(S_TO_FIX, 0, 0x40200000u, TA, 0, 32, false, 3, IXC),
+  TOFIX(S_TO_FIX, 0, 0xC0200000u, M_RM, 0, 32, false, 0xFFFFFFFDu, IXC),
+  TOFIX(S_TO_FIX, 0, 0xC0200000u, M_RP, 0, 32, false, 0xFFFFFFFEu, IXC),
+  TOFIX(S_TO_FIX, 0, 0x4F32D05Eu, M_RZ, 0, 32, false, 0x7FFFFFFFu, IOC),       /* 3e9 */
+  TOFIX(S_TO_FIX, 0, 0x4F32D05Eu, M_RZ, 0, 32, true, 0xB2D05E00u, 0),
+  TOFIX(S_TO_FIX, 0, S_NEG_ONE, M_RZ, 0, 32, true, 0, IOC),
+  TOFIX(S_TO_FIX, 0, 0xBE99999Au, M_RZ, 0, 32, true, 0, IXC),                  /* -0.3 */
+  TOFIX(S_TO_FIX, 0, 0x7FC00000u, M_RZ, 0, 64, false, 0, IOC),
+  TOFIX(S_TO_FIX, 0, S_INF, M_RZ, 0, 64, false, UINT64_C(0x7FFFFFFFFFFFFFFF), IOC),
+  TOFIX(S_TO_FIX, 0, S_NEG_INF, M_RZ, 0, 64, false, UINT64_C(0x8000000000000000), IOC),
+  TOFIX(S_TO_FIX, 0, S_NEG_INF, M_RZ, 0, 64, true, 0, IOC),
+  TOFIX(S_TO_FIX, 0, 0x5F000000u, M_RZ, 0, 64, false, UINT64_C(0x7FFFFFFFFFFFFFFF), IOC), /* 2^63 */
+  TOFIX(S_TO_FIX, 0, 0x5F000000u, M_RZ, 0, 64, true, UINT64_C(0x8000000000000000), 0),
+  TOFIX(S_TO_FIX, 0, 0xDF000000u, M_RZ, 0, 64, false, UINT64_C(0x8000000000000000), 0),   /* -2^63 */
+  TOFIX(S_TO_FIX, 0, 0x5F800000u, M_RZ, 0, 64, true, UINT64_C(0xFFFFFFFFFFFFFFFF), IOC),  /* 2^64 */
+  TOFIX(S_TO_FIX, 0, 0xCF000000u, M_RZ, 0, 32, false, 0x80000000u, 0),                    /* -2^31 */
+  TOFIX(S_TO_FIX, 0, 0xCF000001u, M_RZ, 0, 32, false, 0x80000000u, IOC),
+  TOFIX(S_TO_FIX, 0, 0x3FC00000u, M_RZ, 4, 32, false, 24, 0),                  /* 1.5, #4 */
+  TOFIX(S_TO_FIX, 0, 0x3D000000u, M_RZ, 4, 32, false, 0, IXC),                 /* 2^-5, #4 */
+  TOFIX(S_TO_FIX, 0, S_MIN_DENORMAL, M_RP, 0, 32, false, 1, IXC),
+  TOFIX(S_TO_FIX, FZ, S_MIN_DENORMAL, M_RP, 0, 32, false, 0, IDC),
+  TOFIX(D_TO_FIX, 0, UINT64_C(0x41EFFFFFFFF00000), M_RN, 0, 32, true, 0xFFFFFFFFu, IOC), /* 2^32 - 0.5 */
+  TOFIX(D_TO_FIX, 0, UINT64_C(0x41EFFFFFFFF00000), M_RZ, 0, 32, true, 0xFFFFFFFFu, IXC),
+  TOFIX(D_TO_FIX, 0, UINT64_C(0x3FD0000000000000), M_RZ, 64, 64, false, UINT64_C(0x4000000000000000), 0),
+  TOFIX(D_TO_FIX, 0, UINT64_C(0x3FE0000000000000), M_RZ, 64, 64, false, UINT64_C(0x7FFFFFFFFFFFFFFF), IOC),
+
+  /* SCVTF/UCVTF and fixed point: FPCR's rounding; bits above int_bits ignored. */
+  FROMFIX(FIX_TO_S, RN, UINT64_C(0xFFFFFFFFFFFFFFFF), 0, 64, false, S_NEG_ONE, 0),
+  FROMFIX(FIX_TO_S, RN, UINT64_C(0xFFFFFFFFFFFFFFFF), 0, 64, true, 0x5F800000u, IXC),
+  FROMFIX(FIX_TO_S, RZ, UINT64_C(0xFFFFFFFFFFFFFFFF), 0, 64, true, 0x5F7FFFFFu, IXC),
+  FROMFIX(FIX_TO_S, RN, 0x80000000u, 0, 32, false, 0xCF000000u, 0),
+  FROMFIX(FIX_TO_S, RN, 0x80000000u, 0, 32, true, 0x4F000000u, 0),
+  FROMFIX(FIX_TO_S, RN, 16777217u, 0, 32, false, 0x4B800000u, IXC),          /* 2^24 + 1: a tie */
+  FROMFIX(FIX_TO_S, RP, 16777217u, 0, 32, false, 0x4B800001u, IXC),
+  FROMFIX(FIX_TO_S, RN, 0, 0, 64, false, S_ZERO, 0),
+  FROMFIX(FIX_TO_S, RM, 0, 0, 64, false, S_ZERO, 0),
+  FROMFIX(FIX_TO_S, RN, 24, 4, 32, false, 0x3FC00000u, 0),
+  FROMFIX(FIX_TO_S, RN, 1, 64, 64, true, 0x1F800000u, 0),                    /* 2^-64 */
+  FROMFIX(FIX_TO_S, RN, UINT64_C(0xFFFFFFFF00000001), 0, 32, false, S_ONE, 0),
+  FROMFIX(FIX_TO_D, RN, UINT64_C(9007199254740993), 0, 64, false, UINT64_C(0x4340000000000000), IXC),
+  FROMFIX(FIX_TO_D, RM, (uint64_t)0 - UINT64_C(9007199254740993), 0, 64, false,
+          UINT64_C(0xC340000000000001), IXC),
+};
+
+static uint64_t run_cvt(const Cvt_Case *c, A64_FP_Env *env) {
+  switch (c->kind) {
+    case H_TO_S: return a64_fp16_to_fp32((uint16_t)c->input, env);
+    case H_TO_D: return a64_fp16_to_fp64((uint16_t)c->input, env);
+    case S_TO_H: return a64_fp32_to_fp16((uint32_t)c->input, env);
+    case D_TO_H: return a64_fp64_to_fp16(c->input, env);
+    case S_TO_D: return a64_fp32_to_fp64((uint32_t)c->input, env);
+    case D_TO_S: return a64_fp64_to_fp32(c->input, env);
+    case RINT_S: return a64_fp32_round_int((uint32_t)c->input, c->rounding, c->exact, env);
+    case RINT_D: return a64_fp64_round_int(c->input, c->rounding, c->exact, env);
+    case S_TO_FIX:
+      return a64_fp32_to_fixed((uint32_t)c->input, c->fbits, c->int_bits, c->is_unsigned, c->rounding, env);
+    case D_TO_FIX: return a64_fp64_to_fixed(c->input, c->fbits, c->int_bits, c->is_unsigned, c->rounding, env);
+    case FIX_TO_S: return a64_fixed_to_fp32(c->input, c->fbits, c->int_bits, c->is_unsigned, env);
+    case FIX_TO_D: return a64_fixed_to_fp64(c->input, c->fbits, c->int_bits, c->is_unsigned, env);
+  }
+  return 0;
+}
+
+static unsigned test_conversions(void) {
+  unsigned failures = 0;
+  const size_t count = sizeof(CVT_CASES) / sizeof(CVT_CASES[0]);
+  for (size_t i = 0; i < count; i++) {
+    const Cvt_Case *c = &CVT_CASES[i];
+    A64_FP_Env env = {c->fpcr, 0};
+    const uint64_t got = run_cvt(c, &env);
+    if (got != c->expect || env.flags != c->flags) {
+      fprintf(stderr,
+              "[" CHECK_NAME "] FAIL line %d: got %#" PRIx64 " flags %#x, expected %#" PRIx64
+              " flags %#x\n",
+              c->line, got, env.flags, c->expect, c->flags);
+      failures++;
+    }
+  }
+  return failures;
+}
+
 int main(void) {
   unsigned failures = 0;
   const size_t count = sizeof(CASES) / sizeof(CASES[0]);
@@ -280,8 +480,10 @@ int main(void) {
       failures++;
     }
   }
+  failures += test_conversions();
   CHECK(failures == 0);
   test_env_contract();
-  printf("[" CHECK_NAME "] ok (%zu vectors)\n", count);
+  printf("[" CHECK_NAME "] ok (%zu vectors, %zu conversion vectors)\n", count,
+         sizeof(CVT_CASES) / sizeof(CVT_CASES[0]));
   return 0;
 }
