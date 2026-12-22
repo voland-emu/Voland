@@ -170,7 +170,7 @@ void hle_svc_wait_synchronization(HLE_Context *context, CPU_State *cpu_state) {
   uint32_t handles[THREAD_MAX_WAIT_OBJECTS];
   if (count > 0 &&
       !error_is_ok(vmm_read_block(context->vmm, handles_gva, handles, count * sizeof(handles[0])))) {
-    regs->x[0] = HLE_RESULT_INVALID_POINTER;
+    regs->x[0] = HLE_RESULT_INVALID_USER_BUFFER;
     return;
   }
   Wait_Object *objects[THREAD_MAX_WAIT_OBJECTS];
@@ -181,15 +181,17 @@ void hle_svc_wait_synchronization(HLE_Context *context, CPU_State *cpu_state) {
       return;
     }
   }
-  if (self->cancel_pending) {
-    self->cancel_pending = false;
-    regs->x[0] = HLE_RESULT_CANCELLED;
-    return;
-  }
-  const int32_t result = scheduler_wait_current(context->scheduler, objects, count, timeout);
+  /* A remembered cancel ends only a wait that would block: a signaled
+   * object or a zero timeout comes first and leaves it pending. */
+  const bool cancelled = self->cancel_pending && timeout != 0;
+  const int32_t result =
+      scheduler_wait_current(context->scheduler, objects, count, cancelled ? 0 : timeout);
   if (result >= 0) {
     regs->x[0] = HLE_RESULT_SUCCESS;
     regs->x[1] = (uint32_t)result;
+  } else if (result == SCHEDULER_WAIT_TIMED_OUT && cancelled) {
+    self->cancel_pending = false;
+    regs->x[0] = HLE_RESULT_CANCELLED;
   } else if (result == SCHEDULER_WAIT_TIMED_OUT) {
     regs->x[0] = HLE_RESULT_TIMED_OUT;
   } else {
@@ -293,6 +295,13 @@ static void release_mutex(HLE_Context *context, const Guest_Thread *owner, uint6
   wake_with(context, next, HLE_RESULT_SUCCESS);
 }
 
+/* The thread a mutex word names. Only a real handle can own a mutex: the
+ * pseudo-handle is no thread here. */
+static const Guest_Thread *mutex_owner(HLE_Context *context, uint32_t handle) {
+  if (handle == HANDLE_PSEUDO_CURRENT_THREAD) return NULL;
+  return svc_thread_resolve(context, handle);
+}
+
 static void wait_for_mutex(HLE_Context *context, Guest_Thread *thread, uint64_t addr,
                            const Guest_Thread *owner) {
   thread->sync_wait = THREAD_SYNC_MUTEX;
@@ -321,7 +330,7 @@ void hle_svc_arbitrate_lock(HLE_Context *context, CPU_State *cpu_state) {
     regs->x[0] = HLE_RESULT_SUCCESS; /* it changed hands meanwhile: try again */
     return;
   }
-  const Guest_Thread *owner = svc_thread_resolve(context, owner_handle);
+  const Guest_Thread *owner = mutex_owner(context, owner_handle);
   if (!owner) {
     regs->x[0] = HLE_RESULT_INVALID_HANDLE;
     return;
@@ -399,9 +408,9 @@ static void acquire_for(HLE_Context *context, Guest_Thread *waiter) {
     wake_with(context, waiter, HLE_RESULT_INVALID_MEMORY_STATE);
     return;
   }
-  const Guest_Thread *owner = svc_thread_resolve(context, word & ~SVC_SYNC_MUTEX_WAITERS);
+  const Guest_Thread *owner = mutex_owner(context, word & ~SVC_SYNC_MUTEX_WAITERS);
   if (!owner) {
-    wake_with(context, waiter, HLE_RESULT_INVALID_HANDLE);
+    wake_with(context, waiter, HLE_RESULT_INVALID_STATE);
     return;
   }
   /* Waiting for a mutex has no deadline: the condvar timeout is over. */

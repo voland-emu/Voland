@@ -50,6 +50,7 @@
 #define EXPECT_INVALID_ADDRESS 0xCC01u        /* 102 */
 #define EXPECT_INVALID_CURRENT_MEMORY 0xD401u /* 106 */
 #define EXPECT_INVALID_HANDLE 0xE401u         /* 114 */
+#define EXPECT_INVALID_USER_BUFFER 0xE601u    /* 115 */
 #define EXPECT_TIMED_OUT 0xEA01u              /* 117 */
 #define EXPECT_CANCELLED 0xEC01u              /* 118 */
 #define EXPECT_OUT_OF_RANGE 0xEE01u           /* 119 */
@@ -341,7 +342,7 @@ static void test_wait_synchronization(Test_Env *env) {
   r->x[1] = 0; /* unmapped */
   r->x[2] = 1;
   r->x[3] = 0;
-  CHECK(svc_as(env, a.thread, SVC_WAIT_SYNCHRONIZATION) == 0xCC01u);
+  CHECK(svc_as(env, a.thread, SVC_WAIT_SYNCHRONIZATION) == EXPECT_INVALID_USER_BUFFER);
   const uint32_t bad = 0xBADu;
   CHECK(wait_sync(env, a.thread, &bad, 1, 0) == EXPECT_INVALID_HANDLE);
   CHECK(wait_sync(env, a.thread, &e.writable, 1, 0) == EXPECT_INVALID_HANDLE);
@@ -385,10 +386,17 @@ static void test_cancel(Test_Env *env) {
   CHECK(one_handle(env, b.thread, SVC_CANCEL_SYNCHRONIZATION, a.handle) == 0);
   CHECK(a.thread->run_state == THREAD_RUNNABLE && regs(env, a.thread)->x[0] == EXPECT_CANCELLED);
   CHECK(!a.thread->cancel_pending);
-  /* A thread that is not waiting: its next wait is cancelled at once,
-   * and only that one. */
+  /* A thread that is not waiting: its next wait that would block is
+   * cancelled, and only that one. A poll or a signaled object comes first
+   * and leaves the cancel pending. */
   CHECK(one_handle(env, b.thread, SVC_CANCEL_SYNCHRONIZATION, a.handle) == 0);
   CHECK(a.thread->cancel_pending);
+  CHECK(wait_sync(env, a.thread, &e.readable, 1, 0) == EXPECT_TIMED_OUT);
+  CHECK(a.thread->cancel_pending);
+  CHECK(one_handle(env, b.thread, SVC_SIGNAL_EVENT, e.writable) == 0);
+  CHECK(wait_sync(env, a.thread, &e.readable, 1, NO_TIMEOUT) == 0);
+  CHECK(regs(env, a.thread)->x[1] == 0 && a.thread->cancel_pending);
+  CHECK(one_handle(env, b.thread, SVC_CLEAR_EVENT, e.writable) == 0);
   CHECK(wait_sync(env, a.thread, &e.readable, 1, NO_TIMEOUT) == EXPECT_CANCELLED);
   CHECK(a.thread->run_state == THREAD_RUNNABLE && !a.thread->cancel_pending);
   CHECK(wait_sync(env, a.thread, &e.readable, 1, 0) == EXPECT_TIMED_OUT);
@@ -467,6 +475,8 @@ static void test_mutex(Test_Env *env) {
   /* Bad arguments. */
   write_word(env, mutex, 0xBADu | WAITERS);
   CHECK(lock_as(env, &low, 0xBADu, mutex) == EXPECT_INVALID_HANDLE);
+  write_word(env, mutex, HANDLE_PSEUDO_CURRENT_THREAD | WAITERS);
+  CHECK(lock_as(env, &low, HANDLE_PSEUDO_CURRENT_THREAD, mutex) == EXPECT_INVALID_HANDLE);
   CHECK(lock_as(env, &low, owner.handle, mutex + 2) == EXPECT_INVALID_ADDRESS);
   CHECK(lock_as(env, &low, owner.handle, 0) == EXPECT_INVALID_CURRENT_MEMORY);
   CHECK(unlock_as(env, low.thread, mutex + 1) == EXPECT_INVALID_ADDRESS);
@@ -557,13 +567,13 @@ static void test_condvar(Test_Env *env) {
   CHECK(unlock_as(env, b.thread, mutex) == 0);
   CHECK(a.thread->run_state == THREAD_RUNNABLE && regs(env, a.thread)->x[0] == 0);
 
-  /* The mutex word names no thread: InvalidHandle. */
+  /* The mutex word names no thread: InvalidState. */
   write_word(env, mutex, a.handle);
   (void)cv_wait_as(env, &a, mutex, key, NO_TIMEOUT);
   write_word(env, mutex, 0xBADu);
   cv_signal_as(env, b.thread, key, 1);
   CHECK(a.thread->run_state == THREAD_RUNNABLE);
-  CHECK(regs(env, a.thread)->x[0] == EXPECT_INVALID_HANDLE);
+  CHECK(regs(env, a.thread)->x[0] == EXPECT_INVALID_STATE);
   CHECK(read_word(env, mutex) == (0xBADu | WAITERS));
 
   CHECK(cv_wait_as(env, &a, mutex, key + 2, NO_TIMEOUT) == EXPECT_INVALID_ADDRESS);

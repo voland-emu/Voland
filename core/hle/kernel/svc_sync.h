@@ -29,14 +29,16 @@
  * Waitable: a readable event (signaled until cleared) and a thread
  * (signaled once it has exited). Any other handle is
  * HLE_RESULT_INVALID_HANDLE; a count over 64 HLE_RESULT_OUT_OF_RANGE; an
- * unreadable handle array HLE_RESULT_INVALID_POINTER. A cancel aimed at a
- * thread that is not in WaitSynchronization is kept, and its next
- * WaitSynchronization returns HLE_RESULT_CANCELLED at once.
+ * unreadable handle array HLE_RESULT_INVALID_USER_BUFFER. A cancel aimed
+ * at a thread that is not in WaitSynchronization is kept, and its next
+ * WaitSynchronization that would block returns HLE_RESULT_CANCELLED
+ * instead; one that finds a signaled object, or polls, leaves it pending.
  *
  * Mutex word (libnx): 0 when free, else the owner's tag, with
  * SVC_SYNC_MUTEX_WAITERS set while threads wait. ArbitrateLock returns at
  * once if the word is no longer owner | WAITERS; otherwise the caller
- * waits behind the owner. ArbitrateUnlock hands the mutex to the
+ * waits behind the owner (HLE_RESULT_INVALID_HANDLE if the handle, which
+ * may not be the pseudo-handle, names no thread). ArbitrateUnlock hands the mutex to the
  * caller's highest-priority waiter on that address (earliest among
  * equals): the word becomes its tag, with WAITERS if others still wait
  * (they now wait behind it), else 0 when nobody waits.
@@ -44,7 +46,7 @@
  * the key, and waits; a timeout returns TIMED_OUT without the mutex.
  * SignalProcessWideKey wakes up to `count` key waiters, best first: each
  * takes the mutex if its word is 0, else sets WAITERS and waits behind
- * the owner the word names (HLE_RESULT_INVALID_HANDLE if it names no
+ * the owner the word names (HLE_RESULT_INVALID_STATE if it names no
  * thread). When no waiter is left on the key, the key word becomes 0.
  * Addresses: not 4-byte aligned is HLE_RESULT_INVALID_POINTER (Horizon's
  * InvalidAddress); unreadable or unwritable is
