@@ -39,6 +39,12 @@
  * that reads or writes a register it should not is caught. */
 #define HARNESS_BACKGROUND_SEED 0xDEADBEEF00000000ull
 
+/* SIMD&FP background: both halves non-zero and distinct per register, so a
+ * missing zeroing of the upper bytes, or a write to the wrong V register,
+ * is caught. FPCR and FPSR start at zero (round to nearest, no flags). */
+#define HARNESS_VEC_BG_LO(index) (0xA5A5A5A500000000ull | ((uint64_t)(index) * 0x01010101ull))
+#define HARNESS_VEC_BG_HI(index) (0x5A5A5A5A00000000ull | (uint64_t)(index))
+
 typedef struct Harness {
   const CPU_Backend *cpu;
   VMM_Context *vmm;
@@ -62,6 +68,20 @@ static inline void harness_init(Harness *h) {
   h->regs = h->cpu->get_register_file(h->state);
 }
 
+static inline void harness_set_vec(Harness *h, uint8_t index, uint64_t lo, uint64_t hi) {
+  uint8_t bytes[CPU_VECTOR_REGISTER_BYTES];
+  memcpy(bytes, &lo, sizeof(lo)); /* little-endian hosts only (vmm.h) */
+  memcpy(bytes + sizeof(lo), &hi, sizeof(hi));
+  h->cpu->set_vector_register(h->state, index, bytes);
+}
+
+static inline void harness_get_vec(Harness *h, uint8_t index, uint64_t *lo, uint64_t *hi) {
+  uint8_t bytes[CPU_VECTOR_REGISTER_BYTES];
+  h->cpu->get_vector_register(h->state, index, bytes);
+  memcpy(lo, bytes, sizeof(*lo));
+  memcpy(hi, bytes + sizeof(*lo), sizeof(*hi));
+}
+
 static inline void harness_destroy(Harness *h) {
   h->cpu->destroy(h->state);
   vmm_destroy(h->vmm);
@@ -80,6 +100,11 @@ static inline void harness_reset(Harness *h) {
   h->regs->sp = HARNESS_INITIAL_SP;
   h->regs->pc = HARNESS_CODE_BASE;
   h->regs->pstate = 0;
+  for (uint8_t index = 0; index < CPU_VECTOR_REGISTER_COUNT; index++) {
+    harness_set_vec(h, index, HARNESS_VEC_BG_LO(index), HARNESS_VEC_BG_HI(index));
+  }
+  h->cpu->set_sys_reg(h->state, CPU_SYSREG_FPCR, 0);
+  h->cpu->set_sys_reg(h->state, CPU_SYSREG_FPSR, 0);
 }
 
 static inline void harness_write_code(Harness *h, uint64_t address, const uint32_t *words,

@@ -53,6 +53,10 @@ typedef void (*CPU_Breakpoint_Handler)(CPU_State *state, uint64_t address, void 
  * interpreter and the JIT both use this one value. */
 #define CPU_EXCLUSIVE_GRACE_CYCLES 1024u
 
+/* SIMD&FP registers V0-V31 (get_vector_register/set_vector_register). */
+#define CPU_VECTOR_REGISTER_COUNT 32u
+#define CPU_VECTOR_REGISTER_BYTES 16u
+
 /* ------------------------------------------------------------------ */
 /* Backend interface vtable.                                           */
 /* ------------------------------------------------------------------ */
@@ -101,6 +105,17 @@ struct CPU_Backend
    * pointer that is stable for the state's lifetime. HLE reads regs->x[8]
    * directly. The accessors above remain for the debugger and tests. */
   CPU_Register_File *(*get_register_file)(CPU_State *state);
+
+  /* SIMD&FP registers V0-V31. One register is CPU_VECTOR_REGISTER_BYTES
+   * bytes, little-endian: byte 0 holds bits 7:0, so a scalar Sn or Dn is the
+   * low 4 or 8 bytes. Unlike the GPR accessors there is no reserved index:
+   * V31 is a real register. An index of CPU_VECTOR_REGISTER_COUNT or more is
+   * ignored by set and reads as all-zero from get. FPCR and FPSR stay on
+   * get_sys_reg/set_sys_reg (CPU_SYSREG_FPCR, CPU_SYSREG_FPSR). */
+  void (*get_vector_register)(CPU_State *state, uint8_t index,
+                              uint8_t out[CPU_VECTOR_REGISTER_BYTES]);
+  void (*set_vector_register)(CPU_State *state, uint8_t index,
+                              const uint8_t value[CPU_VECTOR_REGISTER_BYTES]);
 
   uint64_t (*get_sys_reg)(CPU_State *state, uint32_t encoded_reg);
   void (*set_sys_reg)(CPU_State *state, uint32_t encoded_reg, uint64_t value);

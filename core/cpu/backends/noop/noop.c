@@ -10,6 +10,7 @@
 #include "common/log.h"
 
 #include <stdlib.h>
+#include <string.h>
 
 typedef struct NoopState
 {
@@ -18,10 +19,17 @@ typedef struct NoopState
   uint64_t fault_address;
   uint64_t cycles_consumed;
 
-  /* The one system register HLE writes today: the TLS block pointer the
-   * kernel sets at bootstrap and on every context switch (section 12).
-   * Kept so the plumbing is observable; every other encoding reads 0. */
+  /* SIMD&FP registers, kept like the general-purpose ones so HLE and thread
+   * context save/restore behave as on a real backend. */
+  uint8_t v[CPU_VECTOR_REGISTER_COUNT][CPU_VECTOR_REGISTER_BYTES];
+
+  /* The system registers HLE touches: the TLS block pointer the kernel sets
+   * at bootstrap and on every context switch (section 12), and FPCR/FPSR
+   * (part of a thread's context). Kept so the plumbing is observable; every
+   * other encoding reads 0. FPCR and FPSR are 32-bit (bits 63:32 RES0). */
   uint64_t tpidrro_el0;
+  uint32_t fpcr;
+  uint32_t fpsr;
 
   VMM_Context *vmm; /* held per the §8 contract; the no-op backend never
                       * performs a guest memory access, so never walks it. */
@@ -98,16 +106,45 @@ static CPU_Register_File *noop_get_register_file(CPU_State *state)
   return &((NoopState *)state)->regs;
 }
 
+static void noop_get_vector_register(CPU_State *state, uint8_t index,
+                                     uint8_t out[CPU_VECTOR_REGISTER_BYTES])
+{
+  if (index >= CPU_VECTOR_REGISTER_COUNT)
+  {
+    memset(out, 0, CPU_VECTOR_REGISTER_BYTES);
+    return;
+  }
+  memcpy(out, ((NoopState *)state)->v[index], CPU_VECTOR_REGISTER_BYTES);
+}
+static void noop_set_vector_register(CPU_State *state, uint8_t index,
+                                     const uint8_t value[CPU_VECTOR_REGISTER_BYTES])
+{
+  if (index >= CPU_VECTOR_REGISTER_COUNT)
+    return;
+  memcpy(((NoopState *)state)->v[index], value, CPU_VECTOR_REGISTER_BYTES);
+}
+
 static uint64_t noop_get_sys_reg(CPU_State *state, uint32_t reg)
 {
-  if (reg == CPU_SYSREG_TPIDRRO_EL0)
-    return ((NoopState *)state)->tpidrro_el0;
-  return 0;
+  NoopState *s = (NoopState *)state;
+  switch (reg)
+  {
+  case CPU_SYSREG_TPIDRRO_EL0: return s->tpidrro_el0;
+  case CPU_SYSREG_FPCR: return s->fpcr;
+  case CPU_SYSREG_FPSR: return s->fpsr;
+  default: return 0;
+  }
 }
 static void noop_set_sys_reg(CPU_State *state, uint32_t reg, uint64_t value)
 {
-  if (reg == CPU_SYSREG_TPIDRRO_EL0)
-    ((NoopState *)state)->tpidrro_el0 = value;
+  NoopState *s = (NoopState *)state;
+  switch (reg)
+  {
+  case CPU_SYSREG_TPIDRRO_EL0: s->tpidrro_el0 = value; break;
+  case CPU_SYSREG_FPCR: s->fpcr = (uint32_t)value; break;
+  case CPU_SYSREG_FPSR: s->fpsr = (uint32_t)value; break;
+  default: break;
+  }
 }
 
 static void noop_invalidate_cache(CPU_State *state, uint64_t addr, uint64_t size)
@@ -147,6 +184,8 @@ const CPU_Backend CPU_BACKEND_NOOP = {
     .get_pstate = noop_get_pstate,
     .set_pstate = noop_set_pstate,
     .get_register_file = noop_get_register_file,
+    .get_vector_register = noop_get_vector_register,
+    .set_vector_register = noop_set_vector_register,
     .get_sys_reg = noop_get_sys_reg,
     .set_sys_reg = noop_set_sys_reg,
     .invalidate_cache = noop_invalidate_cache,

@@ -90,4 +90,31 @@ static inline void a64_decode_bitfield_masks(uint32_t n, uint32_t imms, uint32_t
   *tmask = a64_replicate(a64_ones(diff + 1), esize, datasize);
 }
 
+/* VFPExpandImm: the 8-bit immediate of FMOV (immediate) as the IEEE bit
+ * pattern of a `datasize`-bit (32 or 64) value, in the low bits of the
+ * result. imm8 is a:b:cdefgh; the value is (-1)^a * (16 + efgh) / 16 *
+ * 2^(NOT(b):c:d - 3), so the exponent field is NOT(b), b replicated, c:d. */
+#define A64_FP_IMM8_SIGN_BIT 7u
+#define A64_FP_IMM8_B_BIT 6u
+#define A64_FP_IMM8_EXP_LOW_MASK 0x3u  /* c:d, bits 5:4 */
+#define A64_FP_IMM8_EXP_LOW_POS 4u
+#define A64_FP_IMM8_FRAC_MASK 0xFu     /* efgh, bits 3:0 */
+#define A64_FP_IMM8_FRAC_BITS 4u
+#define A64_FP32_EXP_BITS 8u
+#define A64_FP32_FRAC_BITS 23u
+#define A64_FP64_EXP_BITS 11u
+#define A64_FP64_FRAC_BITS 52u
+
+static inline uint64_t a64_vfp_expand_imm(uint32_t imm8, uint32_t datasize) {
+  const uint32_t exp_bits = datasize == 64u ? A64_FP64_EXP_BITS : A64_FP32_EXP_BITS;
+  const uint32_t frac_bits = datasize == 64u ? A64_FP64_FRAC_BITS : A64_FP32_FRAC_BITS;
+  const uint64_t sign = (imm8 >> A64_FP_IMM8_SIGN_BIT) & 1u;
+  const uint64_t b = (imm8 >> A64_FP_IMM8_B_BIT) & 1u;
+  const uint32_t replicated = exp_bits - 3u; /* exponent = NOT(b) : Replicate(b, E-3) : c:d */
+  const uint64_t exponent = ((b ^ 1u) << (exp_bits - 1u)) | ((b ? a64_ones(replicated) : 0u) << 2u) |
+                            ((imm8 >> A64_FP_IMM8_EXP_LOW_POS) & A64_FP_IMM8_EXP_LOW_MASK);
+  const uint64_t fraction = (uint64_t)(imm8 & A64_FP_IMM8_FRAC_MASK) << (frac_bits - A64_FP_IMM8_FRAC_BITS);
+  return (sign << (exp_bits + frac_bits)) | (exponent << frac_bits) | fraction;
+}
+
 #endif /* SWITCH_CPU_A64_DECODE_SUPPORT_H */

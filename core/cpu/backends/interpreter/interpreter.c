@@ -20,8 +20,14 @@
  *     budget, so preemption never lands between a load-exclusive and its
  *     store-exclusive (DESIGN.md section 7).
  *
+ *   - SIMD&FP registers (FP-1): V0-V31 are 16 bytes each, little-endian. A
+ *     scalar write (a B/H/S/D load, an FMOV to Sd or Dd) zeros the rest of
+ *     the register. SIMD&FP loads and stores need no alignment; a pair moves
+ *     as one access, so a fault changes nothing.
+ *
  * Not implemented yet, so they exit through the undefined-instruction path:
- * FP/SIMD and the crypto extensions. Each is a follow-up on the Phase 2 list
+ * FP arithmetic, compares and conversions, vector (SIMD) instructions and the
+ * crypto extensions. Each is a follow-up on the Phase 2 list
  * (docs/DESIGN.md section 25). The ARMv8.1 LSE atomics are undefined on the
  * Cortex-A57 and stay that way.
  */
@@ -39,6 +45,9 @@
 #define BITS_64 64u
 #define MASK_32 0xFFFFFFFFull
 #define BYTES_IN_PAIR_MAX 16u
+#define VEC_BYTES CPU_VECTOR_REGISTER_BYTES
+#define VEC_PAIR_BYTES_MAX (2u * VEC_BYTES)
+#define VEC_HALF_BYTES 8u /* one 64-bit lane: Vn.D[0] is bytes 0-7, Vn.D[1] bytes 8-15 */
 #define INSTRUCTION_BYTES 4u
 #define INSTRUCTION_ALIGN_MASK (INSTRUCTION_BYTES - 1u)
 #define CONDITION_NEVER_ALIAS 15u
@@ -51,6 +60,12 @@
 typedef struct InterpreterState {
   CPU_Register_File regs;
 
+  /* SIMD&FP state, in the order of WASM_JIT.md J5.1's A64_State. FPCR and
+   * FPSR are 32-bit registers; their upper halves are RES0. */
+  _Alignas(16) uint8_t v[CPU_VECTOR_REGISTER_COUNT][CPU_VECTOR_REGISTER_BYTES];
+  uint32_t fpcr;
+  uint32_t fpsr;
+
   uint64_t fault_address;
   uint64_t cycles_consumed; /* retired during the latest run() or step() */
   uint64_t cycles_total;    /* retired since create: backs the system counter */
@@ -58,8 +73,6 @@ typedef struct InterpreterState {
   /* System registers HLE and guest code touch (see CPU_SYSREG_*). */
   uint64_t tpidrro_el0;
   uint64_t tpidr_el0;
-  uint64_t fpcr;
-  uint64_t fpsr;
 
   /* The exclusive monitor (WASM_JIT.md J7.4): opened by a load-exclusive on
    * its address, consumed by the next store-exclusive, closed by CLREX and by
@@ -107,6 +120,21 @@ static inline void write_gpr(InterpreterState *s, uint8_t field, bool field_is_s
   }
   SWITCH_ASSERT(field <= 30, "write_gpr: register field out of range");
   s->regs.x[field] = value;
+}
+
+/* Writes `size` bytes to the low end of Vn and zeros the rest (a scalar
+ * write, as every SIMD&FP load and FMOV to Sd/Dd does). */
+static inline void write_vec_scalar(InterpreterState *s, uint8_t field, const void *src, uint32_t size) {
+  SWITCH_ASSERT(field < CPU_VECTOR_REGISTER_COUNT && size <= VEC_BYTES, "write_vec_scalar: operand");
+  memset(s->v[field], 0, VEC_BYTES);
+  memcpy(s->v[field], src, size);
+}
+
+static inline uint64_t read_vec_u64(const InterpreterState *s, uint8_t field, uint32_t byte_offset) {
+  SWITCH_ASSERT(field < CPU_VECTOR_REGISTER_COUNT, "read_vec_u64: register field");
+  uint64_t value;
+  memcpy(&value, s->v[field] + byte_offset, sizeof(value));
+  return value;
 }
 
 static inline bool field_is_sp(const A64_Op_Info *info, uint8_t which) {
@@ -768,6 +796,95 @@ static Outcome exec_clrex(InterpreterState *s) {
   return retire_sequential(s);
 }
 
+/* ---- SIMD&FP loads and stores (FP-1) ---- */
+
+/* Rt is a V register; the base and offset registers are general-purpose. The
+ * register file is little-endian, so a store moves the low mem_bytes of Vt. */
+static Outcome exec_ldst_vec_single(InterpreterState *s, const A64_Insn *insn, const A64_Op_Info *info) {
+  const uint32_t mode = A64_AUX_FIELD(insn->aux, A64_AUX_LS_MODE_POS, A64_AUX_LS_MODE_MASK);
+  uint64_t writeback_value;
+  const uint64_t address = ldst_address(s, insn, info, mode, &writeback_value);
+  const uint32_t size = info->mem_bytes;
+  SWITCH_ASSERT(size <= VEC_BYTES, "ldst_vec_single: access size");
+
+  if (info->mem_kind == A64_MEM_STORE) {
+    if (!guest_write(s, address, s->v[insn->rd], size)) return OUTCOME_FAULT;
+  } else {
+    uint8_t buffer[VEC_BYTES];
+    if (!guest_read(s, address, buffer, size)) return OUTCOME_FAULT;
+    write_vec_scalar(s, insn->rd, buffer, size);
+  }
+  if (mode == A64_LS_MODE_PRE || mode == A64_LS_MODE_POST) {
+    write_gpr(s, insn->rn, true, writeback_value);
+  }
+  return retire_sequential(s);
+}
+
+static Outcome exec_ldst_vec_pair(InterpreterState *s, const A64_Insn *insn, const A64_Op_Info *info) {
+  const uint32_t mode = A64_AUX_FIELD(insn->aux, A64_AUX_LS_MODE_POS, A64_AUX_LS_MODE_MASK);
+  const uint64_t base = read_gpr(s, insn->rn, true);
+  const uint64_t address = (mode == A64_LS_MODE_POST) ? base : base + insn->imm;
+  const uint32_t size = info->mem_bytes;
+  uint8_t buffer[VEC_PAIR_BYTES_MAX];
+  SWITCH_ASSERT(2u * size <= sizeof(buffer), "ldst_vec_pair: element size");
+
+  /* Both elements move as one access (up to 32 bytes for a Q pair), so a
+   * fault on either leaves registers, base and memory untouched. */
+  if (info->mem_kind == A64_MEM_STORE) {
+    memcpy(buffer, s->v[insn->rd], size);
+    memcpy(buffer + size, s->v[insn->ra], size);
+    if (!guest_write(s, address, buffer, 2u * size)) return OUTCOME_FAULT;
+  } else {
+    if (!guest_read(s, address, buffer, 2u * size)) return OUTCOME_FAULT;
+    write_vec_scalar(s, insn->rd, buffer, size);
+    write_vec_scalar(s, insn->ra, buffer + size, size); /* Vt == Vt2: the second element wins */
+  }
+  if (mode == A64_LS_MODE_PRE || mode == A64_LS_MODE_POST) {
+    write_gpr(s, insn->rn, true, base + insn->imm);
+  }
+  return retire_sequential(s);
+}
+
+static Outcome exec_ldst_vec_literal(InterpreterState *s, const A64_Insn *insn, const A64_Op_Info *info) {
+  uint8_t buffer[VEC_BYTES];
+  SWITCH_ASSERT(info->mem_bytes <= sizeof(buffer), "ldst_vec_literal: access size");
+  if (!guest_read(s, s->regs.pc + insn->imm, buffer, info->mem_bytes)) return OUTCOME_FAULT;
+  write_vec_scalar(s, insn->rd, buffer, info->mem_bytes);
+  return retire_sequential(s);
+}
+
+/* ---- FMOV (FP-1): bit copies, independent of FPCR, no FPSR effect ---- */
+
+static Outcome exec_fp_mov_reg(InterpreterState *s, const A64_Insn *insn, const A64_Op_Info *info) {
+  uint8_t value[VEC_BYTES];
+  memcpy(value, s->v[insn->rn], VEC_BYTES); /* Vd == Vn is fine: copy first */
+  write_vec_scalar(s, insn->rd, value, info->datasize / BITS_PER_BYTE);
+  return retire_sequential(s);
+}
+
+static Outcome exec_fp_mov_imm(InterpreterState *s, const A64_Insn *insn, const A64_Op_Info *info) {
+  const uint64_t value = insn->imm;
+  write_vec_scalar(s, insn->rd, &value, info->datasize / BITS_PER_BYTE);
+  return retire_sequential(s);
+}
+
+static Outcome exec_fp_mov_to_gpr(InterpreterState *s, const A64_Insn *insn, const A64_Op_Info *info) {
+  const bool upper = (insn->aux & A64_AUX_BIT0) != 0;
+  const uint64_t value = read_vec_u64(s, insn->rn, upper ? VEC_HALF_BYTES : 0u);
+  write_gpr(s, insn->rd, false, value & width_mask(info->datasize));
+  return retire_sequential(s);
+}
+
+static Outcome exec_fp_mov_from_gpr(InterpreterState *s, const A64_Insn *insn, const A64_Op_Info *info) {
+  const uint64_t value = read_gpr(s, insn->rn, false) & width_mask(info->datasize);
+  if (insn->aux & A64_AUX_BIT0) {
+    memcpy(s->v[insn->rd] + VEC_HALF_BYTES, &value, sizeof(value)); /* Vd.D[1]: the lower half stays */
+  } else {
+    write_vec_scalar(s, insn->rd, &value, info->datasize / BITS_PER_BYTE);
+  }
+  return retire_sequential(s);
+}
+
 /* ---- System ---- */
 
 static bool sysreg_read(const InterpreterState *s, uint32_t encoding, uint64_t *value) {
@@ -790,8 +907,8 @@ static bool sysreg_write(InterpreterState *s, uint32_t encoding, uint64_t value)
   switch (encoding) {
     case CPU_SYSREG_TPIDR_EL0: s->tpidr_el0 = value; return true;
     case CPU_SYSREG_NZCV: set_nzcv(s, (uint32_t)(value >> CPU_PSTATE_NZCV_SHIFT) & 0xFu); return true;
-    case CPU_SYSREG_FPCR: s->fpcr = value; return true;
-    case CPU_SYSREG_FPSR: s->fpsr = value; return true;
+    case CPU_SYSREG_FPCR: s->fpcr = (uint32_t)value; return true; /* bits 63:32 are RES0 */
+    case CPU_SYSREG_FPSR: s->fpsr = (uint32_t)value; return true;
     default: return false; /* read-only at EL0, or not implemented */
   }
 }
@@ -875,6 +992,14 @@ static Outcome execute_one(InterpreterState *s) {
     case A64_FAMILY_LDST_LITERAL: return exec_ldst_literal(s, &insn, info);
     case A64_FAMILY_LDST_EXCL: return exec_ldst_excl(s, &insn, info);
     case A64_FAMILY_CLREX: return exec_clrex(s);
+    case A64_FAMILY_LDST_VEC_SINGLE: return exec_ldst_vec_single(s, &insn, info);
+    case A64_FAMILY_LDST_VEC_PAIR: return exec_ldst_vec_pair(s, &insn, info);
+    case A64_FAMILY_LDST_VEC_LITERAL: return exec_ldst_vec_literal(s, &insn, info);
+
+    case A64_FAMILY_FP_MOV_REG: return exec_fp_mov_reg(s, &insn, info);
+    case A64_FAMILY_FP_MOV_IMM: return exec_fp_mov_imm(s, &insn, info);
+    case A64_FAMILY_FP_MOV_TO_GPR: return exec_fp_mov_to_gpr(s, &insn, info);
+    case A64_FAMILY_FP_MOV_FROM_GPR: return exec_fp_mov_from_gpr(s, &insn, info);
 
     case A64_FAMILY_SYSREG_READ: return exec_sysreg_read(s, &insn, word);
     case A64_FAMILY_SYSREG_WRITE: return exec_sysreg_write(s, &insn, word);
@@ -975,6 +1100,21 @@ static CPU_Register_File *interpreter_get_register_file(CPU_State *state) {
   return &((InterpreterState *)state)->regs;
 }
 
+static void interpreter_get_vector_register(CPU_State *state, uint8_t index,
+                                            uint8_t out[CPU_VECTOR_REGISTER_BYTES]) {
+  if (index >= CPU_VECTOR_REGISTER_COUNT) {
+    memset(out, 0, CPU_VECTOR_REGISTER_BYTES);
+    return;
+  }
+  memcpy(out, ((InterpreterState *)state)->v[index], CPU_VECTOR_REGISTER_BYTES);
+}
+
+static void interpreter_set_vector_register(CPU_State *state, uint8_t index,
+                                            const uint8_t value[CPU_VECTOR_REGISTER_BYTES]) {
+  if (index >= CPU_VECTOR_REGISTER_COUNT) return;
+  memcpy(((InterpreterState *)state)->v[index], value, CPU_VECTOR_REGISTER_BYTES);
+}
+
 static uint64_t interpreter_get_sys_reg(CPU_State *state, uint32_t encoding) {
   uint64_t value = 0;
   (void)sysreg_read((InterpreterState *)state, encoding, &value);
@@ -1026,6 +1166,8 @@ const CPU_Backend CPU_BACKEND_INTERPRETER = {
     .get_pstate = interpreter_get_pstate,
     .set_pstate = interpreter_set_pstate,
     .get_register_file = interpreter_get_register_file,
+    .get_vector_register = interpreter_get_vector_register,
+    .set_vector_register = interpreter_set_vector_register,
     .get_sys_reg = interpreter_get_sys_reg,
     .set_sys_reg = interpreter_set_sys_reg,
     .invalidate_cache = interpreter_invalidate_cache,
