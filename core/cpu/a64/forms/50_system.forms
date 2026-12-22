@@ -48,6 +48,12 @@ form {OP}
   aux CRm
   kind barrier
 
+# CLREX closes the exclusive monitor. CRm is ignored (the assemblers default
+# it to 15).
+form CLREX
+  family CLREX
+  enc 1101010100 0 00 011 0011 CRm:4 010 11111
+
 # MRS/MSR (register): imm is the encoding in instruction bits [20:5], the
 # layout CPU_SYSREG_ENCODE (cpu.h) produces.
 form MRS
