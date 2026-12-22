@@ -84,9 +84,16 @@ typedef enum A64_Mem_Kind {
  * registers, Vt to Vt + mem_count - 1, wrapping from V31 to V0 (the
  * structure loads and stores, SIMD-3). */
 #define A64_VEC_LIST 0x10u
+/* With A64_VEC_RN: the field starts a list of consecutive V registers, Vn to
+ * Vn + length - 1, wrapping from V31 to V0; the length is in aux (TBL and
+ * TBX, A64_AUX_VTBL). */
+#define A64_VEC_RN_LIST 0x20u
 
 /* Registers written without a record field. */
 #define A64_IMPLICIT_X30 0x01u   /* BL, BLR: the link register */
+/* Saturating integer SIMD: may set FPSR.QC (bit 27). It never clears it,
+ * and no other FPSR bit changes. */
+#define A64_IMPLICIT_FPSR_QC 0x02u
 
 /* NZCV masks, in the order of the architectural nzcv nibble. */
 #define A64_FLAG_N 0x8u
@@ -618,6 +625,129 @@ typedef struct A64_Op_Info {
 #define A64_AUX_VFP_CVT(kind, wide_is_double, upper)                                \
   ((uint32_t)(kind) | ((uint32_t)(wide_is_double) << A64_AUX_VFPCVT_DOUBLE_POS) | \
    ((uint32_t)(upper) << A64_AUX_VFPCVT_UPPER_POS))
+
+/* Advanced SIMD integer, second part (SIMD-4): saturating arithmetic,
+ * long, wide and narrow ("three different") forms, by-element forms, the
+ * scalar integer forms and the table lookups. Vector forms keep datasize as
+ * the vector width (the encoding's Q); scalar forms give the width of the
+ * scalar result. Every form that can saturate has A64_IMPLICIT_FPSR_QC.
+ *   VEC_ARITH3, VEC_ARITH1, VEC_SHIFT_IMM, VEC_REDUCE gain the codes below,
+ *                           in their SIMD-1 layouts. ADDP (scalar) is
+ *                           VEC_REDUCE with A64_VREDUCE_ADDV over 2D, and
+ *                           DUP (element, scalar) is VEC_DUP_ELEM with
+ *                           datasize the element width.
+ *   VEC_ARITH3_SCALAR       A64_AUX_VEC(size, op), op an A64_VEC3_* code
+ *   VEC_ARITH1_SCALAR       A64_AUX_VEC_MISC(size, op, 0), op an A64_VEC2_*
+ *                           code; for SQXTN, UQXTN and SQXTUN size is the
+ *                           destination's
+ *   VEC_SHIFT_IMM_SCALAR    A64_AUX_VEC_SHIFT(size, op, shift, 0); for the
+ *                           narrowing shifts size is the destination's
+ *   VEC_ARITH3_DIFF         A64_AUX_VEC_LONG: [1:0] size of the narrow
+ *                           elements, [7:2] U:opcode (A64_VEC3D_*), [8]
+ *                           upper half (the "2" forms), [9] scalar
+ *   VEC_ELEM                A64_AUX_VEC_ELEM: [1:0] size (1 H, 2 S) of the
+ *                           multiplied elements, [7:2] U:opcode (A64_VELEM_*),
+ *                           [8] upper half, [9] scalar, [12:10] index of the
+ *                           Vm element. With H elements Vm is V0-V15.
+ *   VEC_TABLE               A64_AUX_VTBL: [1:0] table registers - 1, [2] TBX */
+
+/* Three registers, same arrangement (VEC_ARITH3, VEC_ARITH3_SCALAR). */
+#define A64_VEC3_SQADD 0x01u
+#define A64_VEC3_SQSUB 0x05u
+#define A64_VEC3_SQSHL 0x09u
+#define A64_VEC3_SQRSHL 0x0Bu
+#define A64_VEC3_SQDMULH 0x16u
+#define A64_VEC3_UQADD 0x21u
+#define A64_VEC3_UQSUB 0x25u
+#define A64_VEC3_UQSHL 0x29u
+#define A64_VEC3_UQRSHL 0x2Bu
+#define A64_VEC3_PMUL 0x33u
+#define A64_VEC3_SQRDMULH 0x36u
+
+/* Two registers, miscellaneous (VEC_ARITH1, VEC_ARITH1_SCALAR). SQXTN,
+ * UQXTN, SQXTUN and SHLL keep the upper-half bit of A64_AUX_VEC_MISC. */
+#define A64_VEC2_SADDLP 0x02u
+#define A64_VEC2_SUQADD 0x03u
+#define A64_VEC2_SADALP 0x06u
+#define A64_VEC2_SQABS 0x07u
+#define A64_VEC2_SQXTN 0x14u
+#define A64_VEC2_UADDLP 0x22u
+#define A64_VEC2_USQADD 0x23u
+#define A64_VEC2_UADALP 0x26u
+#define A64_VEC2_SQNEG 0x27u
+#define A64_VEC2_SQXTUN 0x32u
+#define A64_VEC2_SHLL 0x33u
+#define A64_VEC2_UQXTN 0x34u
+
+/* Shift by immediate (VEC_SHIFT_IMM, VEC_SHIFT_IMM_SCALAR). */
+#define A64_VSHIFT_SQSHL 0x0Eu
+#define A64_VSHIFT_SQSHRN 0x12u
+#define A64_VSHIFT_SQRSHRN 0x13u
+#define A64_VSHIFT_SQSHLU 0x2Cu
+#define A64_VSHIFT_UQSHL 0x2Eu
+#define A64_VSHIFT_SQSHRUN 0x30u
+#define A64_VSHIFT_SQRSHRUN 0x31u
+#define A64_VSHIFT_UQSHRN 0x32u
+#define A64_VSHIFT_UQRSHRN 0x33u
+
+/* Three registers, different arrangements: U:opcode. */
+#define A64_AUX_VEC_UPPER_POS 8u
+#define A64_AUX_VEC_SCALAR_POS 9u
+#define A64_AUX_VEC_LONG(size, op, upper, scalar)                               \
+  (A64_AUX_VEC(size, op) | ((uint32_t)(upper) << A64_AUX_VEC_UPPER_POS) | \
+   ((uint32_t)(scalar) << A64_AUX_VEC_SCALAR_POS))
+#define A64_VEC3D_SADDL 0x00u
+#define A64_VEC3D_SADDW 0x01u
+#define A64_VEC3D_SSUBL 0x02u
+#define A64_VEC3D_SSUBW 0x03u
+#define A64_VEC3D_ADDHN 0x04u
+#define A64_VEC3D_SABAL 0x05u
+#define A64_VEC3D_SUBHN 0x06u
+#define A64_VEC3D_SABDL 0x07u
+#define A64_VEC3D_SMLAL 0x08u
+#define A64_VEC3D_SQDMLAL 0x09u
+#define A64_VEC3D_SMLSL 0x0Au
+#define A64_VEC3D_SQDMLSL 0x0Bu
+#define A64_VEC3D_SMULL 0x0Cu
+#define A64_VEC3D_SQDMULL 0x0Du
+#define A64_VEC3D_PMULL 0x0Eu
+#define A64_VEC3D_UADDL 0x20u
+#define A64_VEC3D_UADDW 0x21u
+#define A64_VEC3D_USUBL 0x22u
+#define A64_VEC3D_USUBW 0x23u
+#define A64_VEC3D_RADDHN 0x24u
+#define A64_VEC3D_UABAL 0x25u
+#define A64_VEC3D_RSUBHN 0x26u
+#define A64_VEC3D_UABDL 0x27u
+#define A64_VEC3D_UMLAL 0x28u
+#define A64_VEC3D_UMLSL 0x2Au
+#define A64_VEC3D_UMULL 0x2Cu
+
+/* By element: U:opcode. */
+#define A64_AUX_VELEM_INDEX_POS 10u
+#define A64_AUX_VELEM_INDEX_MASK 0x7u
+#define A64_AUX_VEC_ELEM(size, op, upper, scalar, index) \
+  (A64_AUX_VEC_LONG(size, op, upper, scalar) | ((uint32_t)(index) << A64_AUX_VELEM_INDEX_POS))
+#define A64_VELEM_SMLAL 0x02u
+#define A64_VELEM_SQDMLAL 0x03u
+#define A64_VELEM_SMLSL 0x06u
+#define A64_VELEM_SQDMLSL 0x07u
+#define A64_VELEM_MUL 0x08u
+#define A64_VELEM_SMULL 0x0Au
+#define A64_VELEM_SQDMULL 0x0Bu
+#define A64_VELEM_SQDMULH 0x0Cu
+#define A64_VELEM_SQRDMULH 0x0Du
+#define A64_VELEM_MLA 0x20u
+#define A64_VELEM_UMLAL 0x22u
+#define A64_VELEM_MLS 0x24u
+#define A64_VELEM_UMLSL 0x26u
+#define A64_VELEM_UMULL 0x2Au
+
+/* TBL, TBX. */
+#define A64_AUX_VTBL_LEN_MASK 0x3u
+#define A64_AUX_VTBL_TBX_POS 2u
+#define A64_AUX_VTBL(length, is_tbx) \
+  ((uint32_t)((length) - 1u) | ((uint32_t)(is_tbx) << A64_AUX_VTBL_TBX_POS))
 
 /* SVC, BRK: aux is the 16-bit immediate. HINT: aux is CRm:op2 (7 bits).
  * BARRIER: aux is CRm. MRS, MSR: imm is the system register's encoding
