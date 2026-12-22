@@ -8,7 +8,9 @@
  *            -> nso_open -> nso_read_segment,
  *   nca_open -> nca_probe_section -> romfs_open -> romfs_find_file, and
  *   emulator_load_program over the same NCA: the whole of §12 steps 1-4
- *   ending in an armed main-thread register file.
+ *   ending in an armed main-thread register file, and
+ *   emulator_load_program over a homebrew NRO whose .text is real A64:
+ *   on an executing backend it runs to its first SVC.
  *
  * Each parser has its own unit test; this proves the seams between them
  * (section slices feeding the next parser, arena sharing, error codes
@@ -19,9 +21,11 @@
 
 #include "common/arena.h"
 #include "emulator.h"
+#include "hle/kernel/svc_memory.h"
 #include "hle/loader/exefs.h"
 #include "hle/loader/nca_parse.h"
 #include "hle/loader/npdm.h"
+#include "hle/loader/nro.h"
 #include "hle/loader/nso.h"
 #include "hle/loader/romfs.h"
 #include "loader_fixtures.h"
@@ -37,6 +41,129 @@ static uint8_t k_rtld_text[0x200];
 static uint8_t k_main_text[0x1000 + 40];
 static const char k_main_data[] = "main-data-segment";
 static const char k_texture[] = "texture-bytes";
+
+/* The homebrew NRO: .text at 0 (one page), .rodata at
+ * 0x1000, .data at 0x2000 (16 bytes) + 0x100 of .bss. Encodings from
+ * llvm-mc, cross-checked by hand for B, ADR and SVC. The first word
+ * branches over the header (bytes 0x10..0x80 are the NRO header). */
+#define NRO_RODATA_OFFSET 0x1000u
+#define NRO_DATA_OFFSET 0x2000u
+#define NRO_BSS_BYTES 0x100u
+#define NRO_SVC_QUERY_MEMORY 0x06u
+#define NRO_RODATA_VALUE 0x1111222233334444ull
+#define NRO_DATA_VALUE 0x0101010101010101ull
+typedef struct NRO_Insn {
+  uint32_t offset;
+  uint32_t word;
+} NRO_Insn;
+static const NRO_Insn k_nro_program[] = {
+    {0x00, 0x14000020u}, /* b #0x80 */
+    {0x80, 0xAA0003F3u}, /* mov x19, x0 */
+    {0x84, 0xAA0103F4u}, /* mov x20, x1 */
+    {0x88, 0x10007BC2u}, /* adr x2, .rodata */
+    {0x8C, 0xF9400043u}, /* ldr x3, [x2] */
+    {0x90, 0x1000FB84u}, /* adr x4, .data */
+    {0x94, 0xF9400085u}, /* ldr x5, [x4] */
+    {0x98, 0x8B050066u}, /* add x6, x3, x5 */
+    {0x9C, 0xF9000486u}, /* str x6, [x4, #8]  (.data) */
+    {0xA0, 0xF9000886u}, /* str x6, [x4, #16] (.bss) */
+    {0xA4, 0xF9400C87u}, /* ldr x7, [x4, #24] (.bss, zero) */
+    {0xA8, 0x91008080u}, /* add x0, x4, #32   (MemoryInfo out, .bss) */
+    {0xAC, 0x10FFFAA2u}, /* adr x2, .text */
+    {0xB0, 0xD40000C1u}, /* svc #0x6 (QueryMemory) */
+    {0xB4, 0x14000000u}, /* b . */
+};
+#define NRO_SVC_OFFSET 0xB0u
+
+static void put_word(uint8_t *at, uint32_t word) {
+  at[0] = (uint8_t)word;
+  at[1] = (uint8_t)(word >> 8);
+  at[2] = (uint8_t)(word >> 16);
+  at[3] = (uint8_t)(word >> 24);
+}
+
+/* emulator_load_program sniffs the NRO0 magic and runs the homebrew
+ * path; on the interpreter the program runs to its SVC. */
+static void test_nro_end_to_end(void) {
+  static uint8_t text[0x100];
+  memset(text, 0, sizeof(text));
+  for (size_t i = 0; i < sizeof(k_nro_program) / sizeof(k_nro_program[0]); i++) {
+    put_word(text + k_nro_program[i].offset, k_nro_program[i].word);
+  }
+  uint8_t rodata[8];
+  uint8_t data[16];
+  memset(data, 0, sizeof(data));
+  for (int i = 0; i < 8; i++) {
+    rodata[i] = (uint8_t)(NRO_RODATA_VALUE >> (8 * i));
+    data[i] = (uint8_t)(NRO_DATA_VALUE >> (8 * i));
+  }
+  Fixture_NRO_Params p;
+  memset(&p, 0, sizeof(p));
+  p.text = text + FIXTURE_NRO_HEADER_SIZE;
+  p.text_size = sizeof(text) - FIXTURE_NRO_HEADER_SIZE;
+  p.rodata = rodata;
+  p.rodata_size = sizeof(rodata);
+  p.data = data;
+  p.data_size = sizeof(data);
+  p.bss_size = NRO_BSS_BYTES;
+  p.append_assets = true; /* a real .nro carries ASET; it must not matter */
+  Fixture_Buffer image;
+  fixture_build_nro(&p, &image);
+  const Byte_Source source = byte_source_from_memory(image.bytes, image.size);
+
+  Emulator emu;
+  CHECK_OK(emulator_create(&emu));
+  CHECK_OK(emulator_load_program(&emu, &source, 0));
+  CHECK(emu.program_loaded);
+  CHECK(emu.process.module_count == 1);
+  CHECK(strcmp(emu.process.modules[0].name, PROCESS_NRO_MODULE_NAME) == 0);
+  CHECK(strcmp(emu.process.npdm.name, PROCESS_NRO_MODULE_NAME) == 0);
+  const uint64_t base = ADDRESS_SPACE_39_START;
+  CHECK(emu.process.entry_point == base);
+  const CPU_Backend *cpu = emu.cpu_backend;
+  const CPU_Register_File *regs = cpu->get_register_file(emu.cpu_state);
+  CHECK(regs->pc == base && regs->x[0] == 0 && regs->x[1] == PROCESS_MAIN_THREAD_HANDLE);
+
+  if (strcmp(cpu->name, "noop") == 0) {
+    CHECK(emulator_run(&emu, 100) == CPU_EXIT_CYCLES_ELAPSED);
+  } else {
+    CHECK(emulator_run(&emu, 100) == CPU_EXIT_SVC);
+    regs = cpu->get_register_file(emu.cpu_state);
+    CHECK(regs->pc == base + NRO_SVC_OFFSET + 4);
+    CHECK(regs->x[19] == 0);                          /* entry X0 */
+    CHECK(regs->x[20] == PROCESS_MAIN_THREAD_HANDLE); /* entry X1 */
+    CHECK(regs->x[7] == 0);                           /* .bss read as zero */
+    CHECK(regs->x[0] == HLE_RESULT_SUCCESS);
+    const uint64_t sum = NRO_RODATA_VALUE + NRO_DATA_VALUE;
+    const uint64_t data_gva = base + NRO_DATA_OFFSET;
+    uint64_t value = 0;
+    CHECK_OK(vmm_read_block(emu.vmm, data_gva, &value, sizeof(value)));
+    CHECK(value == NRO_DATA_VALUE);
+    CHECK_OK(vmm_read_block(emu.vmm, data_gva + 8, &value, sizeof(value)));
+    CHECK(value == sum);
+    CHECK_OK(vmm_read_block(emu.vmm, data_gva + 16, &value, sizeof(value)));
+    CHECK(value == sum);
+    /* QueryMemory on .text: one RX page at the image base. */
+    HLE_Memory_Info info;
+    CHECK_OK(vmm_read_block(emu.vmm, data_gva + 32, &info, sizeof(info)));
+    CHECK(info.addr == base && info.size == VMM_PAGE_SIZE && info.perm == VMM_PERM_RX);
+  }
+  /* .text is not writable by the guest. */
+  VMM_Region_Info region;
+  CHECK_OK(vmm_query(emu.vmm, base, &region));
+  CHECK(region.is_mapped && region.perms == VMM_PERM_RX);
+  emulator_unload_program(&emu);
+  CHECK(emu.pages.used_bytes == 0);
+
+  /* A corrupt NRO (bad version) fails cleanly; nothing stays mapped. */
+  image.bytes[0x14] = 1;
+  CHECK_CODE(emulator_load_program(&emu, &source, 0), RESULT_INVALID_ARGUMENT);
+  CHECK(!emu.program_loaded);
+  CHECK_OK(vmm_query(emu.vmm, base, &region));
+  CHECK(!region.is_mapped);
+  emulator_destroy(&emu);
+  fixture_buffer_free(&image);
+}
 
 int main(void) {
   /* Build main.npdm, wrap it and two NSO stand-ins in a PFS0, put a RomFS
@@ -229,6 +356,7 @@ int main(void) {
   fixture_buffer_free(&main_nso_image);
   fixture_buffer_free(&rtld_nso_image);
   fixture_buffer_free(&npdm_image);
+  test_nro_end_to_end();
   printf("[loader_smoke] passed\n");
   return 0;
 }
