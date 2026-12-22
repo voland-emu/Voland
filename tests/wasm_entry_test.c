@@ -12,6 +12,7 @@
 #include "hle/kernel/scheduler.h"
 #include "loader_fixtures.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -137,7 +138,7 @@ static void test_running_pause_resume(void) {
   CHECK(heartbeat() >= SLICE_CAP * SLICE_MS);
   /* A clock that went backwards, negative or NaN, is not a crash. */
   (void)emulator_run_slice_ffi(SLICE_MS, -5.0);
-  (void)emulator_run_slice_ffi(SLICE_MS, 0.0 / 0.0);
+  (void)emulator_run_slice_ffi(SLICE_MS, NAN);
 
   emulator_pause_ffi();
   const uint32_t paused_at = heartbeat();
