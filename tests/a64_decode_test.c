@@ -155,11 +155,33 @@ static void test_metadata(void) {
   CHECK(info_of(A64_OP_LDRX_UIMM)->vec_reads == 0 && info_of(A64_OP_LDRX_UIMM)->vec_writes == 0);
   CHECK(info_of(A64_OP_ADD_IMM_X)->vec_reads == 0 && info_of(A64_OP_ADD_IMM_X)->vec_writes == 0);
 
-  /* Every form is interpreter-only for now (J4.6), has a name, and a family. */
+  /* FP-2 metadata. */
+  const A64_Op_Info *fadd_d = info_of(A64_OP_FADD_D);
+  CHECK(fadd_d->family == A64_FAMILY_FP_ARITH2 && fadd_d->datasize == 64);
+  CHECK(fadd_d->vec_reads == (A64_VEC_RN | A64_VEC_RM) && fadd_d->vec_writes == A64_VEC_RD);
+  CHECK(fadd_d->gpr_reads == 0 && fadd_d->gpr_writes == 0 && fadd_d->flags_written == 0);
+  CHECK(fadd_d->fp_mode_dependent == 1 && fadd_d->mem_kind == A64_MEM_NONE);
+  CHECK(info_of(A64_OP_FABS_S)->fp_mode_dependent == 0 && info_of(A64_OP_FNEG_D)->fp_mode_dependent == 0);
+  CHECK(info_of(A64_OP_FSQRT_D)->fp_mode_dependent == 1 && info_of(A64_OP_FSQRT_D)->vec_reads == A64_VEC_RN);
+  CHECK(info_of(A64_OP_FMADD_S)->vec_reads == (A64_VEC_RN | A64_VEC_RM | A64_VEC_RA));
+  CHECK(info_of(A64_OP_FNMSUB_D)->vec_writes == A64_VEC_RD && info_of(A64_OP_FNMSUB_D)->datasize == 64);
+  const A64_Op_Info *fcmp_s = info_of(A64_OP_FCMP_S);
+  CHECK(fcmp_s->vec_reads == (A64_VEC_RN | A64_VEC_RM) && fcmp_s->vec_writes == 0);
+  CHECK(fcmp_s->flags_written == (A64_FLAG_N | A64_FLAG_Z | A64_FLAG_C | A64_FLAG_V) && fcmp_s->flags_read == 0);
+  CHECK(info_of(A64_OP_FCMPE_ZERO_D)->vec_reads == A64_VEC_RN && info_of(A64_OP_FCMPE_ZERO_D)->fp_mode_dependent == 1);
+  CHECK(info_of(A64_OP_FCCMP_D)->flags_read == 0xFu && info_of(A64_OP_FCCMP_D)->flags_written == 0xFu);
+  const A64_Op_Info *fcsel_s = info_of(A64_OP_FCSEL_S);
+  CHECK(fcsel_s->flags_read == 0xFu && fcsel_s->flags_written == 0 && fcsel_s->fp_mode_dependent == 0);
+  CHECK(fcsel_s->vec_reads == (A64_VEC_RN | A64_VEC_RM) && fcsel_s->vec_writes == A64_VEC_RD);
+
+  /* Every form is interpreter-only for now (J4.6), has a name, and a family.
+   * Only FP data processing depends on FPCR's mode bits. */
   for (uint32_t op = 1; op < A64_OP_COUNT; op++) {
     const A64_Op_Info *info = info_of((A64_Op)op);
     CHECK(info->family != A64_FAMILY_NONE && info->family < A64_FAMILY_COUNT);
-    CHECK(info->jit_tier == 0 && info->fp_mode_dependent == 0);
+    CHECK(info->jit_tier == 0);
+    CHECK(!info->fp_mode_dependent ||
+          (info->family >= A64_FAMILY_FP_ARITH1 && info->family <= A64_FAMILY_FP_CCMP));
     CHECK(info->kind <= A64_KIND_WAIT);
     CHECK(a64_op_name((uint16_t)op) != NULL && a64_op_name((uint16_t)op)[0] != '\0');
     CHECK(info->mem_kind == A64_MEM_NONE ? info->mem_count == 0 : info->mem_count >= 1);
@@ -204,7 +226,9 @@ static void test_rejections(void) {
   expect_rejected(0xFA420034u, "ccmp with bit 4 set");
   expect_rejected(0xD5204BABu, "mrs with op0 < 2");
   /* Not decoded yet: each is a Phase 2 follow-up and must reach the undefined exit. */
-  expect_rejected(0x1E622820u, "fadd d0, d1, d2");
+  expect_rejected(0x1E22C020u, "fcvt d0, s1 (FP-3)");
+  expect_rejected(0x1E244020u, "frintn s0, s1 (FP-3)");
+  expect_rejected(0x1E380020u, "fcvtzs w0, s1 (FP-3)");
   expect_rejected(0x4C407800u, "ld1 {v0.4s}, [x0]");
   expect_rejected(0x9E780020u, "fcvtzs x0, d1");
   expect_rejected(0x1E620020u, "scvtf d0, w1");
@@ -234,6 +258,19 @@ static void test_rejections(void) {
   expect_rejected(0x1E201020u, "fmov s0, #2.0 with imm5 != 0");
   expect_rejected(0x9E204020u, "fmov s0, s1 with M = 1");
   expect_rejected(0x3E204020u, "fmov s0, s1 with S = 1");
+  /* FP data processing (FP-2): FP16 is ARMv8.2; the rest are unallocated. */
+  expect_rejected(0x1EE22820u, "fadd h0, h1, h2: ARMv8.2 FP16");
+  expect_rejected(0x1FC20C20u, "fmadd h0, h1, h2, h3: ARMv8.2 FP16");
+  expect_rejected(0x1EE20C20u, "fcsel h0, h1, h2, eq: ARMv8.2 FP16");
+  expect_rejected(0x1EA22820u, "fadd with type 10");
+  expect_rejected(0x1E229820u, "fp 2-source opcode 9");
+  expect_rejected(0x1E22F820u, "fp 2-source opcode 15");
+  expect_rejected(0x9E622820u, "fadd d0, d1, d2 with M = 1");
+  expect_rejected(0x3E622820u, "fadd d0, d1, d2 with S = 1");
+  expect_rejected(0x9F420C20u, "fmadd d0, d1, d2, d3 with M = 1");
+  expect_rejected(0x1E212008u, "fcmp s0, #0.0 with Rm != 0");
+  expect_rejected(0x1E212001u, "fcmp with opcode2 low bits set");
+  expect_rejected(0x1E216000u, "fcmp with op = 01");
 
   /* The rest of the load/store-exclusive class: ARMv8.1 (not on the Cortex-A57) or unallocated. */
   expect_rejected(0xC8A07C41u, "cas x0, x1, [x2]: ARMv8.1 LSE");

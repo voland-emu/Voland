@@ -9,6 +9,7 @@
 
 #include "a64_harness.h"
 #include "common/virtual_time.h"
+#include "cpu/a64/fp.h"
 
 #define INSN_SUBS_X0_X0_1 0xF1000400u  /* subs x0, x0, #1 */
 #define INSN_BNE_BACK_4 0x54FFFFE1u    /* b.ne #-4 */
@@ -68,6 +69,13 @@
 #define INSN_LDR_Q1_X2 0x3DC00041u            /* ldr q1, [x2] */
 #define INSN_FMOV_X3_D1 0x9E660023u           /* fmov x3, d1 */
 #define INSN_FMOV_X4_V1D1 0x9EAE0024u         /* fmov x4, v1.d[1] */
+#define INSN_FMOV_D0_XZR 0x9E6703E0u          /* fmov d0, xzr */
+#define INSN_FMOV_D1_X1 0x9E670021u           /* fmov d1, x1 */
+#define INSN_FMOV_D2_X2 0x9E670042u           /* fmov d2, x2 */
+#define INSN_FADD_D0_D0_D1 0x1E612800u        /* fadd d0, d0, d1 */
+#define INSN_ADD_X3_X3_1 0x91000463u          /* add x3, x3, #1 */
+#define INSN_FCMP_D0_D2 0x1E622000u           /* fcmp d0, d2 */
+#define INSN_BMI_BACK_12 0x54FFFFA4u          /* b.mi #-12 */
 /* ldp q0, q0, [x1]: CONSTRAINED UNPREDICTABLE (Rt == Rt2), so LLVM refuses
  * it; hand-packed from the pair encoding (opc 10, V 1, mode 010, L 1). */
 #define INSN_LDP_Q0_Q0_X1 0xAD400020u
@@ -269,11 +277,11 @@ static void test_breakpoint_and_undefined(void) {
   CHECK(h.cpu->get_fault_address(state) == HARNESS_CODE_BASE);
   CHECK(h.cpu->get_cycles_consumed(state) == 0); /* an undefined instruction does not retire */
 
-  /* A real instruction that the decoder does not cover yet (fadd d0, d1, d2) takes the same path. */
-  const uint32_t fadd[] = {0x1E622820u};
-  harness_write_code(&h, HARNESS_CODE_BASE, fadd, 1);
+  /* A real instruction that the decoder does not cover yet (fcvt d0, s1, FP-3) takes the same path. */
+  const uint32_t fcvt[] = {0x1E22C020u};
+  harness_write_code(&h, HARNESS_CODE_BASE, fcvt, 1);
   regs->pc = HARNESS_CODE_BASE;
-  CHECK(h.cpu->step(state) == CPU_EXIT_FAULT && rec.undefined_word == 0x1E622820u);
+  CHECK(h.cpu->step(state) == CPU_EXIT_FAULT && rec.undefined_word == 0x1E22C020u);
 
   /* Writing a read-only system register is undefined at EL0, not silently ignored. */
   const uint32_t msr_ro[] = {INSN_MSR_TPIDRRO};
@@ -706,6 +714,15 @@ static void check_vector_accessors(const CPU_Backend *cpu, CPU_State *state) {
   cpu->set_sys_reg(state, CPU_SYSREG_FPSR, 0x8000000000000001ull);
   CHECK(cpu->get_sys_reg(state, CPU_SYSREG_FPCR) == 0x03C00000u);
   CHECK(cpu->get_sys_reg(state, CPU_SYSREG_FPSR) == 0x1u);
+
+  /* Only the implemented bits stick: no trap enables, no FZ16 (fp.h). */
+  cpu->set_sys_reg(state, CPU_SYSREG_FPCR, ~0ull);
+  cpu->set_sys_reg(state, CPU_SYSREG_FPSR, ~0ull);
+  CHECK(cpu->get_sys_reg(state, CPU_SYSREG_FPCR) == A64_FPCR_WRITE_MASK);
+  CHECK(cpu->get_sys_reg(state, CPU_SYSREG_FPSR) == A64_FPSR_WRITE_MASK);
+  CHECK(A64_FPCR_WRITE_MASK == 0x07F70000u && A64_FPSR_WRITE_MASK == 0xF800009Fu);
+  cpu->set_sys_reg(state, CPU_SYSREG_FPCR, 0);
+  cpu->set_sys_reg(state, CPU_SYSREG_FPSR, 0);
 }
 
 static void test_vector_register_accessors(void) {
@@ -824,6 +841,28 @@ static void test_vector_copy_loop(void) {
   CHECK(tail == 0); /* nothing past the end */
 }
 
+/* Adds 0.1 until the sum is no longer below 1.0: in binary64 ten steps
+ * give 0.9999999999999999, so it takes eleven. Every add is inexact, yet
+ * FPSR stays 0: the cumulative bits are never set (DESIGN.md section 9). */
+#define FP_STEP_TENTH 0x3FB999999999999Aull
+#define FP_ONE 0x3FF0000000000000ull
+#define FP_LOOP_SUM 0x3FF1999999999999ull
+#define FP_LOOP_STEPS 11u
+
+static void test_fp_accumulate_loop(void) {
+  const uint32_t code[] = {INSN_FMOV_D0_XZR, INSN_FMOV_D1_X1, INSN_FMOV_D2_X2, INSN_FADD_D0_D0_D1,
+                           INSN_ADD_X3_X3_1, INSN_FCMP_D0_D2, INSN_BMI_BACK_12, INSN_SVC_1};
+  load(code, sizeof(code) / sizeof(code[0]));
+  h.regs->x[1] = FP_STEP_TENTH;
+  h.regs->x[2] = FP_ONE;
+  h.regs->x[3] = 0;
+  run_to_svc();
+  CHECK(h.regs->x[3] == FP_LOOP_STEPS);
+  check_vec(0, FP_LOOP_SUM, 0);
+  CHECK((h.regs->pstate >> CPU_PSTATE_NZCV_SHIFT) == A64_FP_NZCV_GREATER);
+  CHECK(h.cpu->get_sys_reg(h.state, CPU_SYSREG_FPSR) == 0);
+}
+
 /* General registers through a Q register and memory, and back. */
 static void test_vector_fmov_round_trip(void) {
   const uint32_t code[] = {INSN_FMOV_D0_X0, INSN_FMOV_V0D1_X1, INSN_STR_Q0_X2, INSN_LDR_Q1_X2,
@@ -892,6 +931,7 @@ int main(void) {
   test_vector_page_crossing();
   test_vector_copy_loop();
   test_vector_fmov_round_trip();
+  test_fp_accumulate_loop();
   test_vector_pair_same_register();
   test_backend_identity();
   harness_destroy(&h);
