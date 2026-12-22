@@ -98,7 +98,7 @@ form {ACC}_REG
 
 # Pairs: opc 0 S, 1 D, 2 Q (opc 3 is unallocated). imm7 is scaled by the
 # element size; ra carries Vt2. The non-temporal forms (LDNP/STNP, mode 0)
-# are not decoded, as for the general-purpose pairs.
+# follow; see 40_ldst.forms.
 group VPAIR: STP_S(opc=0,l=0,bytes=4,dsz=32,scale=2,mem=store,vr=rd ra,vw=-) LDP_S(opc=0,l=1,bytes=4,dsz=32,scale=2,mem=load,vr=-,vw=rd ra) STP_D(opc=1,l=0,bytes=8,dsz=64,scale=3,mem=store,vr=rd ra,vw=-) LDP_D(opc=1,l=1,bytes=8,dsz=64,scale=3,mem=load,vr=-,vw=rd ra) STP_Q(opc=2,l=0,bytes=16,dsz=128,scale=4,mem=store,vr=rd ra,vw=-) LDP_Q(opc=2,l=1,bytes=16,dsz=128,scale=4,mem=load,vr=-,vw=rd ra)
 
 form {ACC}_{MODE}
@@ -114,6 +114,23 @@ form {ACC}_{MODE}
   datasize $dsz
   reads rn:sp
   writes $wb
+  vreads $vr
+  vwrites $vw
+  mem $mem $bytes pair
+
+# Non-temporal pairs (LDNP/STNP): mode 000, offset only, executed as LDP/STP
+# (see 40_ldst.forms). opc 3 is unallocated, as for the other pairs.
+form {ACC}
+  vary ACC: STNP_S(opc=0,l=0,bytes=4,dsz=32,scale=2,mem=store,vr=rd ra,vw=-) LDNP_S(opc=0,l=1,bytes=4,dsz=32,scale=2,mem=load,vr=-,vw=rd ra) STNP_D(opc=1,l=0,bytes=8,dsz=64,scale=3,mem=store,vr=rd ra,vw=-) LDNP_D(opc=1,l=1,bytes=8,dsz=64,scale=3,mem=load,vr=-,vw=rd ra) STNP_Q(opc=2,l=0,bytes=16,dsz=128,scale=4,mem=store,vr=rd ra,vw=-) LDNP_Q(opc=2,l=1,bytes=16,dsz=128,scale=4,mem=load,vr=-,vw=rd ra)
+  family LDST_VEC_PAIR
+  enc $opc:2 101 1 000 $l imm7:7 Rt2:5 Rn:5 Rt:5
+  rd Rt
+  rn Rn
+  ra Rt2
+  imm A64_SEXT(imm7, 7) << $scale
+  aux A64_AUX_LDST(0, A64_LS_MODE_OFFSET, 0, 0)
+  datasize $dsz
+  reads rn:sp
   vreads $vr
   vwrites $vw
   mem $mem $bytes pair
