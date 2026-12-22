@@ -784,7 +784,7 @@ The Switch runs games on 3 application cores. Games depend on this: threads spin
 
 ### Model: green threads in one CPU worker
 
-**Decision: all guest threads are green-threaded inside the single CPU Worker for Phases 2–7.** One worker per guest core (true parallelism over shared memory) is a Phase 8+ experiment, gated on profiling showing single-worker throughput is the bottleneck.
+**Decision: all guest threads are green-threaded inside the single CPU Worker for Phases 2–7.** One worker per guest core (true parallelism over shared memory) is a Phase 8+ experiment, gated on profiling showing single-worker throughput is the bottleneck. The hybrid named below comes earlier (v3.51): once `wasm_jit` tier 1 works, under the same gate.
 
 Rationale:
 
@@ -792,7 +792,7 @@ Rationale:
 - Exclusive monitors (LDAXR/STLXR) become trivially correct: a per-thread monitor flag cleared on every context switch. Nothing truly runs concurrently, so no host atomics are needed for guest atomics.
   **Starvation guard** — budget expiry landing between LDAXR and STLXR clears the monitor, fails the store, and restarts the sequence; repeated unlucky preemption is a livelock. Three layers: (1) **budget check events (see "Bounded execution" below) are skipped while the exclusive monitor is open**, so preemption never lands inside the window, in any backend and for any region shape (v3.28: replaces "region formation never splits an exclusive pair", which bound only the JIT and only for straight-line pairs; compare-and-swap loops branch inside the window); (2) a grace cap: once the budget is `EXCLUSIVE_GRACE_CYCLES` past exhaustion with the monitor still open, the next check event preempts anyway and clears it, so a guest that takes a monitor and never stores can't hold the scheduler. One definition serves the interpreter and the JIT (WASM_JIT.md J7.6); (3) scheduler backstop: a per-thread consecutive-STLXR-failure counter grants an uninterrupted grace window after N failures, converting pathological interleavings into bounded delay.
 - Per-core workers are an **architecture fork, priced here so the Phase 8 gate is honest.** Invariants that currently hold by single-thread construction and are demolished: JIT emits real `atomic.rmw`/`cmpxchg` for guest exclusives; every kernel object, the handle table, and scheduler queues need locking; §3's arenas are single-threaded; virtual time becomes a contended counter; the GPU command ring's SPSC breaks (multi-producer nvdrv decode); the §5 borrow guarantee is voided; the hid writer's sampling-number protocol goes from decorative to load-bearing; §11's block cache and funcref table are per-worker (wasm tables cannot cross threads → per-worker instantiation of shared modules); and — hardest — **vmm page tables vs concurrent inline JIT walks**: a walker races unmap into torn PTEs, and the two-load fast path cannot afford a lock, so mutation needs a quiesce protocol or RCU-style epochs.
-  **The named intermediate, designed before the full fork is ever attempted:** execution workers + one kernel worker. Guest CPU execution parallelizes; SVCs marshal to the kernel worker; **HLE stays single-threaded** (the largest demolition item avoided). Page-table mutation quiesces at the yield points that already exist — budget checks at block entry are safe points: unmap requests all execution workers exit at the next block boundary, applies, resumes. Cost: real atomics, the quiesce protocol, SVC round-trip latency. Evidence gate unchanged: profiling must show single-worker guest-CPU throughput is the bottleneck. Two other browser Switch emulators run a similar split; their reported gains and the races they hit are in [PRIOR_ART.md](PRIOR_ART.md).
+  **The named intermediate, designed before the full fork is ever attempted:** execution workers + one kernel worker. Guest CPU execution parallelizes; SVCs marshal to the kernel worker; **HLE stays single-threaded** (the largest demolition item avoided). Page-table mutation quiesces at the yield points that already exist — budget checks at block entry are safe points: unmap requests all execution workers exit at the next block boundary, applies, resumes. Cost: real atomics, the quiesce protocol, SVC round-trip latency. Evidence gate unchanged: profiling must show single-worker guest-CPU throughput is the bottleneck. Two other browser Switch emulators run a similar split; their reported gains and the races they hit are in [PRIOR_ART.md](PRIOR_ART.md). **Order (v3.51):** one worker until `wasm_jit` tier 1 works, then this hybrid if the gate passes. The serial scheduler stays as the default for tests and as the reference for WASM_JIT.md C8, because several workers aren't deterministic.
 
 ### Virtual cores (v3.29)
 
@@ -863,7 +863,7 @@ Virtual time is one 64-bit cycle count. It backs `CNTVCT_EL0`, the `time:` servi
 - **Counter conversion.** Cycles are retired instructions, one each (Bounded execution, above). With `VT_CPU_HZ` = 1 020 000 000 and `VT_COUNTER_HZ` = 19 200 000 (`CNTFRQ_EL0`), counter ticks are `cycles × 8 / 425` and nanoseconds are `cycles × 50 / 51`. These are the reduced fractions, computed from the absolute cycle count, so the results are exact and monotonic and can't overflow in a session. This is "the scheduler's formula" that WASM_JIT.md J7.7 refers to; both backends call one shared C definition.
 - **Open, decided before Phase 2 closes:** the A57 retires more than one instruction per cycle on typical game code, so at one cycle per instruction a title that fits its frame budget on hardware can miss it in virtual time on any host. The knob is the cycles-per-instruction ratio (a faster virtual console), which vsync-locked titles tolerate. Measure it on the first titles that boot.
 - **Idle skipping.** When no virtual core has a runnable thread, virtual time jumps to the earliest pending deadline: a timer, a sleep, a timeout, the next vsync or audio period. With no deadline pending, the scheduler is waiting on the host (a GPU completion, a lifecycle event) and reports idle to the driver (§6). WASM_JIT.md J17 question 6 proposed a `CPU_EXIT_YIELD` that would let a core spinning in WFE count as idle here; v3.47 decided against it for now ("As landed", below).
-- **Pacing.** Virtual time is authoritative; wall-clock time only throttles it. The scheduler never lets virtual time run more than one frame (1/60 s) ahead of wall-clock time since boot or the last resume. When it would, it reports idle until that wall time, and the driver waits (§6). When emulation is slower than real time, virtual time falls behind and the guest sees a slower console: whole frames, never skipped time, and no catch-up burst afterwards. Pausing stops both clocks.
+- **Pacing.** Virtual time is authoritative; wall-clock time only throttles it. The scheduler never lets virtual time run more than one frame (1/60 s) ahead of wall-clock time since boot or the last resume. When it would, it reports idle until that wall time, and the driver waits (§6). When emulation is slower than real time, virtual time falls behind and the guest sees a slower console: whole frames, never skipped time, and no catch-up burst afterwards. Pausing stops both clocks. Two other browser Switch emulators instead jump virtual time forward to the wall clock when they fall behind, so the game drops frames and keeps its speed ([PRIOR_ART.md](PRIOR_ART.md)). Reviewed in v3.51 and not adopted: slow motion stays the default. A capped jump may be offered as an opt-in setting if players ask for it, never in deterministic mode.
 - **Deterministic mode.** Tests, voland-cli golden runs and interpreter-vs-JIT differentials turn the throttle off and keep idle skipping, so a run's result never depends on host speed (§3).
 - The audio worklet consumes in wall time while the DSP produces in virtual time. §14's rate controller absorbs the difference while emulation keeps up, and underruns are reported when it doesn't.
 
@@ -2651,6 +2651,7 @@ Build-verified: both the `native-noop` and `web` presets configure, compile, and
 - [ ] Ballistic-x86 integration on desktop (optional; once unlocked and upstream coverage suffices, §10)
 - [ ] Pipeline cache (OPFS, microcode-hash keys)
 - [ ] Software TLB if profiling justifies it (§5)
+- [ ] Hybrid multi-core: execution workers + one kernel worker (§7), after `wasm_jit` tier 1, if single-worker profiling shows guest CPU is the bottleneck
 - [ ] **Compatibility database — first cut.** As soon as any game runs, users need a public works/doesn't/hangs-at-X list.
 
 ### Phase 6 — System Features
@@ -2673,7 +2674,7 @@ Build-verified: both the `native-noop` and `web` presets configure, compile, and
 ### Phase 8 — Platform Expansion
 
 - [ ] Desktop Qt GUI over the voland-cli core, Android Compose UI, iOS SwiftUI (interpreter-only natively; the PWA is the fast iOS path, §17); consent screens per CONSENT_FLOWS.md across all UIs
-- [ ] Per-core-worker experiment, gated on single-worker profiling (§7)
+- [ ] Full per-core-worker experiment (parallel HLE), gated on profiling the Phase 5 hybrid (§7)
 
 ### Phase 9 — Ecosystem & Polish
 
@@ -2753,7 +2754,7 @@ Other browser emulators and WASM translators, with what they measured and why th
 | ~4GB shared-memory allocation fails on constrained devices (5.25GB through v3.28) | Medium | Medium | Detect at boot, fail with a specific message directing to native builds (§16). No graceful degradation is possible — the address space is the requirement. |
 | Softmmu overhead makes web performance unplayable for heavy titles | Medium | Medium | Two-load walk is the floor; software TLB and contiguous-heap fast paths are the measured escalations (§5). If insufficient, lighter titles remain viable on web and heavy titles are a native-build recommendation. |
 | `wasm_jit` is a large, Voland-owned compiler effort | Medium–high for web perf | Medium | Tier 1 is direct translation over the predecoded records, with no compiler IR (§10); the browser's WASM tiers do register allocation and generic optimization. Coverage is incremental: untranslated instructions fall back to the interpreter, and per-form counters direct the work. The predecoded interpreter (§25 Phase 5) is a deliverable, so the web build works without the JIT. The shared generated decoder and Unicorn fuzzing exist from the Phase 2 interpreter, before the JIT starts. Contributor recruitment for it starts with Phase 5. |
-| 32-bit (AArch32) titles don't run, Mario Kart 8 Deluxe among them | Medium | High | Bootstrap returns `NOT_IMPLEMENTED`, and no §25 phase covers them. WASM_JIT.md J17 question 16 asks for a decision before Phase 5 fixes the record format. |
+| 32-bit (AArch32) titles don't run, Mario Kart 8 Deluxe among them | Medium | High | Bootstrap returns `NOT_IMPLEMENTED`, and no §25 phase covers them. Decided in v3.51: Phase 5 reserves room (cache keys and the dispatcher stay neutral about the instruction set), and support is built after the A64 `wasm_jit` works (WASM_JIT.md J17 question 16). |
 | Exact FP semantics (NaN fixups, emulated FMA) cost too much on FP-heavy titles | Medium | Medium | Measured per instruction form in Phase 5. The NaN fixup's common path is one compare. A relaxed-SIMD FMA path is gated on evidence that it fuses deterministically (WASM_JIT.md J11). Inexact opt-in modes are not offered (§3). Heavy titles fall back to the native-build recommendation, as in the softmmu row. |
 | Ballistic-x86 doesn't reach coverage, or its memory interface can't be reconciled with §5 | Low | Medium | Optional backend: desktop runs the predecoded interpreter, and the web build is the fast path on desktop too. Performance, not existence, is what's at stake. |
 | Per-session `WebAssembly.compile` of PTC bytes is too slow at launch for large titles | Low–medium | Low | Baseline compile is tens of MB/s, and compilation is already lazy: batches compile as their regions become hot (WASM_JIT.md J4.7), not in bulk at boot. AOT (Phase 7) shifts the balance further. Separately, WebKit has no wasm code cache in its streaming path (§11), so the core itself compiles in full on every Safari launch; its cost is measured per engine (WASM_JIT.md J12). |
@@ -2770,9 +2771,17 @@ The format of this register is "what could go wrong," not "what will go wrong." 
 
 ---
 
-*Document version: 3.50.0*
+*Document version: 3.51.0*
 *Last updated: December 2026*
 *Maintained by: proxy-alt and Null6598*
+
+### Changelog v3.50 → v3.51 (summary)
+
+- **Decisions from other projects' measurements** ([PRIOR_ART.md](PRIOR_ART.md)). Design only; no code changes. Voland has not reproduced the measurements, so every number below is a starting point for Phase 5.
+  - **WASM_JIT.md:** the hot threshold starts at 4,096, not 8 (J4.7). At most 8 guest registers are cached in locals (J7.1). SP-based accesses get their own TLB entry, and the page walk is built in both forms (J7.3). A probe of where V8 compiles comes before the compile pipeline (J16). Small-callee spanning is the first tier-2 item (J13). Reasons are in J18.
+  - **§7, §25:** the hybrid multi-core split moves from Phase 8 to after `wasm_jit` tier 1, under the same profiling gate. The full per-core fork stays in Phase 8.
+  - **§7 pacing:** reviewed and unchanged. Slow motion stays the default when the host is too slow.
+  - **§28:** AArch32 titles: room is reserved in Phase 5, and support comes later.
 
 ### Changelog v3.49 → v3.50 (summary)
 
