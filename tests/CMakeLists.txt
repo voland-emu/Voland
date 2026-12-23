@@ -40,6 +40,13 @@ foreach(loader_test byte_source_test exefs_test romfs_test npdm_test nca_parse_t
   add_test(NAME ${loader_test} COMMAND ${loader_test})
 endforeach()
 
+# The §6 driver FFI (core/stubs/wasm_entry.c), compiled natively: the test
+# includes the entry translation unit itself (VOLAND_WASM_ENTRY_TEST).
+add_executable(wasm_entry_test wasm_entry_test.c)
+target_include_directories(wasm_entry_test PRIVATE ${PROJECT_SOURCE_DIR}/core)
+target_link_libraries(wasm_entry_test PRIVATE switch_core loader_fixtures)
+add_test(NAME wasm_entry_test COMMAND wasm_entry_test)
+
 #
 # core/hle/kernel (§12 process bootstrap): the page allocator and address
 # space are pure units; process_test drives the bootstrap over a
