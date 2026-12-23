@@ -11,6 +11,7 @@ set(SWITCH_CORE_SOURCES
   cpu/backends/interpreter/interpreter.c
   cpu/a64/gen/a64_decode.c
   cpu/a64/fp.c
+  cpu/a64/crypto_ext.c
   hle/hle.c
   hle/kernel/page_allocator.c
   hle/kernel/address_space.c
@@ -64,6 +65,7 @@ set(SWITCH_CORE_PUBLIC_HEADERS
   cpu/a64/decoder.h
   cpu/a64/decode_support.h
   cpu/a64/fp.h
+  cpu/a64/crypto_ext.h
   cpu/a64/gen/a64_op.h
   common/virtual_time.h
   hle/hle.h
