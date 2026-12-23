@@ -1,0 +1,89 @@
+# GitHub cancels a macOS job when no hosted runner picks it up in about 15
+# minutes. This re-runs CI jobs lost that way, and reports on the pull
+# request if they still get no runner. A run with any other failure is left
+# alone: real build and test failures are never retried.
+#
+# workflow_run gives this file a write token even for fork pull requests, so
+# it must never check out or execute anything from the triggering run.
+name: Re-run macOS jobs without a runner
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions:
+  actions: write # re-run jobs
+  checks: read # read why a job was cancelled
+  pull-requests: write # find the pull request and comment on it
+
+jobs:
+  rerun:
+    # The job below follows its own re-runs to the end, so it skips the
+    # events they may raise.
+    if: >-
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.triggering_actor.login != 'github-actions[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      RUN_ID: ${{ github.event.workflow_run.id }}
+      RUN_URL: ${{ github.event.workflow_run.html_url }}
+      EVENT: ${{ github.event.workflow_run.event }}
+      HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+      HEAD_OWNER: ${{ github.event.workflow_run.head_repository.owner.login }}
+      HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+      MAX_ATTEMPTS: 3
+      POLL_SECONDS: 60
+    steps:
+      - name: Re-run, then report
+        shell: bash
+        run: |
+          pull_request() {
+            gh api -X GET "repos/$REPO/pulls" -f state=open -f head="$HEAD_OWNER:$HEAD_BRANCH" \
+              --jq "[.[] | select(.head.sha == \"$HEAD_SHA\")][0].number // empty"
+          }
+
+          while true; do
+            attempt=$(gh api "repos/$REPO/actions/runs/$RUN_ID" --jq .run_attempt)
+            lost=$(gh api "repos/$REPO/actions/runs/$RUN_ID/jobs?per_page=100" --jq '
+              .jobs[] | select(.conclusion | IN("success", "skipped") | not)
+              | "\(.id)|\(.conclusion)|\(.name)"')
+            if [ -z "$lost" ]; then
+              echo "Attempt $attempt passed."
+              exit 0
+            fi
+            while IFS='|' read -r id conclusion name; do
+              reason=""
+              if [ "$conclusion" = cancelled ]; then
+                reason=$(gh api "repos/$REPO/check-runs/$id/annotations" --jq '.[].message')
+              fi
+              if [[ "$name" != *macOS* || "$reason" != *"not acquired by Runner"* ]]; then
+                echo "$name: $conclusion, not a missing macOS runner. Leaving the run alone."
+                exit 0
+              fi
+            done <<<"$lost"
+
+            pr=$(pull_request)
+            if [ "$EVENT" = pull_request ] && [ -z "$pr" ]; then
+              echo "The pull request is closed or has newer commits. Nothing to do."
+              exit 0
+            fi
+            if [ "$attempt" -ge "$MAX_ATTEMPTS" ]; then break; fi
+
+            echo "Attempt $attempt found no macOS runner. Re-running."
+            gh api -X POST "repos/$REPO/actions/runs/$RUN_ID/rerun-failed-jobs"
+            until [ "$(gh api "repos/$REPO/actions/runs/$RUN_ID" \
+                --jq "(.run_attempt > $attempt) and (.status == \"completed\")")" = true ]; do
+              sleep "$POLL_SECONDS"
+            done
+          done
+
+          message="GitHub had no macOS runner for $attempt attempts of [this CI run]($RUN_URL), so its macOS checks did not run. Nothing failed in the code; re-run the failed jobs later."
+          if [ -n "$pr" ]; then
+            gh api "repos/$REPO/issues/$pr/comments" -f body="$message" --jq .html_url
+          fi
+          echo "::error::$message"
+          exit 1
