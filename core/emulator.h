@@ -58,6 +58,10 @@ typedef struct Emulator
    * read at load: true turns pacing off (tests, golden runs). */
   Scheduler scheduler;
   Guest_Thread main_thread;
+  /* The process's thread objects (thread.h, v3.49): main_thread adopted
+   * into slot 0 (handle 0x8000), then every CreateThread. hle.threads
+   * points here; emptied on unload. */
+  Thread_Pool threads;
   bool deterministic_time;
   /* emulator_pause / emulator_resume (§6). Survives load and unload: a
    * pause is the host's state (hidden tab, user), not the program's. */

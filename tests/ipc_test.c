@@ -333,30 +333,33 @@ static void test_response_write_rejects_handle_count_mismatch(void) {
 
 /* --- session table --- */
 
-static void test_session_table_open_get_close(void) {
+static void test_session_table_alloc_at_free(void) {
   IPC_Session_Table table;
   ipc_session_table_init(&table);
 
   const Service_Object object = {.interface = &fake_interface, .instance = (void *)0x1234};
-  const uint32_t handle = ipc_session_table_open(&table, object);
-  CHECK(handle != IPC_INVALID_HANDLE);
+  const uint32_t slot = ipc_session_alloc(&table, object);
+  CHECK(slot == 0); /* lowest free slot first */
 
-  IPC_Session *session = ipc_session_table_get(&table, handle);
+  IPC_Session *session = ipc_session_at(&table, slot);
   CHECK(session != NULL);
   CHECK(session->object.interface == &fake_interface);
   CHECK(session->object.instance == (void *)0x1234);
   CHECK(!session->is_domain);
 
-  CHECK(ipc_session_table_get(&table, handle + 1000) == NULL);
-  CHECK(ipc_session_table_get(&table, IPC_INVALID_HANDLE) == NULL);
+  CHECK(ipc_session_at(&table, slot + 1) == NULL);       /* free */
+  CHECK(ipc_session_at(&table, IPC_MAX_SESSIONS) == NULL); /* out of range */
+  CHECK(ipc_session_at(&table, IPC_NO_SESSION) == NULL);
 
-  CHECK(ipc_session_table_close(&table, handle));
-  CHECK(ipc_session_table_get(&table, handle) == NULL);
-  CHECK(!ipc_session_table_close(&table, handle)); /* already closed */
+  CHECK(ipc_session_free(&table, slot));
+  CHECK(ipc_session_at(&table, slot) == NULL);
+  CHECK(!ipc_session_free(&table, slot)); /* already free */
+  CHECK(!ipc_session_free(&table, IPC_MAX_SESSIONS));
 
-  /* The freed slot is reused by the next open. */
-  const uint32_t reopened = ipc_session_table_open(&table, object);
-  CHECK(reopened == handle);
+  /* The freed slot is reused by the next alloc, and starts clean. */
+  session->server_closed = true;
+  CHECK(ipc_session_alloc(&table, object) == slot);
+  CHECK(!ipc_session_at(&table, slot)->server_closed);
 }
 
 static void test_session_table_exhaustion(void) {
@@ -365,9 +368,9 @@ static void test_session_table_exhaustion(void) {
   const Service_Object object = {0};
 
   for (uint32_t i = 0; i < IPC_MAX_SESSIONS; i++) {
-    CHECK(ipc_session_table_open(&table, object) != IPC_INVALID_HANDLE);
+    CHECK(ipc_session_alloc(&table, object) == i);
   }
-  CHECK(ipc_session_table_open(&table, object) == IPC_INVALID_HANDLE);
+  CHECK(ipc_session_alloc(&table, object) == IPC_NO_SESSION);
 }
 
 int main(void) {
@@ -388,7 +391,7 @@ int main(void) {
   test_response_write_no_handles();
   test_response_write_one_handle();
   test_response_write_rejects_handle_count_mismatch();
-  test_session_table_open_get_close();
+  test_session_table_alloc_at_free();
   test_session_table_exhaustion();
   printf("[" CHECK_NAME "] all checks passed\n");
   return 0;
