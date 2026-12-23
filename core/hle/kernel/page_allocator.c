@@ -87,6 +87,21 @@ Error page_allocator_allocate(Page_Allocator *allocator, uint64_t page_count,
   return OK;
 }
 
+Error page_allocator_allocate_tracked(Page_Allocator *allocator, uint64_t page_count,
+                                      uint64_t *out_pa, uint64_t *out_recycled_bytes) {
+  if (!out_recycled_bytes) {
+    return ERR(RESULT_INVALID_ARGUMENT, "page_allocator_allocate_tracked: NULL argument");
+  }
+  /* Read first: the allocation's own commit raises it. */
+  const uint64_t fresh_base = layout_guest_ram_fresh_base();
+  const Error err = page_allocator_allocate(allocator, page_count, out_pa);
+  if (!error_is_ok(err)) return err;
+  const uint64_t size_bytes = page_count << VMM_PAGE_BITS;
+  const uint64_t used_before = fresh_base > *out_pa ? fresh_base - *out_pa : 0;
+  *out_recycled_bytes = used_before < size_bytes ? used_before : size_bytes;
+  return OK;
+}
+
 Error page_allocator_free(Page_Allocator *allocator, uint64_t pa, uint64_t page_count) {
   if (!allocator) {
     return ERR(RESULT_INVALID_ARGUMENT, "page_allocator_free: NULL allocator");

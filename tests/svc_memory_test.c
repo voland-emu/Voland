@@ -380,6 +380,23 @@ int main(void) {
     CHECK_OK(page_allocator_free(&emu.pages, unrelated_pa, 1));
   }
 
+  /* --- A grow that is part recycled, part fresh reads as zero throughout. --- */
+  {
+    static uint8_t pattern[GRANULE];
+    memset(pattern, 0xA7, sizeof(pattern));
+    CHECK_OK(vmm_write_block(emu.vmm, heap.base, pattern, GRANULE));
+    CHECK_OK(vmm_write_block(emu.vmm, heap.base + GRANULE, pattern, GRANULE));
+    set_svc_args3(regs, 0, 0, 0);
+    hle_on_svc(emu.cpu_state, 0x01, &emu.hle);
+    CHECK(regs->x[0] == HLE_RESULT_SUCCESS);
+    set_svc_args3(regs, 0, 4 * GRANULE, 0);
+    hle_on_svc(emu.cpu_state, 0x01, &emu.hle);
+    CHECK(regs->x[0] == HLE_RESULT_SUCCESS);
+    for (uint64_t i = 0; i < 4; i++) {
+      CHECK(heap_range_is_zero(emu.vmm, heap.base + i * GRANULE, GRANULE));
+    }
+  }
+
   /* Bootstrapped directly (bypassing emulator_load_program), so
    * emulator_destroy's own teardown path never fires - tear the process
    * down explicitly first, same as process_test.c. */

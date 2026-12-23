@@ -146,7 +146,9 @@ void hle_svc_set_heap_size(HLE_Context *context, CPU_State *cpu_state) {
   if (requested > process->heap_size) {
     const uint64_t grow_bytes = requested - process->heap_size;
     uint64_t pa = 0;
-    Error err = page_allocator_allocate(context->pages, grow_bytes >> VMM_PAGE_BITS, &pa);
+    uint64_t recycled_bytes = 0;
+    Error err = page_allocator_allocate_tracked(context->pages, grow_bytes >> VMM_PAGE_BITS, &pa,
+                                                &recycled_bytes);
     if (!error_is_ok(err)) {
       regs->x[0] = HLE_RESULT_OUT_OF_MEMORY;
       return;
@@ -160,16 +162,18 @@ void hle_svc_set_heap_size(HLE_Context *context, CPU_State *cpu_state) {
       regs->x[0] = HLE_RESULT_OUT_OF_MEMORY;
       return;
     }
-    /* Horizon hands out zeroed heap. The pages may come from the
-     * allocator's freelist (a shrink-then-regrow) and still hold the
-     * guest's old bytes: layout.h only promises zero on first commit. */
-    vmm_borrow_scope_begin(context->vmm);
-    void *host = NULL;
-    err = vmm_guest_to_host(context->vmm, heap->base + process->heap_size, grow_bytes,
-                            VMM_PERM_RW, &host);
-    if (error_is_ok(err)) memset(host, 0, (size_t)grow_bytes);
-    vmm_borrow_scope_end(context->vmm);
-    SWITCH_ASSERT_ALWAYS(error_is_ok(err), "hle_svc_set_heap_size: fresh heap range not RW");
+    /* Horizon hands out zeroed heap. Recycled pages (a shrink-then-regrow,
+     * an earlier program) still hold old bytes; fresh ones are zero, and
+     * clearing them would make the host back all of a multi-GiB heap. */
+    if (recycled_bytes > 0) {
+      vmm_borrow_scope_begin(context->vmm);
+      void *host = NULL;
+      err = vmm_guest_to_host(context->vmm, heap->base + process->heap_size, recycled_bytes,
+                              VMM_PERM_RW, &host);
+      if (error_is_ok(err)) memset(host, 0, (size_t)recycled_bytes);
+      vmm_borrow_scope_end(context->vmm);
+      SWITCH_ASSERT_ALWAYS(error_is_ok(err), "hle_svc_set_heap_size: grown heap range not RW");
+    }
     process->heap_size = requested;
   } else if (requested < process->heap_size) {
     const uint64_t shrink_base = heap->base + requested;
