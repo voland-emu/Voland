@@ -74,6 +74,8 @@
 #define HLE_RESULT_TIMED_OUT 0xEA01u           /* KernelError_TimedOut=117 */
 #define HLE_RESULT_CANCELLED 0xEC01u           /* KernelError_Cancelled=118 */
 #define HLE_RESULT_INVALID_USER_BUFFER 0xE601u /* KernelError_InvalidUserBuffer=115, Horizon's InvalidPointer */
+/* Added for GetInfo (svc_info.h); same libnx result.h source. */
+#define HLE_RESULT_INVALID_ENUM_VALUE 0xF001u  /* KernelError_InvalidEnumValue=120 */
 
 #define HLE_MAKE_RESULT(module, description) \
   ((uint32_t)(((description) << 9) | ((module) & 0x1FF)))

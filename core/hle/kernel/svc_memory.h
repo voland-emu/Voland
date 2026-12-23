@@ -7,9 +7,8 @@
  * Scope. Exactly these four SVCs - the ones the checkbox and the priority
  * list both name. SetMemoryPermission (0x02) and SetMemoryAttribute (0x03)
  * are separate SVCs and stay HLE_RESULT_NOT_IMPLEMENTED in hle.c's
- * dispatch table until their own task lands; GetInfo (0x29) likewise -
- * it is grouped under "Handles / Info" in §12's dispatch table, not
- * "Memory", and needs the handle table this phase does not have yet.
+ * dispatch table until their own task lands. GetInfo (0x29) is
+ * svc_info.h's.
  *
  * Register ABI. Verified against libnx's svc.s/svc.h (the public SDK
  * every homebrew and every game links against - documentation of the

@@ -22,10 +22,10 @@
  * than a general-purpose allocator's - Phase 1 has exactly one shrinking
  * consumer.
  *
- * `used_bytes` is what GetInfo's UsedMemorySize will report (§12) - it is
- * the bump high-water mark, not "bump minus freed"; freed-but-not-yet-
- * reused pages are still "used" from guest RAM's perspective until this
- * allocator hands them to someone else or the process dies.
+ * `used_bytes` is the bump high-water mark, not "bump minus freed":
+ * freed-but-not-yet-reused pages still count until this allocator hands
+ * them to someone else or the process dies. GetInfo's UsedMemorySize is
+ * therefore not read from here (svc_info.h).
  */
 #ifndef SWITCH_HLE_KERNEL_PAGE_ALLOCATOR_H
 #define SWITCH_HLE_KERNEL_PAGE_ALLOCATOR_H

@@ -12,6 +12,11 @@
 /* X1 carries the main thread handle at entry (step 4). */
 #define PROCESS_REG_MAIN_THREAD_HANDLE ((uint8_t)(CPU_REG_X0 + 1))
 
+/* SplitMix64's published constants (fill_random_entropy). */
+#define SPLITMIX64_INCREMENT 0x9E3779B97F4A7C15ull
+#define SPLITMIX64_MULTIPLIER_1 0xBF58476D1CE4E5B9ull
+#define SPLITMIX64_MULTIPLIER_2 0x94D049BB133111EBull
+
 /* One stack on top of the modules; TLS pages roll back through their
  * own allocator. */
 #define BOOTSTRAP_MAX_MAPPINGS (PROCESS_MAX_MODULES + 1u)
@@ -148,6 +153,19 @@ static void describe_module(const NSO *nso, const char *name, uint64_t base_gva,
   module->data.size = nso->image_size - data->memory_offset; /* through .bss */
 }
 
+/* Expands `seed` into the process's entropy words (process.h) with
+ * SplitMix64 (Steele et al., public domain): a counter stepped by the
+ * golden ratio, then a 64-bit finalizer. */
+static void fill_random_entropy(uint64_t seed, uint64_t out[PROCESS_RANDOM_ENTROPY_WORDS]) {
+  for (uint32_t i = 0; i < PROCESS_RANDOM_ENTROPY_WORDS; i++) {
+    seed += SPLITMIX64_INCREMENT;
+    uint64_t z = seed;
+    z = (z ^ (z >> 30)) * SPLITMIX64_MULTIPLIER_1;
+    z = (z ^ (z >> 27)) * SPLITMIX64_MULTIPLIER_2;
+    out[i] = z ^ (z >> 31);
+  }
+}
+
 /* Step 4: the main-thread stack behind a guard page, then the process's
  * TLS allocator with the main thread's block. Shared by every bootstrap
  * path. On failure the caller unwinds `mapped` and the TLS allocator; this
@@ -264,6 +282,7 @@ Error process_bootstrap(const Process_Bootstrap_Params *params, Process *out) {
   out->entry_point = out->modules[0].text.base;
 
   /* Step 4: the main thread's stack and TLS block. */
+  fill_random_entropy(params->aslr_seed, out->random_entropy);
   err = bootstrap_main_thread(params->vmm, params->pages, npdm, &mapped, out);
   if (!error_is_ok(err)) goto fail;
   return OK;
@@ -377,6 +396,7 @@ Error process_bootstrap_nro(const Process_Bootstrap_NRO_Params *params, Process 
   log_info("process: %-8s at 0x%010llx (%llu KB)", module->name,
            (unsigned long long)module->base_gva, (unsigned long long)(module->image_size / 1024));
 
+  fill_random_entropy(params->aslr_seed, out->random_entropy);
   err = bootstrap_main_thread(params->vmm, params->pages, &npdm, &mapped, out);
   if (!error_is_ok(err)) goto fail;
   return OK;
