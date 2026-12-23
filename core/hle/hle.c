@@ -1,6 +1,7 @@
 #include "hle/hle.h"
 #include "common/assert.h"
 #include "common/log.h"
+#include "hle/kernel/svc_info.h"
 #include "hle/kernel/svc_ipc.h"
 #include "hle/kernel/svc_memory.h"
 #include "hle/kernel/svc_sync.h"
@@ -140,7 +141,7 @@ void hle_on_svc(CPU_State *cpu_state, uint32_t swi, void *userdata)
   /* §12's dispatch table: the four memory SVCs (hle/kernel/svc_memory.h),
    * the IPC SVCs (hle/kernel/svc_ipc.h), the thread SVCs and CloseHandle
    * (hle/kernel/svc_thread.h, v3.49), the sync SVCs (hle/kernel/svc_sync.h,
-   * v3.50), plus the §12 unimplemented-surface
+   * v3.50), GetInfo (hle/kernel/svc_info.h), plus the §12 unimplemented-surface
    * policy default arm for everything else: log, then
    * HLE_RESULT_NOT_IMPLEMENTED in W0. */
   switch (swi)
@@ -222,6 +223,9 @@ void hle_on_svc(CPU_State *cpu_state, uint32_t swi, void *userdata)
     break;
   case 0x25:
     hle_svc_get_thread_id(context, cpu_state);
+    break;
+  case 0x29:
+    hle_svc_get_info(context, cpu_state);
     break;
   case 0x45:
     hle_svc_create_event(context, cpu_state);

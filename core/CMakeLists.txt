@@ -17,6 +17,7 @@ set(SWITCH_CORE_SOURCES
   hle/kernel/address_space.c
   hle/kernel/process.c
   hle/kernel/svc_memory.c
+  hle/kernel/svc_info.c
   hle/kernel/ipc.c
   hle/kernel/svc_ipc.c
   hle/kernel/handle_table.c
@@ -79,6 +80,7 @@ set(SWITCH_CORE_PUBLIC_HEADERS
   hle/kernel/address_space.h
   hle/kernel/process.h
   hle/kernel/svc_memory.h
+  hle/kernel/svc_info.h
   hle/kernel/ipc.h
   hle/kernel/svc_ipc.h
   hle/kernel/tls.h

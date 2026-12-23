@@ -96,6 +96,9 @@
  * 0x200000"), reused here rather than re-deriving a magic number. */
 #define PROCESS_HEAP_SIZE_GRANULE ((uint64_t)0x200000)
 
+/* 64-bit words of per-process entropy (GetInfo RandomEntropy, subtypes 0-3). */
+#define PROCESS_RANDOM_ENTROPY_WORDS 4u
+
 /* Outstanding svcMapMemory aliases (hle/kernel/svc_memory.h): a heap range
  * reprotected to no access plus the stack-region mirror that now backs it.
  * Small and fixed because Phase 1 has exactly one thread (bootstrap's
@@ -145,6 +148,10 @@ typedef struct Process {
                                * always a PROCESS_HEAP_SIZE_GRANULE multiple */
   Memory_Borrow heap_borrows[PROCESS_MAX_HEAP_BORROWS]; /* active svcMapMemory aliases */
   uint32_t heap_borrow_count;
+
+  /* GetInfo RandomEntropy: expanded from the bootstrap's aslr_seed, so a
+   * seed of 0 gives the same words every time. */
+  uint64_t random_entropy[PROCESS_RANDOM_ENTROPY_WORDS];
 } Process;
 
 typedef struct Process_Bootstrap_Params {
