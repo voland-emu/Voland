@@ -1365,9 +1365,15 @@ An IPC "call" a game makes to a service crosses three layers, and all three are 
 
 **HIPC (kernel transport).** `SendSyncRequest` parses the command buffer from the caller's TLS via vmm: header words, handle descriptor (send-PID flag, copy handles, move handles), buffer descriptors (X = pointer, A = send, B = receive, C = receive-list), then the aligned data payload. Buffer descriptors carry guest VAs + sizes; handlers access them **only** through `vmm_guest_to_host(gva, size, perms)` — a descriptor is untrusted input, never a raw pointer.
 
-**CMIF (service protocol).** Inside the HIPC payload: `SFCI` magic + command ID inbound, `SFCO` + Result outbound. Sessions can be converted to **domains** — multiple service objects multiplexed over one session, requests addressed by object ID. Games use domains heavily; a session/domain split that arrives "later" arrives as a rewrite. Domain state (object table) lives on the session from day one, even while most services are stubs.
+**CMIF (service protocol).** Inside the HIPC payload: `SFCI` magic + command ID inbound, `SFCO` + Result outbound. Sessions can be converted to **domains** — multiple service objects multiplexed over one session, requests addressed by object ID. Games use domains heavily; a session/domain split that arrives "later" arrives as a rewrite. Domains exist from day one, even while most services are stubs.
 
-**TIPC (deferred).** Firmware 12 added a second, lighter service protocol: the HIPC type field carries `16 + command id` (15 is Close) and there is no `SFCI` header. Nintendo's SDK reaches `sm:` over TIPC on 12.0+, so retail titles need it before Phase 4's first boot. libnx does not: it sends RegisterClient and GetServiceHandle over CMIF on every firmware and uses TIPC only for RegisterService, which Voland never implements (§25 Phase 1). The Phase 1 parser recognises TIPC and answers `NOT_IMPLEMENTED`; supporting it is a parser branch plus a second command table per TIPC-capable interface, not a redesign.
+*As landed (v3.54, Phase 2 "Basic IPC routing").* `ipc.{h,c}` parses everything libnx's request builder produces except exchange (W) buffers: Request and Control messages with or without a context, X, A and B descriptors, the indexed C receive list, copy handles, and the domain header. Responses carry a payload, copy and move handles, out objects and out pointers. A message past the end of the command buffer, a move handle in a request or an invalid buffer mode fails the SVC with InvalidCombination, as the kernel does, and a copy handle that is not open fails it with InvalidHandle. The pid a handler sees is the process's own (`PROCESS_GUEST_PROCESS_ID`, `0x51`), never the guest's bytes.
+- **Domains.** `ConvertCurrentObjectToDomain` puts the session's object in a domain. After that, out objects are ids on the same session instead of new handles, and an object's Close drops only that object. A clone of the session is on the *same* domain, because libnx's `fs` uses one session's ids on its clones. A domain therefore belongs to all its sessions, not to one, and its objects go with the last of them. Ids come from one pool of 4096 entries per process and are reused last-in first-out, as on Horizon.
+- **Control commands.** `ConvertCurrentObjectToDomain`, `CopyFromCurrentDomain`, `CloneCurrentObject`, `CloneCurrentObjectEx` and `QueryPointerBufferSize`, whose answer each `Service_Interface` declares.
+- **Object lifetime.** An interface may declare `retain` and `release`. Sessions and domains then hold references, and a response that never reaches the guest (the command failed, a table is full, the TLS write faulted) gives back every object and handle it prepared.
+- **Deviations.** An unknown command, domain object or domain message type is answered with a Result and the session lives on; Horizon's servers close the session, which would hide which call was missing. Guest buffers are checked when a handler touches them, so a bad one fails the command instead of the SVC. Handlers copy through `ipc_buffer_read` and `ipc_buffer_write` (`vmm_read_block`, `vmm_write_block`) rather than borrowing with `vmm_guest_to_host`: a guest buffer's pages need not be contiguous in host memory. The `TRACE_UNIMPL_CMD` event waits for the trace buffer's writer; until then an unknown command is only logged. Not supported: W buffers, the two non-indexed receive-list modes (servers use them, clients do not), and TIPC.
+
+**TIPC (deferred).** Firmware 12 added a second, lighter service protocol: the HIPC type field carries `16 + command id` (15 is Close) and there is no `SFCI` header. Nintendo's SDK reaches `sm:` over TIPC on 12.0+, so retail titles need it before Phase 4's first boot. libnx does not: it sends RegisterClient and GetServiceHandle over CMIF on every firmware and uses TIPC only for RegisterService, which Voland never implements (§25 Phase 1). The parser recognises TIPC and answers `NOT_IMPLEMENTED`; supporting it is a parser branch plus a second command table per TIPC-capable interface, not a redesign.
 
 **The C service-object pattern.** The C# references use classes; Voland's shape is one struct + a sorted command table per interface:
 
@@ -2627,7 +2633,7 @@ Build-verified: both the `native-noop` and `web` presets configure, compile, and
 - [x] NRO loader — homebrew is this phase's proof of life. *`hle/loader/nro.{h,c}` parses and validates the image (the optional asset section is detected, not read); `process_bootstrap_nro` and `emulator_load_nro` map it with .text RX (header included), .rodata R, .data and .bss RW, and arm the main thread. `nro_load_test` runs a synthesized NRO through the interpreter end to end: the header's start branch, the SetHeapSize SVC, stores to and loads from the heap it was given, and a BRK. Not yet shown: a real libnx program. That needs the scheduler, threading and sync HLE, and the hbloader environment block; the box ticks the loader, not the Phase 2 goal.*
 - [x] **Guest thread scheduler** (§7): virtual cores, bounded run, exit reasons, wait objects, virtual time and pacing; the CPU worker driver (§6). *Sched-1, the scheduler in C, landed in v3.47 (§7 "As landed"): `core/hle/kernel/scheduler.{h,c}`, the emulator's main thread as its first thread, and `emulator_run_slice`. Sched-2, the web driver, landed in v3.48 (§6 "As landed"): the slice FFI, host pause/resume, the control region's wake word and heartbeat, the `cpu.worker.ts` loop (`src/driver.ts`) and its browser e2e. The native host loop moves to `voland-cli` (Phase 3), the first native frontend.*
 - [x] Threading + sync HLE (CreateThread, StartThread, SleepThread, WaitSynchronization) on the scheduler *Thread-1 landed in v3.49 and Thread-2 in v3.50 (§12 "Handle table", as landed): the handle table, the thread pool and the thread SVCs, then events, WaitSynchronization and CancelSynchronization, and mutex and condition-variable arbitration. libnx's startup also calls GetInfo (0x29), landed in v3.52 (§12 "Process bootstrap").*
-- [ ] Basic IPC routing
+- [x] Basic IPC routing. *v3.54: control messages, domains, buffer descriptors, copy and move handles and response payloads, in `ipc.{h,c}` and `svc_ipc.{h,c}` (§12, as landed). No service beyond `sm:` is registered yet.*
 
 ### Phase 3 — First Pixels
 
@@ -2774,9 +2780,17 @@ The format of this register is "what could go wrong," not "what will go wrong." 
 
 ---
 
-*Document version: 3.53.0*
+*Document version: 3.54.0*
 *Last updated: December 2026*
 *Maintained by: proxy-alt and Null6598*
+
+### Changelog v3.53 → v3.54 (summary)
+
+- **§25 Phase 2 "Basic IPC routing"; the box is ticked.** Details in §12 "The call surface", as landed, with the deviations. Every Phase 2 box is now ticked, but the phase stays open: §7's cycles-per-instruction question is to be decided before it closes.
+  - **§12 corrected:** a domain's object table belongs to all the sessions cloned from one another, not to a single session.
+  - **Headers:** `ipc.h` gains the descriptor and domain wire constants, the framework's Results, `IPC_Buffer` with its accessors, `IPC_Domain`, and the session clone, convert and close calls. `Service_Interface` gains `pointer_buffer_size`, `retain` and `release`; `IPC_Request.guest_pid` becomes `pid`. `ipc_response_add_move_object` becomes `ipc_response_add_object`. `svc_thread.h` gains `svc_close_handle`, and `process.h` gains `PROCESS_GUEST_PROCESS_ID`.
+  - **Result changed:** a malformed message now fails SendSyncRequest with InvalidCombination (`0xE801`), the kernel's own answer, instead of InvalidAddress.
+  - **Tests:** `ipc_fixtures.h` gains libnx's Control, domain Close and a domain request with every descriptor kind, traced by hand. `ipc_test` covers the parser's bounds, the response writer, and session and domain lifetimes. `svc_ipc_test` drives a reference-counted test service through SendSyncRequest: control commands, domains and clones, both kinds of buffer, handles, and rollback on every failure path. 59 mutants: all caught but one, a retain on `sm:`'s object, which is not reference-counted.
 
 ### Changelog v3.52 → v3.53 (summary)
 

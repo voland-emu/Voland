@@ -79,6 +79,10 @@
  * caller); NULL if none. For the other SVC files (svc_sync.c). */
 struct Guest_Thread *svc_thread_resolve(HLE_Context *context, uint32_t handle);
 
+/* CloseHandle for any kind: drops the handle and its reference to the
+ * object. False if `handle` is not open. */
+bool svc_close_handle(HLE_Context *context, uint32_t handle);
+
 void hle_svc_create_thread(HLE_Context *context, CPU_State *cpu_state);
 void hle_svc_start_thread(HLE_Context *context, CPU_State *cpu_state);
 void hle_svc_exit_thread(HLE_Context *context, CPU_State *cpu_state);
