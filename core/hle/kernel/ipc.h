@@ -62,18 +62,11 @@
  *     (IPC_Response::out_objects), capped at IPC_MAX_OUT_OBJECTS. Copy
  *     handles out: not produced by anything Phase 1 dispatches.
  *
- * KNOWN SIMPLIFICATION, flagged for review (CLAUDE.md "deviations update
- * the doc"): IPC_Session_Table below is a Phase 1 stand-in for §12's
- * generic per-process kernel-object handle table, which process.h already
- * documents as Phase 2 scope ("the Phase 2 handle table must issue
- * exactly [0x8000] to the main thread. Until it exists the constant is
- * the contract"). This table hands out session handles ONLY - no
- * threads, events, shared memory, or transfer memory - from a small flat
- * id space deliberately distinct from the real (linear_id << 15) | index
- * encoding Phase 2 will use (whose first value, 0x8000, is already
- * PROCESS_MAIN_THREAD_HANDLE). When the Phase 2 table lands, this one is
- * deleted whole, not migrated: a session becomes one more object kind in
- * that table's union, not a special case kept alongside it.
+ * Sessions and handles (v3.49): IPC_Session_Table below is only the
+ * storage pool for sessions. Their handles come from the process's
+ * generic handle table (handle_table.h) as KERNEL_OBJECT_SESSION entries
+ * naming a slot here; svc_ipc.c pairs the two. The Phase 1 table's own
+ * flat handle space is gone.
  *
  * OPEN DESIGN QUESTION for maintainer review: Service_Command_Fn's return
  * type. §12's sketch names it `HLE_ServiceResult` without defining it.
@@ -257,10 +250,8 @@ bool ipc_response_add_move_object(IPC_Response *res, Service_Object object);
  * (out of scope here; see svc_ipc.h). */
 #define IPC_MAX_DOMAIN_OBJECTS ((uint32_t)16)
 
-/* 0 is never a valid handle Voland hands out (Horizon reserves it as
- * "no handle" the same way NULL is "no pointer"); distinguishable at a
- * glance from the Phase 2 table's (linear_id << 15) | index encoding. */
-#define IPC_INVALID_HANDLE ((uint32_t)0)
+/* ipc_session_alloc's "every slot is in use". */
+#define IPC_NO_SESSION ((uint32_t)0xFFFFFFFF)
 
 typedef struct IPC_Session {
   Service_Object object;
@@ -281,16 +272,16 @@ typedef struct IPC_Session_Table {
 
 void ipc_session_table_init(IPC_Session_Table *table);
 
-/* Binds `object` to a fresh handle. IPC_INVALID_HANDLE if every slot is
- * in use; svc_ipc.c reports that to the guest as HLE_RESULT_OUT_OF_SESSIONS
- * (KernelError_OutOfSessions). */
-uint32_t ipc_session_table_open(IPC_Session_Table *table, Service_Object object);
+/* A fresh session bound to `object`, lowest free slot first: its slot
+ * index, or IPC_NO_SESSION if every slot is in use (svc_ipc.c reports
+ * that to the guest as HLE_RESULT_OUT_OF_SESSIONS). */
+uint32_t ipc_session_alloc(IPC_Session_Table *table, Service_Object object);
 
-/* NULL if `handle` is IPC_INVALID_HANDLE or not currently open. */
-IPC_Session *ipc_session_table_get(IPC_Session_Table *table, uint32_t handle);
+/* The session in `slot`; NULL if the slot is out of range or free. */
+IPC_Session *ipc_session_at(IPC_Session_Table *table, uint32_t slot);
 
-/* Closes `handle`. False (table unchanged) if it was not open. */
-bool ipc_session_table_close(IPC_Session_Table *table, uint32_t handle);
+/* Frees `slot`. False (table unchanged) if it was not in use. */
+bool ipc_session_free(IPC_Session_Table *table, uint32_t slot);
 
 /* ------------------------------------------------------------------ */
 /* Protocol functions. Pure: no vmm, no TLS, no session table. Operate   */
@@ -328,7 +319,7 @@ void ipc_dispatch(Service_Object *object, const IPC_Request *req, IPC_Response *
  * `buffer` (TLS_IPC_COMMAND_BUFFER_BYTES bytes). The HIPC type field is
  * written as 0: libnx's hipcParseResponse/cmifParseResponse never read
  * it. `out_handles[i]` is the
- * real guest handle already allocated (ipc_session_table_open) for
+ * real guest handle already allocated (svc_ipc.c) for
  * `res->out_objects[i]`; this function only serialises, it never opens a
  * session itself.
  *   RESULT_INVALID_ARGUMENT  NULL buffer/res, buffer_size !=

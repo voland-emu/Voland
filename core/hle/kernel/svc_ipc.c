@@ -6,6 +6,7 @@
 
 #include "common/assert.h"
 #include "common/log.h"
+#include "hle/kernel/scheduler.h"
 
 #include <string.h>
 
@@ -19,13 +20,39 @@ static const char *session_name(const IPC_Session *session) {
   return session->object.interface ? session->object.interface->name : "<unbound>";
 }
 
+/* Opens a session bound to `object` and a handle naming it. Returns the
+ * guest-visible Result; on success *out_handle is the handle. On failure
+ * nothing stays allocated. */
+static uint32_t open_session(HLE_Context *context, Service_Object object, uint32_t *out_handle) {
+  const uint32_t slot = ipc_session_alloc(&context->sessions, object);
+  if (slot == IPC_NO_SESSION) return HLE_RESULT_OUT_OF_SESSIONS;
+  const Error err =
+      handle_table_add(&context->handles, KERNEL_OBJECT_SESSION, slot, out_handle);
+  if (!error_is_ok(err)) {
+    const bool freed = ipc_session_free(&context->sessions, slot);
+    SWITCH_ASSERT_ALWAYS(freed, "svc_ipc: freeing a session slot that was just allocated");
+    return HLE_RESULT_OUT_OF_HANDLES;
+  }
+  return HLE_RESULT_SUCCESS;
+}
+
 /* Closes the first `count` handles of `handles` - the rollback for a
  * response whose handles never reach the guest. */
-static void close_handles(IPC_Session_Table *sessions, const uint32_t *handles, uint32_t count) {
+static void close_handles(HLE_Context *context, const uint32_t *handles, uint32_t count) {
   for (uint32_t i = 0; i < count; i++) {
-    const bool closed = ipc_session_table_close(sessions, handles[i]);
-    SWITCH_ASSERT_ALWAYS(closed, "svc_ipc: rolling back a session that was never opened");
+    uint32_t slot = 0;
+    const bool removed = handle_table_remove(&context->handles, handles[i], NULL, &slot);
+    SWITCH_ASSERT_ALWAYS(removed, "svc_ipc: rolling back a handle that was never opened");
+    const bool freed = ipc_session_free(&context->sessions, slot);
+    SWITCH_ASSERT_ALWAYS(freed, "svc_ipc: rolling back a session that was never opened");
   }
+}
+
+/* The calling thread's TLS block: the command buffer's home (svc_ipc.h). */
+static uint64_t caller_tls(const HLE_Context *context) {
+  const Guest_Thread *self =
+      context->scheduler ? scheduler_current_thread(context->scheduler) : NULL;
+  return self ? self->tls_gva : context->process->main_thread_tls_gva;
 }
 
 void hle_svc_connect_to_named_port(HLE_Context *context, CPU_State *cpu_state) {
@@ -60,21 +87,20 @@ void hle_svc_connect_to_named_port(HLE_Context *context, CPU_State *cpu_state) {
     return;
   }
 
-  const uint32_t handle = ipc_session_table_open(&context->sessions, context->sm_object);
-  if (handle == IPC_INVALID_HANDLE) {
-    regs->x[0] = HLE_RESULT_OUT_OF_SESSIONS;
-    return;
-  }
-
-  regs->x[0] = HLE_RESULT_SUCCESS;
-  regs->x[1] = handle;
+  uint32_t handle = HANDLE_INVALID;
+  const uint32_t result = open_session(context, context->sm_object, &handle);
+  regs->x[0] = result;
+  if (result == HLE_RESULT_SUCCESS) regs->x[1] = handle;
 }
 
 void hle_svc_send_sync_request(HLE_Context *context, CPU_State *cpu_state) {
   CPU_Register_File *regs = context->cpu_backend->get_register_file(cpu_state);
   const uint32_t handle = (uint32_t)regs->x[0];
 
-  IPC_Session *session = ipc_session_table_get(&context->sessions, handle);
+  uint32_t slot = 0;
+  const bool found =
+      handle_table_get(&context->handles, handle, KERNEL_OBJECT_SESSION, NULL, &slot);
+  IPC_Session *session = found ? ipc_session_at(&context->sessions, slot) : NULL;
   if (!session) {
     regs->x[0] = HLE_RESULT_INVALID_HANDLE;
     return;
@@ -90,12 +116,9 @@ void hle_svc_send_sync_request(HLE_Context *context, CPU_State *cpu_state) {
    * parse/dispatch/write_response chain below without any borrow-scope
    * bookkeeping, at the cost of one extra 0x100-byte copy each way. */
   uint8_t command_buffer[TLS_IPC_COMMAND_BUFFER_BYTES];
-  const Error read_err = vmm_read_block(context->vmm, context->process->main_thread_tls_gva,
-                                        command_buffer, sizeof(command_buffer));
-  /* Phase 1 has exactly one thread (process.h) - the main thread's TLS
-   * block is always the caller's. The Phase 2 scheduler's per-thread
-   * CPU_State is what makes "which thread is calling" need an actual
-   * answer; see that phase's Guest_Thread::tls_gva. */
+  const uint64_t tls_gva = caller_tls(context);
+  const Error read_err =
+      vmm_read_block(context->vmm, tls_gva, command_buffer, sizeof(command_buffer));
   if (!error_is_ok(read_err)) {
     regs->x[0] = HLE_RESULT_INVALID_POINTER;
     return;
@@ -135,10 +158,10 @@ void hle_svc_send_sync_request(HLE_Context *context, CPU_State *cpu_state) {
    * a handle the guest never receives must not hold a slot. */
   uint32_t out_handles[IPC_MAX_OUT_OBJECTS];
   for (uint32_t i = 0; i < response.out_object_count; i++) {
-    out_handles[i] = ipc_session_table_open(&context->sessions, response.out_objects[i]);
-    if (out_handles[i] == IPC_INVALID_HANDLE) {
-      close_handles(&context->sessions, out_handles, i);
-      regs->x[0] = HLE_RESULT_OUT_OF_SESSIONS;
+    const uint32_t result = open_session(context, response.out_objects[i], &out_handles[i]);
+    if (result != HLE_RESULT_SUCCESS) {
+      close_handles(context, out_handles, i);
+      regs->x[0] = result;
       return;
     }
   }
@@ -149,24 +172,13 @@ void hle_svc_send_sync_request(HLE_Context *context, CPU_State *cpu_state) {
                        "hle_svc_send_sync_request: ipc_response_write failed on a response this "
                        "function built itself");
 
-  const Error write_back_err = vmm_write_block(
-      context->vmm, context->process->main_thread_tls_gva, command_buffer, sizeof(command_buffer));
+  const Error write_back_err =
+      vmm_write_block(context->vmm, tls_gva, command_buffer, sizeof(command_buffer));
   if (!error_is_ok(write_back_err)) {
-    close_handles(&context->sessions, out_handles, response.out_object_count);
+    close_handles(context, out_handles, response.out_object_count);
     regs->x[0] = HLE_RESULT_INVALID_POINTER;
     return;
   }
 
-  regs->x[0] = HLE_RESULT_SUCCESS;
-}
-
-void hle_svc_close_handle(HLE_Context *context, CPU_State *cpu_state) {
-  CPU_Register_File *regs = context->cpu_backend->get_register_file(cpu_state);
-  const uint32_t handle = (uint32_t)regs->x[0];
-
-  if (!ipc_session_table_close(&context->sessions, handle)) {
-    regs->x[0] = HLE_RESULT_INVALID_HANDLE;
-    return;
-  }
   regs->x[0] = HLE_RESULT_SUCCESS;
 }
