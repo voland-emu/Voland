@@ -1,7 +1,7 @@
 /**
  * Mirrors core/common/layout.h field-for-field. The core exports a single
  * pointer (`layout_get_ffi()`) into the shared WebAssembly.Memory; every
- * JS-side consumer reads the same eleven uint64 fields back out of linear
+ * JS-side consumer reads the same twelve uint64 fields back out of linear
  * memory rather than allocating its own shared buffers (§4).
  *
  * wasm32 (v3.29, §4): pointers are 32-bit and cross the JS boundary as
@@ -23,10 +23,11 @@ export interface MemoryLayout {
   readonly traceBufferBase: number;
   readonly breakpointRegionBase: number;
   readonly outputRegionBase: number;
+  readonly controlRegionBase: number;
 }
 
 /* Field order and width must match Memory_Layout in core/common/layout.h. */
-const FIELD_COUNT = 11;
+const FIELD_COUNT = 12;
 const FIELD_BYTES = 8;
 export const MEMORY_LAYOUT_STRUCT_SIZE = FIELD_COUNT * FIELD_BYTES;
 
@@ -61,7 +62,20 @@ export function readMemoryLayout(memory: WebAssembly.Memory, layoutPtr: number):
     traceBufferBase:       field(8),
     breakpointRegionBase:  field(9),
     outputRegionBase:      field(10),
+    controlRegionBase:     field(11),
   };
+}
+
+/* Control region (§6), core/common/layout.h LAYOUT_CONTROL_*: int32
+ * words used with Atomics. */
+export const CONTROL_REGION_BYTES = 64;
+export const CONTROL_WAKE_WORD = 0;
+/* The scheduler's virtual time in whole ms (uint32, wraps), stored by the
+ * core after each slice: a liveness heartbeat. */
+export const CONTROL_VT_MS_WORD = 1;
+
+export function controlRegionView(memory: WebAssembly.Memory, layout: MemoryLayout): Int32Array {
+  return new Int32Array(memory.buffer, layout.controlRegionBase, CONTROL_REGION_BYTES / Int32Array.BYTES_PER_ELEMENT);
 }
 
 export function guestRamView(memory: WebAssembly.Memory, layout: MemoryLayout): Uint8Array {

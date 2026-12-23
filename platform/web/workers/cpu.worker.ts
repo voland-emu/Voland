@@ -1,7 +1,8 @@
 /**
  * CPU emulation worker (docs/DESIGN.md section 16). Owns the core WASM
- * module instance and, once the Phase 2 scheduler exists, the guest
- * thread scheduler loop (§7).
+ * module instance and drives the guest thread scheduler (§7) one slice at
+ * a time through src/driver.ts (§6): started by a successful load, ended
+ * by halt or by the core stopping. Lifecycle messages run between slices.
  *
  * Instantiation contract: `emcmake cmake --build` (CPU_BACKEND=noop by
  * default, §24) emits `switch_core.js` + `switch_core.wasm` as an
@@ -17,8 +18,9 @@
 import type { CpuBackendId, SwitchCoreExports } from "@bindings/core";
 import { ResultCode } from "@bindings/core";
 import { CPU_BACKEND_DISPLAY_NAMES } from "@bindings/core";
-import { readMemoryLayout } from "@bindings/layout";
+import { CONTROL_WAKE_WORD, controlRegionView, readMemoryLayout } from "@bindings/layout";
 import type { CPUToMainMessage, MainToCPUMessage } from "@bindings/protocol";
+import { startDriver, type Driver, type DriverEnd, type DriverHost, type SliceCore } from "@/driver";
 
 const self: DedicatedWorkerGlobalScope =
   globalThis as unknown as DedicatedWorkerGlobalScope;
@@ -42,6 +44,9 @@ async function loadCoreModule(memory: WebAssembly.Memory): Promise<SwitchCoreExp
 
 let core: SwitchCoreExports | null = null;
 let coreMemory: WebAssembly.Memory | null = null;
+/* The control region (§6): the wake word (and the core's heartbeat). */
+let control: Int32Array | null = null;
+let driver: Driver | null = null;
 
 async function init(memory: WebAssembly.Memory): Promise<void> {
   log("info", "cpu.worker initialising");
@@ -69,6 +74,7 @@ async function init(memory: WebAssembly.Memory): Promise<void> {
   // Unsigned: the i32 comes back signed for addresses at or above 2 GiB.
   const layoutPtr = core._layout_get_ffi() >>> 0;
   const layout = readMemoryLayout(memory, layoutPtr);
+  control = controlRegionView(memory, layout);
   const layoutMsg: CPUToMainMessage = { type: "layout", layout };
   self.postMessage(layoutMsg);
 
@@ -137,6 +143,93 @@ function loadProgram(file: File): LoadOutcome {
   }
 }
 
+/* ---- §6 driver host -------------------------------------------------- */
+
+/** Wakes an idle driver: everything that changes what the core would do
+ * (pause, resume, halt, load) bumps the wake word after changing it. */
+function bumpWake(): void {
+  if (control === null) return;
+  Atomics.add(control, CONTROL_WAKE_WORD, 1);
+  Atomics.notify(control, CONTROL_WAKE_WORD);
+}
+
+/* Self-yield (§6): a MessageChannel round trip is one macrotask with no
+ * clamp (setTimeout clamps nested calls to 4 ms). The message carries
+ * nothing; it never leaves this worker. */
+const yieldChannel = new MessageChannel();
+const pendingYields: Array<() => void> = [];
+yieldChannel.port1.onmessage = (): void => {
+  pendingYields.shift()?.();
+};
+
+function yieldToEvents(): Promise<void> {
+  return new Promise((resolve) => {
+    pendingYields.push(resolve);
+    yieldChannel.port2.postMessage(null);
+  });
+}
+
+/* Atomics.waitAsync is ES2024; the lib target is ES2022, so it is typed
+ * here. Engines without it fall back to polling every FALLBACK_POLL_MS
+ * (each poll is one IDLE slice: no guest code runs). */
+type WaitAsyncResult =
+  | { readonly async: false; readonly value: "not-equal" | "timed-out" }
+  | { readonly async: true; readonly value: Promise<"ok" | "timed-out"> };
+type WaitAsync = (view: Int32Array, index: number, value: number, timeoutMs: number) => WaitAsyncResult;
+const waitAsync: WaitAsync | undefined = (Atomics as unknown as { readonly waitAsync?: WaitAsync }).waitAsync;
+const FALLBACK_POLL_MS = 4;
+
+async function waitForWake(view: Int32Array, observed: number, timeoutMs: number | undefined): Promise<void> {
+  if (waitAsync !== undefined) {
+    const result = waitAsync.call(Atomics, view, CONTROL_WAKE_WORD, observed, timeoutMs ?? Infinity);
+    if (result.async) await result.value;
+    return;
+  }
+  const delay = Math.min(timeoutMs ?? FALLBACK_POLL_MS, FALLBACK_POLL_MS);
+  await new Promise<void>((resolve) => setTimeout(resolve, delay));
+}
+
+function postDriverEnd(end: DriverEnd): void {
+  const msg: CPUToMainMessage = end.kind === "stopped"
+    ? { type: "stopped", reason: end.reason, pc: end.pc }
+    : { type: "halted" };
+  self.postMessage(msg);
+}
+
+/** Starts the slice loop unless it is already running. */
+function startDriving(c: SwitchCoreExports, view: Int32Array): void {
+  if (driver !== null) return;
+  const sliceCore: SliceCore = {
+    /* The core also stores the heartbeat (CONTROL_VT_MS_WORD). */
+    runSlice: (sliceMs, hostNowMs) => c._emulator_run_slice_ffi(sliceMs, hostNowMs),
+    sliceTimeoutMs: () => c._emulator_slice_timeout_ms_ffi() >>> 0,
+    sliceStopReason: () => c._emulator_slice_stop_reason_ffi() >>> 0,
+    sliceStopPc: () => c._emulator_slice_stop_pc_ffi(),
+  };
+  const host: DriverHost = {
+    now: () => performance.now(),
+    yieldToEvents,
+    readWake: () => Atomics.load(view, CONTROL_WAKE_WORD),
+    waitForWake: (observed, timeoutMs) => waitForWake(view, observed, timeoutMs),
+  };
+  const started = startDriver(sliceCore, host);
+  driver = started;
+  started.done.then(
+    (end) => {
+      driver = null;
+      postDriverEnd(end);
+    },
+    (e: unknown) => {
+      driver = null;
+      const err: CPUToMainMessage = {
+        type: "error",
+        message: `driver threw: ${e instanceof Error ? e.message : String(e)}`,
+      };
+      self.postMessage(err);
+    },
+  );
+}
+
 self.addEventListener("message", (event: MessageEvent<MainToCPUMessage>) => {
   const msg = event.data;
 
@@ -152,18 +245,32 @@ self.addEventListener("message", (event: MessageEvent<MainToCPUMessage>) => {
   }
 
   if (msg.type === "load") {
-    postLoadResult(loadProgram(msg.file));
+    const outcome = loadProgram(msg.file);
+    postLoadResult(outcome);
+    /* A running loop picks the new program up at its next slice; the bump
+     * ends an idle wait that belonged to the old one. */
+    if (outcome.code === ResultCode.Ok && core !== null && control !== null) {
+      startDriving(core, control);
+      bumpWake();
+    }
     return;
   }
 
   if (msg.type === "pause" || msg.type === "resume") {
-    // No scheduler yet (§7 is Phase 2); acknowledged so main.ts's
-    // visibilitychange handler has somewhere real to send these.
-    log("debug", `${msg.type} (no-op until the Phase 2 scheduler exists)`);
+    if (core === null) return;
+    if (msg.type === "pause") core._emulator_pause_ffi();
+    else core._emulator_resume_ffi();
+    bumpWake();
     return;
   }
 
   if (msg.type === "halt") {
+    if (driver !== null) {
+      /* "halted" is posted when the loop actually ends. */
+      driver.halt();
+      bumpWake();
+      return;
+    }
     const halted: CPUToMainMessage = { type: "halted" };
     self.postMessage(halted);
     return;

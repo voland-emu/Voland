@@ -12,9 +12,10 @@
  */
 
 import type { CPUToMainMessage, GPUToMainMessage, MainToCPUMessage, MainToGPUMessage } from "@bindings/protocol";
-import type { MemoryLayout } from "@bindings/layout";
+import { CONTROL_VT_MS_WORD, controlRegionView, type MemoryLayout } from "@bindings/layout";
 import { detectCapabilities, type PlatformCapabilities } from "./capabilities";
-import { publishBootMilestone, publishLayoutMilestone } from "./e2e-hooks";
+import { STOP_REASON_NAMES, StopReason } from "./driver";
+import { publishBootMilestone, publishDriverEnd, publishDriverHooks, publishLayoutMilestone } from "./e2e-hooks";
 import type { LoadResult } from "./load-error";
 import { appendLogLine, setStatus } from "./log";
 import { createSharedMemory, TOTAL_MEMORY_PAGES } from "./memory";
@@ -169,6 +170,11 @@ async function boot(): Promise<BootResult | null> {
         layout = msg.layout;
         appendLogLine("info", `layout handshake: guestRamBase=0x${layout.guestRamBase.toString(16)}`);
         publishLayoutMilestone(layout.guestRamSize);
+        const control = controlRegionView(memory, layout);
+        publishDriverHooks(
+          () => Atomics.load(control, CONTROL_VT_MS_WORD) >>> 0,
+          () => cpuWorker.postMessage({ type: "halt" } satisfies MainToCPUMessage),
+        );
         gpuWorker.postMessage(
           { type: "init", canvas: offscreen, memory, layout } satisfies MainToGPUMessage,
           [offscreen],
@@ -185,6 +191,12 @@ async function boot(): Promise<BootResult | null> {
         pendingLoads.shift()?.({ code: msg.code, message: msg.message });
       } else if (msg.type === "halted") {
         appendLogLine("warn", "cpu halted");
+        publishDriverEnd("halted");
+      } else if (msg.type === "stopped") {
+        const reason = STOP_REASON_NAMES[msg.reason] ?? `unknown(${msg.reason})`;
+        const at = msg.pc !== 0 ? ` at pc=0x${msg.pc.toString(16)}` : "";
+        appendLogLine(msg.reason === StopReason.AllExited ? "info" : "error", `guest stopped: ${reason}${at}`);
+        publishDriverEnd(`stopped:${msg.reason}`);
       }
     }, () => { cpuSlot = "failed"; updateStatus(); resolve(); });
   });

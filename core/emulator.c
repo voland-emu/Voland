@@ -271,7 +271,25 @@ Scheduler_Slice emulator_run_slice(Emulator* emulator, uint32_t slice_ms, uint64
     stopped.stop_reason = SCHEDULER_STOP_ALL_EXITED;
     return stopped;
   }
+  /* A stop outranks a pause: the driver must still hear about it. */
+  if (emulator->paused && !emulator->scheduler.stopped) {
+    Scheduler_Slice idle;
+    memset(&idle, 0, sizeof(idle));
+    idle.kind = SCHEDULER_SLICE_IDLE;
+    idle.timeout_ms = SCHEDULER_SLICE_WAIT_FOREVER;
+    return idle;
+  }
   return scheduler_run_slice(&emulator->scheduler, slice_ms, host_now_ns);
+}
+
+void emulator_pause(Emulator* emulator) {
+  if (emulator) emulator->paused = true;
+}
+
+void emulator_resume(Emulator* emulator) {
+  if (!emulator || !emulator->paused) return;
+  emulator->paused = false;
+  scheduler_resume(&emulator->scheduler);
 }
 
 CPU_ExitReason emulator_run(Emulator* emulator, uint64_t cycle_budget) {
