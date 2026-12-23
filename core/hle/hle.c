@@ -16,6 +16,7 @@ void hle_context_init(HLE_Context *context, const CPU_Backend *backend,
   context->process = process;
   context->pages = pages;
   context->svc_call_count = 0;
+  context->scheduler = NULL;
   /* Unbound until the owner binds it (emulator.c binds sm's object);
    * ConnectToNamedPort on an unbound object answers NOT_IMPLEMENTED
    * through ipc_dispatch rather than crashing. */
