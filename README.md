@@ -4,7 +4,8 @@ A Nintendo Switch emulator targeting the web as a primary platform, with native 
 
 Play Switch games in your browser. No installation. No setup beyond providing your own keys and games.
 
-> **Status:** Coding NRO loader, completed: interpreter (FP1/2/3, SIMD-1/2/3/4, Crypto)
+> **Status:** Early development: **Phase 2 (First Instructions)** of [DESIGN.md §25](docs/DESIGN.md#25-development-phases). Phases 0 and 1 are complete, and Phase 2 has landed the interpreter backend for the Cortex-A57's user-mode instruction set and the NRO homebrew loader. Next are the guest scheduler, threading and IPC routing, so no real homebrew runs yet. The web JIT (`wasm_jit`, [WASM_JIT.md](docs/WASM_JIT.md)) lands in Phase 5.
+
 ---
 
 ## Why web-first
