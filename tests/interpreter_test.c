@@ -107,7 +107,7 @@
 #define INSN_ST1X4_16B_V0_X2 0x4C002040u      /* st1 {v0.16b-v3.16b}, [x2] */
 #define INSN_LD1X4_16B_V0_X1_POST64 0x4CDF2020u /* ld1 {v0.16b-v3.16b}, [x1], #64 */
 #define INSN_ST1X4_16B_V0_X2_POST64 0x4C9F2040u /* st1 {v0.16b-v3.16b}, [x2], #64 */
-#define INSN_AESE_V0 0x4E284800u              /* aese v0.16b, v0.16b: not decoded yet */
+#define INSN_SHA512H 0xCE628020u              /* sha512h q0, q1, v2.2d: Armv8.2, not on the A57 */
 #define INSN_LD1X2_8H_V0_X1 0x4C40A420u       /* ld1 {v0.8h, v1.8h}, [x1] */
 #define INSN_LD1X2_8H_V2_X2 0x4C40A442u       /* ld1 {v2.8h, v3.8h}, [x2] */
 #define INSN_SQADD_V0_V0_V2_8H 0x4E620C00u    /* sqadd v0.8h, v0.8h, v2.8h */
@@ -335,12 +335,12 @@ static void test_breakpoint_and_undefined(void) {
   CHECK(h.cpu->get_fault_address(state) == HARNESS_CODE_BASE);
   CHECK(h.cpu->get_cycles_consumed(state) == 0); /* an undefined instruction does not retire */
 
-  /* A real instruction that the decoder does not cover yet (aese v0.16b, v0.16b, Crypto) takes
-   * the same path. */
-  const uint32_t aese[] = {INSN_AESE_V0};
-  harness_write_code(&h, HARNESS_CODE_BASE, aese, 1);
+  /* A real instruction the Cortex-A57 does not implement (sha512h, Armv8.2) takes the same
+   * path. */
+  const uint32_t sha512h[] = {INSN_SHA512H};
+  harness_write_code(&h, HARNESS_CODE_BASE, sha512h, 1);
   regs->pc = HARNESS_CODE_BASE;
-  CHECK(h.cpu->step(state) == CPU_EXIT_FAULT && rec.undefined_word == INSN_AESE_V0);
+  CHECK(h.cpu->step(state) == CPU_EXIT_FAULT && rec.undefined_word == INSN_SHA512H);
 
   /* Writing a read-only system register is undefined at EL0, not silently ignored. */
   const uint32_t msr_ro[] = {INSN_MSR_TPIDRRO};
@@ -1299,6 +1299,188 @@ static void test_vector_pair_same_register(void) {
   check_vec(0, VEC_OTHER_LO, VEC_OTHER_HI);
 }
 
+/* ---- Cryptographic Extension and CRC32 sequences ------------------- */
+
+/* Encoders for the unrolled SHA-256 sequence (each checked against llvm-mc). */
+static uint32_t enc_ld1_4s_post16(uint32_t rt, uint32_t rn) { return 0x4CDF7800u | (rn << 5) | rt; }
+static uint32_t enc_add_4s(uint32_t rd, uint32_t rn, uint32_t rm) { return 0x4EA08400u | (rm << 16) | (rn << 5) | rd; }
+static uint32_t enc_mov_16b(uint32_t rd, uint32_t rn) { return 0x4EA01C00u | (rn << 16) | (rn << 5) | rd; }
+static uint32_t enc_sha3(uint32_t opc, uint32_t rd, uint32_t rn, uint32_t rm) {
+  return 0x5E000000u | (rm << 16) | (opc << 12) | (rn << 5) | rd;
+}
+static uint32_t enc_sha2(uint32_t opc, uint32_t rd, uint32_t rn) { return 0x5E280800u | (opc << 12) | (rn << 5) | rd; }
+
+#define INSN_LD1X2_4S_V0_X2 0x4C40A840u    /* ld1 {v0.4s, v1.4s}, [x2] */
+#define INSN_LD1X4_4S_V4_X3 0x4C402864u    /* ld1 {v4.4s-v7.4s}, [x3] */
+#define INSN_ADD_V0_V0_V2_4S 0x4EA28400u   /* add v0.4s, v0.4s, v2.4s */
+#define INSN_ADD_V1_V1_V3_4S 0x4EA38421u   /* add v1.4s, v1.4s, v3.4s */
+#define INSN_MOV_V2_V0 0x4EA01C02u         /* mov v2.16b, v0.16b */
+#define INSN_MOV_V3_V1 0x4EA11C23u         /* mov v3.16b, v1.16b */
+#define INSN_ST1X2_4S_V0_X2 0x4C00A840u    /* st1 {v0.4s, v1.4s}, [x2] */
+#define SHA_OPC_SHA256H 4u                 /* opcode fields from the encoding tables */
+#define SHA_OPC_SHA256H2 5u
+#define SHA_OPC_SHA256SU1 6u
+#define SHA_OPC_SHA256SU0 2u
+#define SHA_WK 17u                         /* v17: message words plus constants */
+#define SHA_K 16u                          /* v16: four round constants */
+#define SHA_ABCD_COPY 18u                  /* v18: abcd before SHA256H */
+#define SHA_MSG 4u                         /* v4-v7: the message schedule */
+#define SHA_ROUND_GROUPS 16u
+#define SHA_SCHEDULE_GROUPS 12u
+#define SHA_CODE_MAX 128u
+#define SHA_K_TABLE (HARNESS_DATA_BASE + 0x400)
+#define SHA_STATE (HARNESS_DATA_BASE + 0x600)
+#define SHA_MESSAGE (HARNESS_DATA_BASE + 0x700)
+
+/* One SHA-256 block of "abc" computed entirely by guest SHA256H, SHA256H2,
+ * SHA256SU0 and SHA256SU1, as library code does it; the digest is FIPS 180-4's. */
+static void test_crypto_sha256_abc(void) {
+  static const uint32_t k[64] = {
+      0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+      0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+      0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+      0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+      0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+      0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+      0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+      0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u};
+  static const uint32_t h0[8] = {0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+                                 0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u};
+  /* The padded message as big-endian words, stored as words (no REV32 needed). */
+  static const uint32_t message[16] = {0x61626380u, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x18u};
+  static const uint32_t digest[8] = {0xba7816bfu, 0x8f01cfeau, 0x414140deu, 0x5dae2223u,
+                                     0xb00361a3u, 0x96177a9cu, 0xb410ff61u, 0xf20015adu};
+  uint32_t code[SHA_CODE_MAX];
+  size_t n = 0;
+  code[n++] = INSN_LD1X2_4S_V0_X2;
+  code[n++] = INSN_LD1X4_4S_V4_X3;
+  code[n++] = INSN_MOV_V2_V0;
+  code[n++] = INSN_MOV_V3_V1;
+  for (uint32_t r = 0; r < SHA_ROUND_GROUPS; r++) {
+    const uint32_t w = SHA_MSG + r % 4u;
+    code[n++] = enc_ld1_4s_post16(SHA_K, 1);
+    code[n++] = enc_add_4s(SHA_WK, w, SHA_K);
+    code[n++] = enc_mov_16b(SHA_ABCD_COPY, 0);
+    code[n++] = enc_sha3(SHA_OPC_SHA256H, 0, 1, SHA_WK);
+    code[n++] = enc_sha3(SHA_OPC_SHA256H2, 1, SHA_ABCD_COPY, SHA_WK);
+    if (r < SHA_SCHEDULE_GROUPS) {
+      code[n++] = enc_sha2(SHA_OPC_SHA256SU0, w, SHA_MSG + (r + 1u) % 4u);
+      code[n++] = enc_sha3(SHA_OPC_SHA256SU1, w, SHA_MSG + (r + 2u) % 4u, SHA_MSG + (r + 3u) % 4u);
+    }
+  }
+  code[n++] = INSN_ADD_V0_V0_V2_4S;
+  code[n++] = INSN_ADD_V1_V1_V3_4S;
+  code[n++] = INSN_ST1X2_4S_V0_X2;
+  code[n++] = INSN_SVC_1;
+  CHECK(n <= SHA_CODE_MAX);
+  load(code, n);
+  CHECK_OK(vmm_write_block(h.vmm, SHA_K_TABLE, k, sizeof(k)));
+  CHECK_OK(vmm_write_block(h.vmm, SHA_STATE, h0, sizeof(h0)));
+  CHECK_OK(vmm_write_block(h.vmm, SHA_MESSAGE, message, sizeof(message)));
+  h.regs->x[1] = SHA_K_TABLE;
+  h.regs->x[2] = SHA_STATE;
+  h.regs->x[3] = SHA_MESSAGE;
+  run_to_svc();
+  uint32_t out[8];
+  CHECK_OK(vmm_read_block(h.vmm, SHA_STATE, out, sizeof(out)));
+  CHECK(memcmp(out, digest, sizeof(out)) == 0);
+  CHECK(h.regs->x[1] == SHA_K_TABLE + sizeof(k)); /* every constant consumed */
+}
+
+#define INSN_LD1_16B_V0_X1 0x4C407020u     /* ld1 {v0.16b}, [x1] */
+#define INSN_LD1X4_16B_V16_X2P 0x4CDF2050u /* ld1 {v16.16b-v19.16b}, [x2], #64 */
+#define INSN_LD1X4_16B_V20_X2P 0x4CDF2054u /* ld1 {v20.16b-v23.16b}, [x2], #64 */
+#define INSN_LD1X3_16B_V24_X2 0x4C406058u  /* ld1 {v24.16b-v26.16b}, [x2] */
+#define INSN_AESMC_V0_V0 0x4E286800u       /* aesmc v0.16b, v0.16b */
+#define INSN_AESE_V0_BASE 0x4E284A00u      /* aese v0.16b, v16.16b; + (k << 5) for v(16 + k) */
+#define INSN_EOR_V0_V0_V26 0x6E3A1C00u     /* eor v0.16b, v0.16b, v26.16b */
+#define INSN_ST1_16B_V0_X3 0x4C007060u     /* st1 {v0.16b}, [x3] */
+#define AES128_ROUNDS 10u
+#define AES_KEYS (HARNESS_DATA_BASE + 0x400)
+#define AES_BLOCK_IN (HARNESS_DATA_BASE + 0x600)
+#define AES_BLOCK_OUT (HARNESS_DATA_BASE + 0x700)
+
+/* The FIPS-197 Appendix C.1 known answer, run forward with guest AESE and
+ * AESMC. The round keys are the standard's own expansion of key 00..0F, given
+ * as data: Voland implements the instructions, never a key schedule. */
+static void test_crypto_aes128_known_answer(void) {
+  static const uint8_t round_keys[AES128_ROUNDS + 1u][16] = {
+    {0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F},
+    {0xD6, 0xAA, 0x74, 0xFD, 0xD2, 0xAF, 0x72, 0xFA, 0xDA, 0xA6, 0x78, 0xF1, 0xD6, 0xAB, 0x76, 0xFE},
+    {0xB6, 0x92, 0xCF, 0x0B, 0x64, 0x3D, 0xBD, 0xF1, 0xBE, 0x9B, 0xC5, 0x00, 0x68, 0x30, 0xB3, 0xFE},
+    {0xB6, 0xFF, 0x74, 0x4E, 0xD2, 0xC2, 0xC9, 0xBF, 0x6C, 0x59, 0x0C, 0xBF, 0x04, 0x69, 0xBF, 0x41},
+    {0x47, 0xF7, 0xF7, 0xBC, 0x95, 0x35, 0x3E, 0x03, 0xF9, 0x6C, 0x32, 0xBC, 0xFD, 0x05, 0x8D, 0xFD},
+    {0x3C, 0xAA, 0xA3, 0xE8, 0xA9, 0x9F, 0x9D, 0xEB, 0x50, 0xF3, 0xAF, 0x57, 0xAD, 0xF6, 0x22, 0xAA},
+    {0x5E, 0x39, 0x0F, 0x7D, 0xF7, 0xA6, 0x92, 0x96, 0xA7, 0x55, 0x3D, 0xC1, 0x0A, 0xA3, 0x1F, 0x6B},
+    {0x14, 0xF9, 0x70, 0x1A, 0xE3, 0x5F, 0xE2, 0x8C, 0x44, 0x0A, 0xDF, 0x4D, 0x4E, 0xA9, 0xC0, 0x26},
+    {0x47, 0x43, 0x87, 0x35, 0xA4, 0x1C, 0x65, 0xB9, 0xE0, 0x16, 0xBA, 0xF4, 0xAE, 0xBF, 0x7A, 0xD2},
+    {0x54, 0x99, 0x32, 0xD1, 0xF0, 0x85, 0x57, 0x68, 0x10, 0x93, 0xED, 0x9C, 0xBE, 0x2C, 0x97, 0x4E},
+    {0x13, 0x11, 0x1D, 0x7F, 0xE3, 0x94, 0x4A, 0x17, 0xF3, 0x07, 0xA7, 0x8B, 0x4D, 0x2B, 0x30, 0xC5},
+  };
+  static const uint8_t plaintext[16] = {0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
+                                        0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF};
+  static const uint8_t ciphertext[16] = {0x69, 0xC4, 0xE0, 0xD8, 0x6A, 0x7B, 0x04, 0x30,
+                                         0xD8, 0xCD, 0xB7, 0x80, 0x70, 0xB4, 0xC5, 0x5A};
+  uint32_t code[32];
+  size_t n = 0;
+  code[n++] = INSN_LD1_16B_V0_X1;
+  code[n++] = INSN_LD1X4_16B_V16_X2P;
+  code[n++] = INSN_LD1X4_16B_V20_X2P;
+  code[n++] = INSN_LD1X3_16B_V24_X2;
+  for (uint32_t r = 0; r + 1u < AES128_ROUNDS; r++) {
+    code[n++] = INSN_AESE_V0_BASE | (r << 5);
+    code[n++] = INSN_AESMC_V0_V0;
+  }
+  code[n++] = INSN_AESE_V0_BASE | ((AES128_ROUNDS - 1u) << 5); /* the last round has no MixColumns */
+  code[n++] = INSN_EOR_V0_V0_V26;
+  code[n++] = INSN_ST1_16B_V0_X3;
+  code[n++] = INSN_SVC_1;
+  load(code, n);
+  CHECK_OK(vmm_write_block(h.vmm, AES_KEYS, round_keys, sizeof(round_keys)));
+  CHECK_OK(vmm_write_block(h.vmm, AES_BLOCK_IN, plaintext, sizeof(plaintext)));
+  h.regs->x[1] = AES_BLOCK_IN;
+  h.regs->x[2] = AES_KEYS;
+  h.regs->x[3] = AES_BLOCK_OUT;
+  run_to_svc();
+  uint8_t out[16];
+  CHECK_OK(vmm_read_block(h.vmm, AES_BLOCK_OUT, out, sizeof(out)));
+  CHECK(memcmp(out, ciphertext, sizeof(out)) == 0);
+}
+
+#define INSN_LDRB_W3_X1_POST1 0x38401423u  /* ldrb w3, [x1], #1 */
+#define INSN_CRC32B_W0_W0_W3 0x1AC34000u   /* crc32b w0, w0, w3 */
+#define INSN_SUBS_X2_X2_1 0xF1000442u      /* subs x2, x2, #1 */
+#define INSN_BNE_BACK_12 0x54FFFFA1u       /* b.ne .-12 */
+#define INSN_MVN_W0_W0 0x2A2003E0u         /* mvn w0, w0 */
+#define INSN_LDR_X3_X4_POST8 0xF8408483u   /* ldr x3, [x4], #8 */
+#define INSN_CRC32CX_W5_W5_X3 0x9AC35CA5u  /* crc32cx w5, w5, x3 */
+#define INSN_LDRB_W3_X4 0x39400083u        /* ldrb w3, [x4] */
+#define INSN_CRC32CB_W5_W5_W3 0x1AC350A5u  /* crc32cb w5, w5, w3 */
+#define INSN_MVN_W5_W5 0x2A2503E5u         /* mvn w5, w5 */
+#define CRC_TEXT (HARNESS_DATA_BASE + 0x400)
+#define CRC_CHECK_INPUT "123456789"
+#define CRC_CHECK_LENGTH 9u
+#define CRC32_CHECK 0xCBF43926u   /* CRC-32 (zlib) of "123456789" */
+#define CRC32C_CHECK 0xE3069283u  /* CRC-32C of "123456789" */
+
+/* CRC-32 one byte at a time in a loop, and CRC-32C eight bytes then one, over
+ * "123456789", with the pre- and post-inversion done by guest code. */
+static void test_crypto_crc_check_values(void) {
+  const uint32_t code[] = {INSN_LDRB_W3_X1_POST1, INSN_CRC32B_W0_W0_W3, INSN_SUBS_X2_X2_1, INSN_BNE_BACK_12,
+                           INSN_MVN_W0_W0,        INSN_LDR_X3_X4_POST8, INSN_CRC32CX_W5_W5_X3, INSN_LDRB_W3_X4,
+                           INSN_CRC32CB_W5_W5_W3, INSN_MVN_W5_W5,       INSN_SVC_1};
+  load(code, sizeof(code) / sizeof(code[0]));
+  CHECK_OK(vmm_write_block(h.vmm, CRC_TEXT, CRC_CHECK_INPUT, CRC_CHECK_LENGTH));
+  h.regs->x[0] = 0xFFFFFFFFFFFFFFFFull; /* bits 63:32 must not leak into the W result */
+  h.regs->x[1] = CRC_TEXT;
+  h.regs->x[2] = CRC_CHECK_LENGTH;
+  h.regs->x[4] = CRC_TEXT;
+  h.regs->x[5] = 0xFFFFFFFFu;
+  run_to_svc();
+  CHECK(h.regs->x[0] == CRC32_CHECK);
+  CHECK(h.regs->x[5] == CRC32C_CHECK);
+}
+
 static void test_backend_identity(void) {
   CHECK(strcmp(h.cpu->name, "interpreter") == 0);
   CHECK(!h.cpu->supports_jit);
@@ -1350,6 +1532,9 @@ int main(void) {
   test_simd_saturating_mix();
   test_simd_table_shuffle();
   test_simd_long_dot();
+  test_crypto_sha256_abc();
+  test_crypto_aes128_known_answer();
+  test_crypto_crc_check_values();
   test_vector_pair_same_register();
   test_backend_identity();
   harness_destroy(&h);
