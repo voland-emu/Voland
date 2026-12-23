@@ -64,6 +64,8 @@
 #define HLE_MAKE_RESULT(module, description) \
   ((uint32_t)(((description) << 9) | ((module) & 0x1FF)))
 
+struct Scheduler; /* hle/kernel/scheduler.h */
+
 typedef struct HLE_Context
 {
   const CPU_Backend *cpu_backend;
@@ -85,6 +87,10 @@ typedef struct HLE_Context
    * hle_reset_process_state. */
   Service_Object sm_object;
   uint64_t svc_call_count;
+  /* The guest thread scheduler (§7), for SVCs that need the calling
+   * thread, its core or virtual time. Bound by the owner (emulator.c);
+   * NULL until then. */
+  struct Scheduler *scheduler;
 } HLE_Context;
 
 void hle_context_init(HLE_Context *context, const CPU_Backend *backend,

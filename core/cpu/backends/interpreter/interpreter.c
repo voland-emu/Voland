@@ -73,7 +73,7 @@ typedef struct InterpreterState {
 
   uint64_t fault_address;
   uint64_t cycles_consumed; /* retired during the latest run() or step() */
-  uint64_t cycles_total;    /* retired since create: backs the system counter */
+  uint64_t time_cycles;     /* virtual-time clock: set_time_base, +1 per retired instruction */
 
   /* System registers HLE and guest code touch (see CPU_SYSREG_*). */
   uint64_t tpidrro_el0;
@@ -359,7 +359,7 @@ static bool guest_write(InterpreterState *s, uint64_t address, const void *src, 
 
 static void retire(InterpreterState *s) {
   s->cycles_consumed++;
-  s->cycles_total++;
+  s->time_cycles++;
 }
 
 static Outcome retire_sequential(InterpreterState *s) {
@@ -2418,7 +2418,7 @@ static bool sysreg_read(const InterpreterState *s, uint32_t encoding, uint64_t *
     case CPU_SYSREG_DCZID_EL0: *value = INTERPRETER_DCZID_EL0_VALUE; return true;
     case CPU_SYSREG_CNTFRQ_EL0: *value = VT_COUNTER_HZ; return true;
     case CPU_SYSREG_CNTPCT_EL0:
-    case CPU_SYSREG_CNTVCT_EL0: *value = vt_cycles_to_counter(s->cycles_total); return true;
+    case CPU_SYSREG_CNTVCT_EL0: *value = vt_cycles_to_counter(s->time_cycles); return true;
     default: return false;
   }
 }
@@ -2642,6 +2642,9 @@ static uint64_t interpreter_get_fault_address(CPU_State *state) {
 static uint64_t interpreter_get_cycles_consumed(CPU_State *state) {
   return ((InterpreterState *)state)->cycles_consumed;
 }
+static void interpreter_set_time_base(CPU_State *state, uint64_t cycles) {
+  ((InterpreterState *)state)->time_cycles = cycles;
+}
 
 static uint64_t interpreter_get_reg(CPU_State *state, uint8_t index) {
   SWITCH_ASSERT(index <= 30, "interpreter_get_reg: index out of range");
@@ -2722,6 +2725,7 @@ const CPU_Backend CPU_BACKEND_INTERPRETER = {
     .step = interpreter_step,
     .get_fault_address = interpreter_get_fault_address,
     .get_cycles_consumed = interpreter_get_cycles_consumed,
+    .set_time_base = interpreter_set_time_base,
     .get_reg = interpreter_get_reg,
     .set_reg = interpreter_set_reg,
     .get_pc = interpreter_get_pc,
