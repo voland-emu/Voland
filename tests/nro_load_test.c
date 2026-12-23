@@ -226,6 +226,32 @@ static void test_failure_leaves_nothing_mapped(void) {
   fixture_buffer_free(&image);
 }
 
+/* A program's heap never shows an earlier program's bytes. */
+static void test_heap_is_zero_after_reload(void) {
+  Fixture_NRO_Params params = patterned_params();
+  Fixture_Buffer image;
+  fixture_build_nro(&params, &image);
+  const Byte_Source source = byte_source_from_memory(image.bytes, image.size);
+  static uint8_t heap[HEAP_REQUEST_BYTES];
+
+  CHECK_OK(emulator_create(&emu));
+  for (int pass = 0; pass < 2; pass++) {
+    CHECK_OK(emulator_load_nro(&emu, &source, 0));
+    CPU_Register_File *regs = emu.cpu_backend->get_register_file(emu.cpu_state);
+    regs->x[1] = HEAP_REQUEST_BYTES;
+    hle_on_svc(emu.cpu_state, 0x01, &emu.hle);
+    CHECK(regs->x[0] == HLE_RESULT_SUCCESS);
+    const uint64_t base = regs->x[1];
+    CHECK_OK(vmm_read_block(emu.vmm, base, heap, sizeof(heap)));
+    for (size_t i = 0; i < sizeof(heap); i++) CHECK(heap[i] == 0);
+    memset(heap, 0xE1, sizeof(heap));
+    CHECK_OK(vmm_write_block(emu.vmm, base, heap, sizeof(heap)));
+    emulator_unload_program(&emu);
+  }
+  emulator_destroy(&emu);
+  fixture_buffer_free(&image);
+}
+
 static void test_bad_arguments(void) {
   Process process;
   CHECK_OK(emulator_create(&emu));
@@ -287,6 +313,7 @@ int main(void) {
   test_load_maps_the_image();
   test_dispatch();
   test_failure_leaves_nothing_mapped();
+  test_heap_is_zero_after_reload();
   test_bad_arguments();
   test_homebrew_runs();
   printf("[" CHECK_NAME "] ok\n");

@@ -78,11 +78,21 @@ Error page_allocator_init_guest_ram(Page_Allocator *out);
  * Commits the returned run through layout_guest_ram_commit() (§4: native
  * reserves guest RAM without committing it); RESULT_OUT_OF_MEMORY,
  * allocator unchanged, if that fails.
- * Contents are NOT zeroed: the caller that maps the pages decides
+ * Contents are NOT zeroed (page_allocator_allocate_tracked says which
+ * pages need it): the caller that maps the pages decides
  * (bootstrap zeroes .bss, stack and TLS explicitly; a reused freed run may
  * still hold a previous owner's bytes). */
 Error page_allocator_allocate(Page_Allocator *allocator, uint64_t page_count,
                               uint64_t *out_pa);
+
+/* page_allocator_allocate, also reporting how much of the run may hold old
+ * bytes: the first `*out_recycled_bytes` of it (page multiple, 0 to the
+ * whole run). The rest was never handed out before and reads as zero
+ * (layout_guest_ram_fresh_base), so a caller that needs a large zeroed run
+ * clears only the first part and leaves the rest untouched. Same errors;
+ * RESULT_INVALID_ARGUMENT also for a NULL out_recycled_bytes. */
+Error page_allocator_allocate_tracked(Page_Allocator *allocator, uint64_t page_count,
+                                      uint64_t *out_pa, uint64_t *out_recycled_bytes);
 
 /* Returns `page_count` pages starting at `pa` to the allocator. The range
  * must describe pages this allocator previously handed out via

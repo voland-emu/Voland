@@ -1405,7 +1405,7 @@ Dozens of services × dozens of commands makes this the prime candidate for the 
 2. `npdm` supplies address-space type, main-thread priority/core/stack size, and the kernel capability list.
 3. Map NSOs at an ASLR'd base inside the 39-bit space; carve heap/alias/stack regions per the Horizon layout; vmm answers the `GetInfo` region queries from this same layout — one source of truth — and its total-memory queries report the application pool (§4).
 
-   *GetInfo as landed (v3.52).* `svc_info.{h,c}` answers 0x29 from the `Address_Space`, `Process` and `Thread_Pool` themselves; the register ABI and the kernel's order of checks are in its header. Used memory is what the kernel charges: code, committed heap, the main thread's stack and the npdm's system resource. It is not the page allocator's high-water mark. TLS pages are not charged; the carve-out's 48 MiB of slack (§4) covers them, so total minus used can really be allocated, which libnx relies on when it sizes its heap. *Deviations:* RandomEntropy is expanded from the load call's `aslr_seed`, because the core never reads a host RNG (§3), so it is fixed until the platform passes a real seed; SystemResourceSizeUsed is 0; FreeThreadCount counts free `Thread_Pool` slots. ResourceLimit, IdleTickCount, ThreadTickCount, UserExceptionContextAddress, IsSvcPermitted, IoRegionHint and TransferMemoryHint are logged and answered `NOT_IMPLEMENTED`. *Known cost:* without an hbloader environment, libnx asks for almost the whole pool as heap (3280 MiB), and SetHeapSize zeroes all of it, 1.8 s and 3.3 GB resident in a native debug build. Pages on their first commit are already zero (`layout.h`), so SetHeapSize should clear only recycled ones; that needs the page allocator to tell the two apart.
+   *GetInfo as landed (v3.52).* `svc_info.{h,c}` answers 0x29 from the `Address_Space`, `Process` and `Thread_Pool` themselves; the register ABI and the kernel's order of checks are in its header. Used memory is what the kernel charges: code, committed heap, the main thread's stack and the npdm's system resource. It is not the page allocator's high-water mark. TLS pages are not charged; the carve-out's 48 MiB of slack (§4) covers them, so total minus used can really be allocated, which libnx relies on when it sizes its heap. *Deviations:* RandomEntropy is expanded from the load call's `aslr_seed`, because the core never reads a host RNG (§3), so it is fixed until the platform passes a real seed; SystemResourceSizeUsed is 0; FreeThreadCount counts free `Thread_Pool` slots. ResourceLimit, IdleTickCount, ThreadTickCount, UserExceptionContextAddress, IsSvcPermitted, IoRegionHint and TransferMemoryHint are logged and answered `NOT_IMPLEMENTED`. *Heap clearing (v3.53):* without an hbloader environment, libnx asks for almost the whole pool as heap (3280 MiB). SetHeapSize therefore clears only recycled pages. `layout_guest_ram_fresh_base()` marks where guest RAM has never been committed and still reads as zero, and `page_allocator_allocate_tracked` reports how much of a run lies below it. Recreating the emulator in the same WebAssembly instance reuses the same heap memory, so there the mark starts past the reused part.
 4. Allocate the main thread: TLS block, stack, and the Horizon entry ABI — **X0 = 0, X1 = main thread handle**, PC = rtld entry. From here the scheduler runs it like any other guest thread.
 
 ### hid: is a shared-memory service
@@ -2774,13 +2774,19 @@ The format of this register is "what could go wrong," not "what will go wrong." 
 
 ---
 
-*Document version: 3.52.0*
+*Document version: 3.53.0*
 *Last updated: December 2026*
 *Maintained by: proxy-alt and Null6598*
 
+### Changelog v3.52 → v3.53 (summary)
+
+- **§12: SetHeapSize clears only recycled pages**, so libnx's 3280 MiB default heap no longer makes the host back all of it. Details in §12 "Process bootstrap", as landed.
+  - **Headers:** `layout.h` gains `layout_guest_ram_fresh_base`; `page_allocator.h` gains `page_allocator_allocate_tracked`.
+  - **Tests:** the fresh base (`layout_test`), fresh, mixed and recycled runs (`page_allocator_test`), a mixed heap grow (`svc_memory_test`), and a second program's heap (`nro_load_test`).
+
 ### Changelog v3.51 → v3.52 (summary)
 
-- **§12: GetInfo (0x29).** Details in §12 "Process bootstrap", as landed (v3.52), with the deviations and a known cost in SetHeapSize.
+- **§12: GetInfo (0x29).** Details in §12 "Process bootstrap", as landed (v3.52), with the deviations.
   - **Headers:** `hle/kernel/svc_info.h` is new. `process.h` gains `random_entropy`, and `hle.h` gains InvalidEnumValue (`0xF001`).
   - **Tests:** the new `svc_info_test` drives every type through `hle_on_svc`, and on the interpreter a guest program makes libnx's startup queries itself.
 

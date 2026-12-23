@@ -148,9 +148,17 @@ static void test_guest_ram_commit(void)
   CHECK(page_state(ram - VMM_PAGE_SIZE) == MEM_RESERVE);
 #endif
 
+  /* The fresh base follows the highest commit and never falls. The rejected
+   * ranges above did not move it. */
+  CHECK(layout_guest_ram_fresh_base() == 0);
   check_commit_page(0);
+  CHECK(layout_guest_ram_fresh_base() == VMM_PAGE_SIZE);
   check_commit_page(LAYOUT_GUEST_RAM_HLE_CARVEOUT_BASE_PA);
+  CHECK(layout_guest_ram_fresh_base() == LAYOUT_GUEST_RAM_HLE_CARVEOUT_BASE_PA + VMM_PAGE_SIZE);
   check_commit_page(ram - VMM_PAGE_SIZE);
+  CHECK(layout_guest_ram_fresh_base() == ram);
+  CHECK(layout_guest_ram_commit(0, VMM_PAGE_SIZE).code == RESULT_OK);
+  CHECK(layout_guest_ram_fresh_base() == ram);
 
 #if defined(_WIN32)
   /* Exactly the committed ranges changed state; their neighbors didn't. */
@@ -159,6 +167,10 @@ static void test_guest_ram_commit(void)
   CHECK(page_state(ram - 2 * VMM_PAGE_SIZE) == MEM_RESERVE);
 #endif
 
+  layout_destroy();
+  CHECK(layout_guest_ram_fresh_base() == 0);
+  CHECK(layout_create().code == RESULT_OK); /* a new layout is all fresh again */
+  CHECK(layout_guest_ram_fresh_base() == 0);
   layout_destroy();
 }
 

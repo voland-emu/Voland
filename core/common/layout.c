@@ -46,6 +46,7 @@ _Static_assert((LAYOUT_GUEST_RAM_APPLICATION_POOL_SIZE & VMM_PAGE_OFFSET_MASK) =
  * like every other region instead (see layout_create()). */
 #if defined(__EMSCRIPTEN__)
 /* No native reservation on this path; see layout_create(). */
+#include <emscripten/heap.h>
 #elif defined(_WIN32)
 #include <windows.h>
 static void* guest_ram_reserve(uint64_t size) {
@@ -80,6 +81,7 @@ typedef struct Layout_Storage {
   Arena arena;      /* backs every region except guest RAM on native;
                       * backs guest RAM too on Emscripten (see above) */
   void* guest_ram;
+  uint64_t fresh_base; /* layout_guest_ram_fresh_base() */
 } Layout_Storage;
 
 static Memory_Layout   g_layout;
@@ -93,6 +95,9 @@ Error layout_create(void) {
   memset(&storage, 0, sizeof(storage));
 
 #if defined(__EMSCRIPTEN__)
+  /* The heap only grows (Emscripten's malloc never lowers the break), so
+   * memory from here up was never handed out and is still zero. */
+  const uintptr_t heap_end = *emscripten_get_sbrk_ptr();
   /* + one page: malloc only guarantees 16-byte alignment, and guest RAM
    * must start on a VMM page (PTEs keep permissions in the low 12 bits of
    * the host offset, §5). */
@@ -114,6 +119,13 @@ Error layout_create(void) {
     storage.guest_ram =
         raw ? (void*)(((uintptr_t)raw + (uintptr_t)VMM_PAGE_OFFSET_MASK) & ~(uintptr_t)VMM_PAGE_OFFSET_MASK)
             : NULL;
+    /* The rest may be a destroyed layout's, or any freed block's. */
+    if (storage.guest_ram && heap_end > (uintptr_t)storage.guest_ram) {
+      const uint64_t reused =
+          ((uint64_t)(heap_end - (uintptr_t)storage.guest_ram) + VMM_PAGE_OFFSET_MASK) &
+          ~VMM_PAGE_OFFSET_MASK;
+      storage.fresh_base = reused < LAYOUT_GUEST_RAM_SIZE ? reused : LAYOUT_GUEST_RAM_SIZE;
+    }
   }
 #else
   storage.guest_ram = guest_ram_reserve(LAYOUT_GUEST_RAM_SIZE);
@@ -216,5 +228,10 @@ Error layout_guest_ram_commit(uint64_t guest_pa, uint64_t size) {
     return ERR(RESULT_OUT_OF_MEMORY, "layout_guest_ram_commit: VirtualAlloc(MEM_COMMIT) failed");
   }
 #endif
+  if (guest_pa + size > g_storage.fresh_base) g_storage.fresh_base = guest_pa + size;
   return OK;
+}
+
+uint64_t layout_guest_ram_fresh_base(void) {
+  return g_layout_live ? g_storage.fresh_base : 0;
 }

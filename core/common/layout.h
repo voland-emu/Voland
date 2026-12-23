@@ -178,11 +178,19 @@ const Memory_Layout* layout_get(void);
  * A page reads as zero after its FIRST commit only: nothing is decommitted
  * before layout_destroy(), so a page freed and handed out again keeps its
  * previous owner's bytes, and whoever maps it zeroes it if the guest
- * expects zeroed memory (svcSetHeapSize does).
+ * expects zeroed memory (layout_guest_ram_fresh_base tells the two apart).
  * RESULT_INVALID_ARGUMENT if no layout is live, `size` is 0, either value
  * is not VMM page-aligned, or the range leaves guest RAM;
  * RESULT_OUT_OF_MEMORY if the OS refuses the commit (nothing is committed
  * that wasn't before). */
 Error layout_guest_ram_commit(uint64_t guest_pa, uint64_t size);
+
+/* The guest physical address from which guest RAM has never been committed
+ * in this layout and still reads as zero. Below it, a page may hold old
+ * bytes. Each commit raises it to the end of the range at least, so read it
+ * before committing. Starts at 0, except on Emscripten, where a layout
+ * placed over reused heap memory starts past the reused part. Conservative:
+ * a gap skipped by a commit counts as used. 0 if no layout is live. */
+uint64_t layout_guest_ram_fresh_base(void);
 
 #endif /* SWITCH_COMMON_LAYOUT_H */

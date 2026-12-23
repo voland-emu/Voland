@@ -144,6 +144,34 @@ int main(void) {
       RESULT_OUT_OF_MEMORY);
   CHECK(spread.free_run_count == PAGE_ALLOCATOR_MAX_FREE_RUNS);
 
+  /* --- Tracked allocation: how much of a run may hold old bytes. Pages
+   * past everything handed out so far are fresh. --- */
+  const uint64_t fresh = layout_guest_ram_fresh_base();
+  Page_Allocator tracked;
+  uint64_t tracked_pa = 0;
+  uint64_t recycled = UINT64_MAX;
+  CHECK_OK(page_allocator_init(&tracked, fresh, 16 * VMM_PAGE_SIZE));
+  CHECK_OK(page_allocator_allocate_tracked(&tracked, 4, &tracked_pa, &recycled));
+  CHECK(tracked_pa == fresh && recycled == 0);
+  check_committed(tracked_pa, 4); /* dirties them */
+  /* Half recycled: the recycled pages are the first ones. */
+  page_allocator_reset(&tracked);
+  CHECK_OK(page_allocator_allocate_tracked(&tracked, 8, &tracked_pa, &recycled));
+  CHECK(tracked_pa == fresh && recycled == 4 * VMM_PAGE_SIZE);
+  const uint8_t *tracked_host = (const uint8_t *)(uintptr_t)(layout_get()->guest_ram_base + tracked_pa);
+  CHECK(tracked_host[recycled - 1] != 0);
+  for (uint64_t i = recycled; i < 8 * VMM_PAGE_SIZE; i++) CHECK(tracked_host[i] == 0);
+  /* A freelist run is recycled whole. */
+  CHECK_OK(page_allocator_free(&tracked, tracked_pa, 2));
+  CHECK_OK(page_allocator_allocate_tracked(&tracked, 2, &tracked_pa, &recycled));
+  CHECK(tracked_pa == fresh && recycled == 2 * VMM_PAGE_SIZE);
+  /* A new allocator over the same layout does not forget. */
+  CHECK_OK(page_allocator_init(&tracked, fresh, 16 * VMM_PAGE_SIZE));
+  CHECK_OK(page_allocator_allocate_tracked(&tracked, 8, &tracked_pa, &recycled));
+  CHECK(recycled == 8 * VMM_PAGE_SIZE);
+  CHECK_CODE(page_allocator_allocate_tracked(&tracked, 1, &tracked_pa, NULL), RESULT_INVALID_ARGUMENT);
+  CHECK_CODE(page_allocator_allocate_tracked(&tracked, 9, &tracked_pa, &recycled), RESULT_OUT_OF_MEMORY);
+
   /* The whole-guest-RAM allocator commits only what it hands out, and the
    * last page of guest RAM (top of the HLE carve-out) is reachable. */
   CHECK_OK(page_allocator_init(&pages, ram - VMM_PAGE_SIZE, VMM_PAGE_SIZE));
