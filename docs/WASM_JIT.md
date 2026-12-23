@@ -194,7 +194,7 @@ Two consequences:
 
 ### J4.7 Hotness
 
-Regions are formed for hot code only. The predecoded interpreter keeps a saturating entry counter per block and requests a region when it reaches `WASM_JIT_HOT_THRESHOLD` (initially 8; tuned in Phase 5). DESIGN.md v3.27 §11 compiled on the first miss, which floods the compiler with boot code that runs once; the predecoded interpreter is fast enough that warming up costs little. Treat 8 as a placeholder: the two Switch projects that measured this settled on 8,192 and 32,768 ([PRIOR_ART.md](PRIOR_ART.md), J17 question 4).
+Regions are formed for hot code only. The predecoded interpreter keeps a saturating entry counter per block and requests a region when it reaches `WASM_JIT_HOT_THRESHOLD` (initially 4,096; tuned in Phase 5). DESIGN.md v3.27 §11 compiled on the first miss, which floods the compiler with boot code that runs once; the predecoded interpreter is fast enough that warming up costs little. Through DESIGN.md v3.50 the initial value was 8. The two Switch projects that measured this settled on 8,192 and 32,768 ([PRIOR_ART.md](PRIOR_ART.md)); 4,096 is where Voland's own sweep starts (J17 question 4).
 
 ---
 
@@ -346,7 +346,7 @@ Guest-value locals are all `i64`; width is a property of the operation (2026 dra
 | Local | Type | Purpose |
 |---|---|---|
 | `$ctx` | i64 (parameter) | thread context |
-| `$x0`…`$x30`, `$sp` | i64 | cached guest registers; only those the region touches |
+| `$x0`…`$x30`, `$sp` | i64 | cached guest registers: at most `WASM_JIT_MAX_CACHED_GPRS`, the region's most used (J7.1) |
 | `$v0`…`$v31` | v128 | cached V registers; only those touched |
 | `$n $z $c $v` | i32 | materialized flags |
 | `$fa $fb $fr` | i64 | lazy-flag operands and result (J7.2) |
@@ -354,14 +354,15 @@ Guest-value locals are all `i64`; width is a property of the operation (2026 dra
 | `$budget` | i64 | remaining budget |
 | `$page_base` | i64 | J5.5 |
 | `$tlb_r_vpn $tlb_r_delta $tlb_w_vpn $tlb_w_delta` | i64 | one-entry TLB per direction (J7.3) |
+| `$tlb_sp_vpn $tlb_sp_delta` | i64 | one-entry TLB for SP-based accesses (J7.3) |
 | `$exit_pc`, `$exit_reason` | i64, i32 | set by exit sites |
 | temporaries | i64, i32, f32, f64, v128 | a small pool the translator reuses across instructions |
 
-That is at most about 110 locals plus temporaries, far under the JS API's limit of 50,000 locals per function (the 2026 draft's stated cap stays stated).
+Only the locals a region uses are declared, because engines zero every declared local on every call. That is at most about 110 locals plus temporaries, far under the JS API's limit of 50,000 locals per function (the 2026 draft's stated cap stays stated).
 
 ### J6.4 Exit stubs and the epilogue
 
-Each region has one **shared epilogue** that performs J5.4's four steps. It can write back the whole written-register set from any exit because of J7.1's invariant: every cached register's local holds the architectural value at every point. An exit site therefore costs a few `local.set`s and a `br`. That matters because exits are numerous and cold: every memory access has a fault exit (J7.3).
+Each region has one **shared epilogue** that performs J5.4's four steps. It can write back the whole written-register set from any exit because of J7.1's invariant: every register is current at every point, in its local or in `regs`. An exit site therefore costs a few `local.set`s and a `br`. That matters because exits are numerous and cold: every memory access has a fault exit (J7.3).
 
 The flags are the one thing that differs between exit sites, because they may be lazy (J7.2). The region gets one **materialization stub** for each lazy-flag kind that any of its exits uses: at most about ten (add, sub, adc, sbc and logic, each in 32 and 64 bits). A stub turns `$fa $fb $fr` into `$n $z $c $v` and falls into the epilogue. Code size grows with the number of kinds, not with the number of exits.
 
@@ -386,7 +387,7 @@ Batching spreads the per-module compile and instantiate overhead. A batch is flu
 
 ### J7.1 General-purpose registers
 
-- **Caching.** Every guest register the region reads or writes lives in a local for the whole region. The prologue loads each touched register with one `i64.load` from `regs`; the epilogue stores each written one. Invariant: every cached local holds its register's architectural value at every program point, which is what lets all exits share one epilogue (J6.4). Loading only each entry's live-in registers, and writing back per-exit sets, are tier-2 refinements (J13).
+- **Caching.** The guest registers a region uses most, up to `WASM_JIT_MAX_CACHED_GPRS` (initially 8, SP included; tuned in Phase 5), live in locals for the whole region. The prologue loads each one with one `i64.load` from `regs`; the epilogue stores each written one. The region's other registers are loaded from and stored to `regs` where the code uses them. Invariant: at every program point each register's architectural value is in its local if it is cached, and in `regs` if it is not. That is what lets all exits share one epilogue (J6.4). Caching every register moves all of them at each region transition; 32 turns the cap off for comparison. Loading only each entry's live-in registers, and writing back per-exit sets, are tier-2 refinements (J13).
 - **Register 31.** As the record metadata says, a read of XZR is `i64.const 0` and a write to XZR is dropped. Side effects still happen; CMP is SUBS to XZR and still sets flags. SP accesses use `$sp`.
 - **32-bit forms** lower as `i32.wrap_i64` on each source, the `i32` operation, then `i64.extend_i32_u`. That zero-extension *is* ARM's rule that a W write clears the upper half of the X register. Sign extension happens only where the instruction asks for it.
 - **ARM-defined edge results**, all branch-free:
@@ -417,14 +418,16 @@ else
     slow path                                                ;; unlikely hint
 ```
 
-`tlb_vpn` starts as all ones, which no 64-bit address's page number can equal, so an unfilled entry never hits. (A single unsigned compare of `addr − tlb_page` is shorter but unsound: whatever value marks "empty", some 4096 guest addresses would hit it.) The TLB locals need no invalidation: page tables change only in SVC handlers and the dispatcher, never while a region runs (green threading, DESIGN.md §7). This mirrors the interpreter's one-entry TLB per direction (DESIGN.md §5). A TLB that survives across region calls is §5's measured software TLB, in tier 2.
+`tlb_vpn` starts as all ones, which no 64-bit address's page number can equal, so an unfilled entry never hits. (A single unsigned compare of `addr − tlb_page` is shorter but unsound: whatever value marks "empty", some 4096 guest addresses would hit it.) The TLB locals need no invalidation: page tables change only in SVC handlers and the dispatcher, never while a region runs (green threading, DESIGN.md §7). This mirrors the interpreter's one-entry TLB per direction (DESIGN.md §5).
+
+**SP-based accesses** use a third entry, so a function's stack frame and the heap data it works on don't evict each other. It is filled only for a page that is both readable and writable, so it serves loads and stores alike; an SP access to any other page uses the entry for its direction. A TLB that survives across region calls is §5's measured software TLB, in tier 2.
 
 **Address width.** The guest address and the TLB delta are `i64`; only the final host address is narrowed, with one `i32.wrap_i64` before the `i32`-addressed load or store, because the core is wasm32 (DESIGN.md §4, v3.29). That narrowing lives in one emitter helper, so a future memory64 build (Switch 2) changes one function.
 
 **Slow path.**
 
 - An access that crosses a page boundary (`(addr & 0xFFF) > PAGE_SIZE − size`) calls a core helper (J7.9) wrapping `vmm_read_cross_page` / `vmm_write_cross_page`. They validate both pages before moving a byte; read results come back through `scratch`.
-- Any other miss calls the module-local walk helper, `$walk(addr, perms) → delta or fault code`. It performs DESIGN.md §5's two-load walk against the L1 base (a relocated constant) and checks `(pte & perms) == perms`. A delta is page-aligned, so a fault comes back as a value with nonzero low bits that carry the `VMM_Fault_Kind`. On success the caller refills its TLB entry. The walk is not inlined at each access site; that would multiply code size for a cold path.
+- Any other miss calls the module-local walk helper, `$walk(addr, perms) → delta or fault code`. It performs DESIGN.md §5's two-load walk against the L1 base (a relocated constant) and checks `(pte & perms) == perms`. A delta is page-aligned, so a fault comes back as a value with nonzero low bits that carry the `VMM_Fault_Kind`. On success the caller refills its TLB entry. Whether the walk is a local function or is inlined at each access site is a build constant behind one emitter helper, `WASM_JIT_INLINE_WALK`. It starts as the function, which keeps code small; Phase 5 measures both on gameplay, because a miss may not be the cold path this assumes (J17 question 13).
 - A fault exits with reason FAULT, the fault details, and `$exit_pc` set to the instruction, then goes through the stub or epilogue. At that point the instruction has changed no register, flag or memory.
 
 **Multi-access instructions are all-or-nothing.** LDP/STP, LD1–LD4/ST1–ST4 and DC ZVA translate their whole byte range (as one access when it lies within one page) before any register write or store. Writeback addressing (pre- and post-index) updates the base register only after the access succeeds. Together these make every fault precise.
@@ -670,7 +673,7 @@ DESIGN.md §11 and §15 already fix the storage (OPFS for bytes, IndexedDB for m
 
 **Engine status, read from source in October 2026.** In V8, wide arithmetic is *staged* (since 15.7): off by default and enabled by `--wasm-staging`. On shipping Chrome the boot probe therefore fails, and the baseline lowering is the common path. Compilation hints are *experimental* in V8, the earliest stage and off by default (`src/flags/feature-flags.h`).
 
-With the flag on, V8 (`src/wasm/module-compiler.cc` at `b7d0728`) gives a hinted function two things: eager Liftoff code, and a TurboFan compile queued in the background at module compile time, before the function has run. That early compile skips Liftoff's call feedback, so TurboFan inlines nothing on the strength of it. For regions the loss is small: the TLB fast path is already inline, the walk helper is out of line by design (J7.3), and core helpers are reached through the imported table, and V8 never inlines a call into another instance.
+With the flag on, V8 (`src/wasm/module-compiler.cc` at `b7d0728`) gives a hinted function two things: eager Liftoff code, and a TurboFan compile queued in the background at module compile time, before the function has run. That early compile skips Liftoff's call feedback, so TurboFan inlines nothing on the strength of it. For regions the loss is small: the TLB fast path is already inline, the walk helper is out of line unless `WASM_JIT_INLINE_WALK` is set (J7.3), and core helpers are reached through the imported table, and V8 never inlines a call into another instance.
 
 Hints are revisited when an engine ships them. The module builder would then write the section per batch, like `name`, so it never enters a cached body or the cache key. Until then, Node can measure what they would buy (J13).
 
@@ -691,7 +694,7 @@ C8 makes the interpreter and `wasm_jit` observationally identical: the same regi
 | Exits | budget expiry at exact counts; fault precision (a fault at instruction k leaves the state after k−1); exclusive windows and the grace cap; IC IVAU + ISB self-invalidation; mapping-change invalidation | Node |
 | Differential fuzzing | random instruction sequences from the decoder's encoding space, and whole regions: interpreter vs `wasm_jit`, compared at every exit | Node, nightly |
 | Engine matrix | the vector suite on V8, JSC and SpiderMonkey (Playwright WebKit and Firefox), proving the NaN fixups and FP emulation exact everywhere | CI, periodic |
-| Engine compile costs | per engine: the core's compile time on a first and a second launch (does the engine reuse compiled code? DESIGN.md §11); the synchronous `new WebAssembly.Instance` cost of a compiled batch (J8.4, J17 question 11); and each region's warm-up, from installation to steady state (J13) | CI, periodic (Playwright, three engines) |
+| Engine compile costs | per engine: the core's compile time on a first and a second launch (does the engine reuse compiled code? DESIGN.md §11); the synchronous `new WebAssembly.Instance` cost of a compiled batch (J8.4, J17 question 11); the time of each region's first call, with the module compiled in the compiler worker and on the CPU worker (J17 question 12); and each region's warm-up, from installation to steady state (J13) | CI, periodic (Playwright, three engines) |
 | End to end | homebrew NROs (DESIGN.md §25 Phase 2's proof of life): interpreter and JIT runs must produce the same hashes | headless Chrome e2e |
 
 The interpreter-vs-JIT differential cannot see decoder bugs, because both sides consume the same records. The decoder is covered by fuzzing the interpreter against an external reference (DESIGN.md §10, inherited ideas), which lands with the Phase 2 interpreter.
@@ -722,10 +725,11 @@ Under Node, V8's flags separate the tiers for these measurements:
 
 None of these flags is available to a web page.
 
-**Tier 2.** Each item ships only when profiling shows its cost:
+**Tier 2.** Each item ships only when profiling shows its cost. Small-callee spanning comes first (J18):
 
 | Optimization | What it removes |
 |---|---|
+| Small-callee spanning: a BL target that is a short leaf, or calls only short leaves, joins the caller's region together with its return site; RET compares against the region's return sites and branches inside on a match. The size limits are named constants, kept small because every span copies the callee | two region transitions for each call to a small function |
 | Inter-region linking: a static exit does `return_call_indirect` on the target's link slot, which holds the trampoline until the target is installed | the dispatcher round trip on direct transfers between regions |
 | Return prediction: a small return-address stack in the context; RET compares against the top and chains on a match | the hash probe on returns |
 | Natural loops emitted as nested `loop`s (a stackifier) | the `br_table` jump on back edges |
@@ -738,7 +742,7 @@ None of these flags is available to a web page.
 
 With tail calls, linking keeps the WASM stack flat: regions chain into each other and never return into one another.
 
-**Per-core workers** (DESIGN.md §7, Phase 8). Passing `A64_State` already makes regions thread-agnostic, and Modules can be posted to other workers. Each worker would still need its own table, slot space and instances; exclusives would become `cmpxchg` with a value check; DMB, LDAR and STLR would become real atomics and fences. §7's fork price list stands.
+**Per-core workers** (DESIGN.md §7, after tier 1). Passing `A64_State` already makes regions thread-agnostic, and Modules can be posted to other workers. Each worker would still need its own table, slot space and instances; exclusives would become `cmpxchg` with a value check; DMB, LDAR and STLR would become real atomics and fences. §7's fork price list stands.
 
 ---
 
@@ -775,16 +779,17 @@ Bisectable; every step lands with its tests.
 | Step | Phase | Lands |
 |---|---|---|
 | 1 | 2 | A64 decoder generator, `A64_Insn` + metadata, used by the interpreter; interpreter fuzzing against an external reference |
-| 2 | 5 | `A64_State` control block; dispatcher and block cache; the predecoded interpreter on top of them (the execution path on web and desktop) |
-| 3 | 5 | WASM assembler (golden-byte tests) |
-| 4 | 5 | module builder and relocations (Node validation tests) |
-| 5 | 5 | region former and analyses (structural tests) |
-| 6 | 5 | translator: integer ALU, flags, branches, loads and stores, exits, budget (vector and differential tests) |
-| 7 | 5 | slots, compile pipeline, installation; `-DCPU_BACKEND=wasm_jit` wired; DESIGN.md §24 table-growth flag |
-| 8 | 5 | exclusives, system registers, hints, invalidation (mutation observer, IC IVAU and ISB) |
-| 9 | 5 | scalar FP with exact semantics; the NEON tier-1 subset, ordered by fallback counters |
-| 10 | 5 | translation cache (bodies in OPFS) |
-| 11 | 5+ | tier-2 items, one at a time, each with its measurement |
+| 2 | 5 | Where V8 compiles: a standalone probe that times a region's first call after compiling its module in a worker and on the calling thread (J17 question 12). Its result decides whether step 8 builds J8.4's worker pipeline |
+| 3 | 5 | `A64_State` control block; dispatcher and block cache; the predecoded interpreter on top of them (the execution path on web and desktop) |
+| 4 | 5 | WASM assembler (golden-byte tests) |
+| 5 | 5 | module builder and relocations (Node validation tests) |
+| 6 | 5 | region former and analyses (structural tests) |
+| 7 | 5 | translator: integer ALU, flags, branches, loads and stores, exits, budget (vector and differential tests) |
+| 8 | 5 | slots, compile pipeline, installation; `-DCPU_BACKEND=wasm_jit` wired; DESIGN.md §24 table-growth flag |
+| 9 | 5 | exclusives, system registers, hints, invalidation (mutation observer, IC IVAU and ISB) |
+| 10 | 5 | scalar FP with exact semantics; the NEON tier-1 subset, ordered by fallback counters |
+| 11 | 5 | translation cache (bodies in OPFS) |
+| 12 | 5+ | tier-2 items, one at a time, each with its measurement; small-callee spanning first |
 
 ---
 
@@ -795,7 +800,7 @@ Decisions this document does not make, each with a recommendation where there is
 1. **Crypto Extension instructions vs. the `aes` tripwire.** *Decided 2026-10-28, as recommended (J18).* The A57 implements AESE/AESD/AESMC/AESIMC, SHA1\*/SHA256\* and PMULL, and games use them through the SDK for their own purposes. Implementing them is CPU semantics, not decryption of Nintendo content: they are operations of the guest program, like an XOR, and nothing in Voland's loader path uses them. The review tripwire (`grep -rin "aes\|decrypt"`) flags them, and hard rule 1 was the maintainer's to interpret. Only the four AES forms match; SHA, PMULL and CRC32 do not. They hit wherever their names appear: the generated decoder and metadata tables in `core/cpu/a64/`, and the semantics file. Tier 1 as specified adds no hits: J7.9 gives these forms no helper, so they run on the interpreter (`jit_tier` 0, J4.6), and a later helper would add its own. *Decision:* implement them as plain architectural semantics, shared by both backends, in one clearly named file. DESIGN.md §1.6 records why this is not decryption, and CONTRIBUTING.md lists hits under `core/cpu/` that name or implement the four AES forms as a standing tripwire exception, next to `arena.c`'s `malloc`. Titles that use them would fault otherwise. The first implementation is the Phase 2 interpreter's. *Landed in DESIGN.md v3.45:* `core/cpu/a64/crypto_ext.{h,c}`, one function per instruction's data operation, called by the interpreter.
 2. **License of ARM's machine-readable specification**, which generates the decoder (J3). *Decided with the maintainer, December 2026 (J18): avoided.* The generator reads a Voland-authored encoding table in the style of ARM's encoding diagrams, so no ARM data is committed and no license applies. The cost is that the table's correctness is Voland's to establish: it is checked against LLVM's assembler and disassembler now, and by the Unicorn differential fuzzer (DESIGN.md §10) when that lands. If the table is ever regenerated from ARM's XML, this question reopens for that release.
 3. **Emscripten's table under wasm64.** *Resolved by DESIGN.md v3.29:* the core is wasm32, so `__indirect_function_table` is 32-bit-indexed, `call_indirect` takes an `i32`, and JS passes a Number to `table.set`. Only the table-growth flag's spelling remains to verify on Emscripten 6.0.9+ (DESIGN.md §24).
-4. **Defaults** for `WASM_JIT_HOT_THRESHOLD`, batch size, in-flight limit and slot capacity, to be set by Phase 5 measurement. *Recommendation:* sweep the threshold from 256 to 32,768 rather than around 8, on gameplay as well as loading. Outside measurements favor the thousands ([PRIOR_ART.md](PRIOR_ART.md)), and a low threshold also fills J8.3's slots, which flushes the whole cache.
+4. **Defaults** for `WASM_JIT_HOT_THRESHOLD`, batch size, in-flight limit and slot capacity, to be set by Phase 5 measurement. *Threshold's starting point decided December 2026 (J18): 4,096.* Phase 5 sweeps it from 256 to 32,768, on gameplay as well as loading. Outside measurements favor the thousands ([PRIOR_ART.md](PRIOR_ART.md)), and a low threshold also fills J8.3's slots, which flushes the whole cache.
 5. **Relaxed-SIMD FMA** (J11): gather the evidence, or keep exact emulation permanently?
 6. **YIELD/WFE exits** map to `CPU_EXIT_CYCLES_ELAPSED`. A distinct `CPU_EXIT_YIELD` would let the scheduler skip virtual time forward when every thread is waiting. That is a `cpu.h` change, best decided with the Phase 2 scheduler. *Decided with the Phase 2 scheduler, December 2026 (J18; DESIGN.md §7, v3.47): no `CPU_EXIT_YIELD`.* The scheduler ends a core's quantum on either exit, so nothing distinguishes them until a core spinning in WFE is to count as idle, which waits for evidence from a title. The JIT's internal YIELD exit (J7.7) reports `CPU_EXIT_CYCLES_ELAPSED` at the backend interface.
 7. **FPSR cumulative exception flags** are not computed (J7.8). Accept that as a documented divergence, or require them? Computing IXC exactly would roughly double the cost of FP. *Decided with the maintainer, December 2026 (J18): accepted as a documented divergence* (DESIGN.md §9, v3.38). Neither backend sets IOC, DZC, OFC, UFC, IXC or IDC. The soft-float library (`core/cpu/a64/fp.h`) computes them and its tests check them, so requiring them later is a backend change only.
@@ -818,13 +823,18 @@ Decisions this document does not make, each with a recommendation where there is
 
     The J12 measurement decides it. *Recommendation:* if JSC's instantiation is costly, use the asynchronous `WebAssembly.instantiate(module)` on that engine, so the driver keeps running slices while the compile finishes, provided JSC does that work off the worker's thread. Otherwise, shrink that engine's batches. Keep the synchronous path wherever instantiation is cheap.
 
-Questions 12 to 16 come from other projects' measurements, which Voland has not reproduced. [PRIOR_ART.md](PRIOR_ART.md) has the sources and numbers.
+Questions 12 to 16 came from other projects' measurements, which Voland has not reproduced. [PRIOR_ART.md](PRIOR_ART.md) has the sources and numbers.
 
-12. **Where V8 does its compile work.** Switch-Wasm reports that V8 compiles a region lazily, on its first call and on the calling thread, even when the module was compiled asynchronously. If that holds for Voland's batches, the compiler worker (J8.4) mostly validates on V8 too, and each region's first call stalls the CPU worker. *Recommendation:* add first-call time to J12's engine compile costs before building the pipeline around the worker. J11's compilation hints would be one way to get eager code.
-13. **Inline page walk.** J7.3 keeps `$walk` out of line because a TLB miss is a cold path. The helloimthesigma-blip fork found that it isn't in Unity games, and that the call cost more than the smaller code saved. *Recommendation:* build both forms behind one emitter helper and measure them, together with a separate TLB entry for SP-based accesses.
-14. **A cap on registers held in locals.** J6.3 caches every register a region touches. The same fork found 8 or fewer faster than all 32, because every cached register is moved at each transition. *Recommendation:* make the cap a named constant. Registers over the cap are read and written in the context, so J6.4's rule becomes "every register is current in its local or in the context".
-15. **Translation-cache hits and the threshold.** A region found in the cache (J10) was hot in an earlier session. Should it compile on first use instead of waiting for the threshold? *Recommendation:* yes, if measurement confirms it. It changes only when code is compiled, so C8 holds. Lookup needs region formation (J10), so the cache would also store entry offsets per module build id.
-16. **AArch32 titles.** J1 excludes them, and no phase in DESIGN.md §25 schedules them. Supporting them, Mario Kart 8 Deluxe included, needs a second decoder, interpreter and translator front end over the same dispatcher and cache. *Recommendation:* decide before Phase 5 fixes the record format and `A64_State`, even if the work comes much later.
+12. **Where V8 does its compile work.** Switch-Wasm reports that V8 compiles a region lazily, on its first call and on the calling thread, even when the module was compiled asynchronously. If that holds for Voland's batches, the compiler worker (J8.4) mostly validates on V8 too, and each region's first call stalls the CPU worker. *Order decided December 2026 (J18):* measure it before building the pipeline (J16 step 2). J11's compilation hints would be one way to get eager code.
+13. **Inline page walk.** J7.3 keeps `$walk` out of line because a TLB miss is a cold path. The helloimthesigma-blip fork found that it isn't in Unity games, and that the call cost more than the smaller code saved. *Decided December 2026 (J18):* tier 1 builds both forms and measures them, and gives SP-based accesses their own TLB entry (J7.3). Which form stays is open.
+14. **A cap on registers held in locals.** Through DESIGN.md v3.50, every register a region touches was cached. The same fork found 8 or fewer faster than all 32, because every cached register is moved at each transition. *Decided December 2026 (J18):* the cap is a named constant, initially 8, tuned in Phase 5 (J7.1).
+15. **Translation-cache hits and the threshold.** A region found in the cache (J10) was hot in an earlier session. Should it compile on first use instead of waiting for the threshold? *Decided December 2026 (J18): later.* It waits until the translation cache exists, and lands if measurement confirms it. It changes only when code is compiled, so C8 holds. Lookup needs region formation (J10), so the cache would also store entry offsets per module build id.
+16. **AArch32 titles.** J1 excludes them, and no phase in DESIGN.md §25 schedules them. Supporting them, Mario Kart 8 Deluxe included, needs a second decoder, interpreter and translator front end over the same dispatcher and cache. *Decided December 2026 (J18):* reserve room now, build it after the A64 `wasm_jit` works. No phase schedules it yet. Reserving room means three things in Phase 5:
+    - the block cache and translation cache keys include the guest instruction set, so A64 and AArch32 code never match each other;
+    - `core/cpu/dispatch.{h,c}` gets a block's length and the guest state's size from the front end, and doesn't assume 4-byte instructions or `A64_State`'s register layout;
+    - the control block (J5.1) stays free of A64-only fields, so an AArch32 state can start with the same one.
+
+    No AArch32 decoder, state or translator code lands with this.
 
 ---
 
@@ -846,6 +856,12 @@ Questions 12 to 16 come from other projects' measurements, which Voland has not 
 | Voland's own soft-float library, `core/cpu/a64/fp.{h,c}` (DESIGN.md v3.38) | Berkeley SoftFloat; QEMU's soft-float; host FP with `fesetround` | Third-party code in `core/` is limited to LZ4; QEMU's is GPL and an emulator's (CLAUDE.md rule 2); WebAssembly has no rounding modes or flags, and host results differ between hosts. Checked against hand vectors, the host's IEEE 754 in all four rounding modes, and Unicorn |
 | FPSR cumulative flags never set (J17 question 7, decided December 2026) | computing them in both backends | Computing IXC exactly roughly doubles tier 1's FP cost; the interpreter alone computing them would make the two backends disagree. The library still computes them, so the decision is reversible in the backends alone |
 | Pull-based compile hand-off; PTC through callbacks | `EM_JS` calls from core into JS | `core/` stays platform-agnostic |
+| Hot threshold starts at 4,096 (J4.7; J17 question 4, decided December 2026) | 8 (through DESIGN.md v3.50) | Two projects measured it in games and chose thousands. Lukewarm compiled code cost them more than interpreting it |
+| Measure where V8 compiles before building the compile pipeline (J17 question 12, decided December 2026) | building J8.4's worker pipeline first | If compiling happens at the first call on the calling thread, the worker buys little. The probe is small |
+| Page walk in both forms behind one helper; a TLB entry for SP (J7.3; J17 question 13, decided December 2026) | out of line only | The outside evidence favors inlining, by a few percent, on a memory64 build. The SP entry removes a known thrashing pattern whichever form wins |
+| At most 8 registers in locals to start (J7.1; J17 question 14, decided December 2026) | caching every touched register | Cached registers are moved at every region transition. One project gained 2–4 fps; the best count varied by game, so it stays a constant |
+| Small-callee spanning is the first tier-2 item (J13, decided December 2026) | linking or return prediction first | Two projects saw large gains in call-heavy loops, and one in a full game run. Spanning every callee lost |
+| Room for AArch32, built later (J17 question 16, decided December 2026) | supporting it in Phase 5; ruling it out | Some titles need it. Separate cache keys and a neutral dispatcher cost little now and are a rewrite later |
 | Compile only hot code | compile on first miss (v3.27) | Boot code runs once; the predecoded interpreter is fast enough to warm up |
 | Batches of bodies per module | one module per region | per-module compile and instantiate overhead |
 | Decoder generated from a Voland-authored encoding table (J17 question 2, decided December 2026) | generating it from ARM's machine-readable A64 specification | It sidesteps the specification's license entirely and keeps the tree free of ARM data. The price is table correctness, covered by an independent oracle (LLVM) and the planned Unicorn fuzzer. The record format and metadata table are unchanged, so Phase 5 is unaffected |
