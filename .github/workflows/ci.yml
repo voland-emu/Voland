@@ -143,11 +143,9 @@ jobs:
       # 65535-page allocation.
       - name: Install Playwright browsers
         run: pnpm exec playwright install --with-deps chromium firefox webkit
-      # Chromium can only present a WebGPU canvas with GPU compositing, which
-      # needs a display (Xvfb) and a Vulkan driver with surface support (Mesa's
-      # software one); the runner has no GPU.
-      - name: Install Mesa's software Vulkan driver
-        run: sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers xvfb
+      # Xvfb (installed by --with-deps above) gives Chromium a display: without
+      # one it cannot present a WebGPU canvas on a runner with no GPU
+      # (playwright.config.ts).
       - name: Boot e2e
         run: xvfb-run --auto-servernum pnpm run e2e
       - uses: actions/upload-artifact@v4

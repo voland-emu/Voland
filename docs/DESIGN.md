@@ -2804,7 +2804,7 @@ The format of this register is "what could go wrong," not "what will go wrong." 
   - **Exports:** `emulator_publish_test_frame_ffi` (§24).
   - **Messages:** `test-frame` (main to CPU worker, one-shot diagnostic) and `presenting` (GPU worker to main, once). Frames never cross `postMessage`.
   - **Web:** the `Atomics.waitAsync` helper moved from `cpu.worker.ts` to `src/wait-async.ts`, and both workers use it.
-  - **CI:** Chromium runs with its software WebGPU adapter, so WebGPU in a worker is asserted for the first time. The e2e uses full Chromium in headless mode: Playwright's default `chromium_headless_shell` loses the WebGPU device at the first draw to a canvas.
+  - **CI:** Chromium runs headed under Xvfb with its software WebGPU adapter, so WebGPU in a worker is asserted for the first time. Headless Chromium on a machine without a GPU loses the WebGPU device at the first canvas it presents. Elsewhere the e2e uses full Chromium in headless mode, because Playwright's default `chromium_headless_shell` loses the device too.
   - **Tests:** `framebuffer_test` (byte layout, slot order, backpressure, newest frame, counter wrap, rejected frames, a producer thread), `wasm_entry_test`, `tests/unit/{framebuffer,presenter}.test.ts` and `e2e/framebuffer.spec.ts`.
 
 ### Changelog v3.53 → v3.54 (summary)
