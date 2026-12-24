@@ -191,6 +191,7 @@ enum {
   SVC_POLL_O0,        /* wait on g_obj[0], timeout 0 */
   SVC_WAIT_NONE,      /* wait on no objects, no timeout (woken explicitly) */
   SVC_WAIT_NONE_2MS,  /* wait on no objects, 2 ms */
+  SVC_EXIT_ALL,
 };
 #define SLEEP_NS 3000000u
 #define WAIT_NS 2000000u
@@ -216,6 +217,7 @@ static void fake_svc(CPU_State *state, uint32_t swi, void *userdata) {
   case SVC_WAIT_O0_2MS: g_wait_ret[state_id(state)] = scheduler_wait_current(sched, first, 1, WAIT_NS); break;
   case SVC_SIGNAL_O1: wait_object_signal(sched, &g_obj[1]); break;
   case SVC_EXIT: scheduler_exit_thread(sched, self); break;
+  case SVC_EXIT_ALL: scheduler_exit_all(sched); break;
   case SVC_RECORD_NOW: g_now[state_id(state)] = scheduler_now(sched); break;
   case SVC_POLL_O0: g_wait_ret[state_id(state)] = scheduler_wait_current(sched, first, 1, 0); break;
   case SVC_WAIT_NONE: g_wait_ret[state_id(state)] = scheduler_wait_current(sched, NULL, 0, SCHEDULER_TIMEOUT_INFINITE); break;
@@ -748,6 +750,51 @@ static void test_validation(void) {
   CHECK(g_s.thread_count == 0 && g_s.vt == 0 && g_s.config.backend == &FAKE);
 }
 
+/* scheduler_exit_all from a thread's SVC on the middle core: every other
+ * thread ends in whatever state it is, nobody is woken, and no pending
+ * deadline delays the stop. */
+static void test_exit_all(void) {
+  setup(CORES_0_2, true);
+  const Step sleeper[] = {{STEP_SVC, SVC_SLEEP_3MS}, {STEP_LOOP, 0}};
+  const Step waiter[] = {{STEP_SVC, SVC_WAIT_BOTH}, {STEP_LOOP, 0}};
+  const Step timed[] = {{STEP_SVC, SVC_WAIT_O0_2MS}, {STEP_LOOP, 0}};
+  const Step exiter[] = {{STEP_RUN, Q + Q / 2}, {STEP_SVC, SVC_EXIT_ALL}, {STEP_LOOP, 0}};
+  spawn(1, 30, 0, 0x1, sleeper, 2);
+  spawn(2, 30, 0, 0x1, waiter, 2);
+  spawn(3, 30, 0, 0x1, timed, 2);
+  spawn(4, 44, 1, 0x2, exiter, 3);
+  spawn(5, 50, 1, 0x2, LOOP, 1); /* next on the exiting thread's own core */
+  spawn(6, 44, 2, 0x4, LOOP, 1);
+  Guest_Thread *created = &g_t[7];
+  created->cpu_state = fake_create(NULL, &g_s);
+  created->affinity_mask = 0x1;
+  created->run_state = THREAD_CREATED;
+  CHECK_OK(scheduler_add_thread(&g_s, created));
+
+  scheduler_tick(&g_s);
+  CHECK(g_t[1].run_state == THREAD_SLEEPING && g_t[2].run_state == THREAD_WAITING);
+  CHECK(g_t[3].run_state == THREAD_WAITING && created->run_state == THREAD_CREATED);
+  CHECK(g_t[6].run_state == THREAD_RUNNABLE && g_s.thread_count == 7);
+
+  const Scheduler_Slice slice = scheduler_run_slice(&g_s, 4, 0);
+  CHECK(slice.kind == SCHEDULER_SLICE_STOPPED);
+  CHECK(slice.stop_reason == SCHEDULER_STOP_ALL_EXITED && slice.stop_thread == NULL);
+  CHECK(g_s.round == 2 && g_s.vt == 2 * Q); /* stopped in the exit's own round */
+  CHECK(g_s.thread_count == 0 && g_woken_count == 0);
+  for (int i = 1; i <= 7; i++) CHECK(g_t[i].run_state == THREAD_DEAD);
+  CHECK(runs_in(2, 4, NULL) == 1); /* the caller did not resume */
+  CHECK(runs_in(1, 5, NULL) == 0 && runs_in(2, 5, NULL) == 0);
+  CHECK(runs_in(1, 6, NULL) == 1 && runs_in(2, 6, NULL) == 0);
+  /* Signals reach nobody any more. */
+  wait_object_signal(&g_s, &g_obj[0]);
+  CHECK(g_woken_count == 0 && g_t[2].run_state == THREAD_DEAD);
+
+  scheduler_exit_all(NULL);
+  setup(0x1, true);
+  scheduler_exit_all(&g_s);
+  CHECK(g_s.thread_count == 0);
+}
+
 /* ------------------------------------------------------------------ */
 /* Part 2: real A64 on the interpreter.                                 */
 /* ------------------------------------------------------------------ */
@@ -889,6 +936,7 @@ int main(void) {
   test_determinism();
   test_round_handler();
   test_validation();
+  test_exit_all();
   setup(0x1, true);
   g_sched = NULL;
 

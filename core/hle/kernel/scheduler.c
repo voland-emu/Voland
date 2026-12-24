@@ -225,6 +225,18 @@ void scheduler_exit_thread(Scheduler *sched, Guest_Thread *thread) {
   sched->thread_count--;
 }
 
+void scheduler_exit_all(Scheduler *sched) {
+  if (!sched) return;
+  for (uint32_t i = 0; i < sched->thread_count; i++) {
+    Guest_Thread *t = sched->threads[i];
+    t->run_state = THREAD_DEAD;
+    t->wait_count = 0;
+    t->wake_at_vt = SCHEDULER_NO_DEADLINE;
+    sched->threads[i] = NULL;
+  }
+  sched->thread_count = 0;
+}
+
 /* Runs `core`'s quantum. Returns false if a thread stopped the scheduler. */
 static bool run_core(Scheduler *sched, uint32_t core) {
   const CPU_Backend *cpu = sched->config.backend;

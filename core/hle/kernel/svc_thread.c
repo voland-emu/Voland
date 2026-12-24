@@ -189,6 +189,18 @@ void hle_svc_exit_thread(HLE_Context *context, CPU_State *cpu_state) {
   wait_object_signal(context->scheduler, &self->exit_signal);
 }
 
+void hle_svc_exit_process(HLE_Context *context, CPU_State *cpu_state) {
+  (void)cpu_state;
+  if (!context->scheduler || !context->threads) return;
+  /* Everyone is dead before any exit object is signaled, so a thread
+   * joining another is not woken by it. */
+  scheduler_exit_all(context->scheduler);
+  for (uint32_t slot = 0; slot < THREAD_POOL_CAPACITY; slot++) {
+    Guest_Thread *thread = thread_pool_get(context->threads, slot);
+    if (thread) wait_object_signal(context->scheduler, &thread->exit_signal);
+  }
+}
+
 void hle_svc_sleep_thread(HLE_Context *context, CPU_State *cpu_state) {
   const CPU_Register_File *regs = regs_of(context, cpu_state);
   if (!context->scheduler || !scheduler_current_thread(context->scheduler)) return;

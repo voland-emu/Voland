@@ -9,6 +9,7 @@
  * Register ABI (libnx svc.s: W0 is the Result, out values come back from
  * W1 up; an out-pointer parameter is never sent to the kernel):
  *
+ *   0x07 ExitProcess    (no arguments; does not return)
  *   0x08 CreateThread   in:  X1 entry, X2 argument, X3 stack top,
  *                            W4 priority, W5 core (s32; -2 = the
  *                            process's default core, its main thread's)
@@ -60,6 +61,12 @@
  * closing the handle of a thread that is still running leaves it running.
  * A thread that was never started goes with its last handle: nothing
  * could start it any more.
+ *
+ * ExitProcess ends every thread of the process, started or not, blocked
+ * or not. No blocked SVC completes: no register, mutex word or condvar
+ * key is written. Every thread's exit object is then marked signaled, as
+ * after ExitThread. Handles and the objects they name stay as they are
+ * until the program is unloaded (emulator_unload_program).
  */
 #ifndef SWITCH_HLE_KERNEL_SVC_THREAD_H
 #define SWITCH_HLE_KERNEL_SVC_THREAD_H
@@ -85,6 +92,7 @@ struct Guest_Thread *svc_thread_resolve(HLE_Context *context, uint32_t handle);
  * object. False if `handle` is not open. */
 bool svc_close_handle(HLE_Context *context, uint32_t handle);
 
+void hle_svc_exit_process(HLE_Context *context, CPU_State *cpu_state);
 void hle_svc_create_thread(HLE_Context *context, CPU_State *cpu_state);
 void hle_svc_start_thread(HLE_Context *context, CPU_State *cpu_state);
 void hle_svc_exit_thread(HLE_Context *context, CPU_State *cpu_state);
