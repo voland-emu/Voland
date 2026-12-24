@@ -10,6 +10,12 @@ import { defineConfig, devices } from "@playwright/test";
  * in vite.config.ts - the dev server would work too, but a real build is
  * what actually ships.
  */
+/* Full Chromium in its headless mode, not Playwright's default
+ * chromium_headless_shell: the shell loses the WebGPU device at the first
+ * draw to a canvas ("A valid external Instance reference no longer exists"),
+ * so framebuffer.spec.ts cannot pass there. */
+const CHROMIUM_CHANNEL = "chromium";
+
 /* CI runners have no GPU, so Chromium gets its bundled software adapter
  * there: framebuffer.spec.ts then draws a real frame instead of skipping. */
 const CHROMIUM_CI_ARGS = [
@@ -37,7 +43,7 @@ export default defineConfig({
     timeout: 60_000,
   },
   projects: [
-    { name: "chromium", use: { ...devices["Desktop Chrome"], launchOptions: { args: process.env.CI ? CHROMIUM_CI_ARGS : [] } } },
+    { name: "chromium", use: { ...devices["Desktop Chrome"], channel: CHROMIUM_CHANNEL, launchOptions: { args: process.env.CI ? CHROMIUM_CI_ARGS : [] } } },
     { name: "firefox",  use: { ...devices["Desktop Firefox"] } },
     { name: "webkit",   use: { ...devices["Desktop Safari"] } },
   ],
