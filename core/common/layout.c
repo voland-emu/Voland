@@ -163,6 +163,8 @@ Error layout_create(void) {
 
   /* No frame pending: publish == consume, and no stale slot metadata (§6). */
   memset(framebuffer, 0, LAYOUT_FRAMEBUFFER_HEADER_BYTES);
+  /* An empty completion ring (gpu/completion.h). */
+  memset(gpu_completion_ring, 0, LAYOUT_GPU_COMPLETION_RING_HEADER_BYTES);
 
   g_storage = storage;
 

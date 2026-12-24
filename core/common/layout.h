@@ -88,9 +88,11 @@
 
 /* GPU command ring and GPU->CPU completion ring (§13). Sized generously
  * as a placeholder; the real command format lands in docs/GPU_COMMAND_STREAM.md
- * (Phase 4). */
+ * (Phase 4). The completion ring's fields are in gpu/completion.h;
+ * layout_create() zeroes its header. */
 #define LAYOUT_GPU_RING_SIZE ((uint64_t)4 * 1024 * 1024)
 #define LAYOUT_GPU_COMPLETION_RING_SIZE ((uint64_t)64 * 1024)
+#define LAYOUT_GPU_COMPLETION_RING_HEADER_BYTES ((uint64_t)64) /* write index + read index */
 
 /* Input region (§18, v3.29): 8 controller slots of 64 bytes (seqlock,
  * buttons, axes, flags, motion), then one touch block (seqlock, count,

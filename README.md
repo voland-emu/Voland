@@ -4,7 +4,7 @@ A Nintendo Switch emulator targeting the web as a primary platform, with native 
 
 Play Switch games in your browser. No installation. No setup beyond providing your own keys and games.
 
-> **Status:** Early development: **Phase 3 (First Pixels)** of [DESIGN.md §25](docs/DESIGN.md#25-development-phases). Phases 0 to 2 are complete: the emulator has the interpreter backend for the Cortex-A57's user-mode instruction set, the NRO homebrew loader, the guest scheduler with its web driver, the threading and synchronization SVCs, `GetInfo`, and IPC routing. The framebuffer path and a first WebGPU renderer now put a test frame from the core on screen. Next are the nvdrv and syncpoint stubs and the headless `voland-cli` runner; the services libnx opens at startup are missing, so no real homebrew runs yet. The web JIT (`wasm_jit`, [WASM_JIT.md](docs/WASM_JIT.md)) lands in Phase 5.
+> **Status:** Early development: **Phase 3 (First Pixels)** of [DESIGN.md §25](docs/DESIGN.md#25-development-phases). Phases 0 to 2 are complete: the emulator has the interpreter backend for the Cortex-A57's user-mode instruction set, the NRO homebrew loader, the guest scheduler with its web driver, the threading and synchronization SVCs, `GetInfo`, and IPC routing. The framebuffer path and a first WebGPU renderer put a test frame from the core on screen, and a stub of the GPU driver service (`nvdrv`) accepts work and completes its fences without drawing anything. Next are the video-decode stub and the headless `voland-cli` runner; the other services libnx opens at startup are missing, so no real homebrew runs yet. The web JIT (`wasm_jit`, [WASM_JIT.md](docs/WASM_JIT.md)) lands in Phase 5.
 
 ---
 

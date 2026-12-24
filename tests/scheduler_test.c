@@ -239,6 +239,7 @@ static void on_wake(Scheduler *sched, Guest_Thread *thread, void *userdata) {
 
 static Scheduler g_s;
 static Guest_Thread g_t[8];
+static Scheduler_Round_Handler g_round_handler; /* what setup() configures */
 
 static void setup(uint64_t core_mask, bool deterministic) {
   g_trace_count = 0;
@@ -250,7 +251,7 @@ static void setup(uint64_t core_mask, bool deterministic) {
     if (g_t[i].cpu_state) fake_destroy(g_t[i].cpu_state);
   }
   memset(g_t, 0, sizeof(g_t));
-  const Scheduler_Config config = {&FAKE, core_mask, deterministic, on_wake, NULL};
+  const Scheduler_Config config = {&FAKE, core_mask, deterministic, on_wake, NULL, g_round_handler, NULL};
   CHECK_OK(scheduler_init(&g_s, &config));
   g_sched = &g_s;
 }
@@ -659,12 +660,69 @@ static void test_determinism(void) {
   }
 }
 
+/* Outside work: signals g_obj[0] once virtual time reaches g_signal_vt. */
+static uint64_t g_signal_vt;
+static uint32_t g_round_calls;
+static void signal_when_due(Scheduler *sched, void *userdata) {
+  CHECK(userdata == NULL && scheduler_current_thread(sched) == NULL);
+  g_round_calls++;
+  if (sched->vt >= g_signal_vt && !g_obj[0].signaled) wait_object_signal(sched, &g_obj[0]);
+}
+
+static void test_round_handler(void) {
+  const Step waiter[] = {{STEP_SVC, SVC_WAIT_O0_2MS}, {STEP_LOOP, 0}};
+  g_round_handler = signal_when_due;
+
+  /* Runs at the start of a round: the thread it wakes runs in that round. */
+  g_signal_vt = Q;
+  g_round_calls = 0;
+  setup(0x1, true);
+  spawn(1, 44, 0, 0x1, waiter, 2);
+  scheduler_tick(&g_s);
+  CHECK(g_round_calls == 1 && g_t[1].run_state == THREAD_WAITING);
+  scheduler_tick(&g_s);
+  CHECK(g_round_calls == 2 && runs_in(2, 1, NULL) == 1);
+  CHECK(g_t[1].wait_status == THREAD_WAIT_SIGNALED);
+
+  /* Due in the same round as the timeout: the signal wins. */
+  setup(0x1, true);
+  g_signal_vt = UINT64_MAX;
+  spawn(1, 44, 0, 0x1, waiter, 2);
+  scheduler_tick(&g_s);
+  g_s.vt = g_t[1].wake_at_vt;
+  g_signal_vt = g_s.vt;
+  scheduler_tick(&g_s);
+  CHECK(g_t[1].wait_status == THREAD_WAIT_SIGNALED);
+
+  /* Nothing runnable: asked before idle time is skipped to the timeout. */
+  setup(0x1, true);
+  g_signal_vt = 1;
+  spawn(1, 44, 0, 0x1, waiter, 2);
+  scheduler_tick(&g_s);
+  CHECK(scheduler_run_slice(&g_s, 1, 0).kind == SCHEDULER_SLICE_RUNNING);
+  CHECK(g_t[1].wait_status == THREAD_WAIT_SIGNALED && runs_in(2, 1, NULL) == 1);
+
+  /* And before a slice reports IDLE, with no deadline at all. */
+  const Step forever[] = {{STEP_SVC, SVC_WAIT_BOTH}, {STEP_LOOP, 0}};
+  setup(0x1, true);
+  g_signal_vt = UINT64_MAX;
+  spawn(1, 44, 0, 0x1, forever, 2);
+  CHECK(scheduler_run_slice(&g_s, 4, 0).kind == SCHEDULER_SLICE_IDLE);
+  g_signal_vt = 0;
+  CHECK(scheduler_run_slice(&g_s, 1, 0).kind == SCHEDULER_SLICE_RUNNING);
+
+  /* Deterministic runs stay identical with one installed. */
+  g_signal_vt = 3 * Q;
+  test_determinism();
+  g_round_handler = NULL;
+}
+
 static void test_validation(void) {
   setup(CORES_0_2, true);
   Scheduler other;
-  const Scheduler_Config bad = {&FAKE, 0x10, true, NULL, NULL};
+  const Scheduler_Config bad = {&FAKE, 0x10, true, NULL, NULL, NULL, NULL};
   CHECK_CODE(scheduler_init(&other, &bad), RESULT_INVALID_ARGUMENT);
-  const Scheduler_Config no_backend = {NULL, 0x1, true, NULL, NULL};
+  const Scheduler_Config no_backend = {NULL, 0x1, true, NULL, NULL, NULL, NULL};
   CHECK_CODE(scheduler_init(&other, &no_backend), RESULT_INVALID_ARGUMENT);
 
   Guest_Thread *t = spawn(1, 44, 0, 0xF, LOOP, 1);
@@ -755,7 +813,7 @@ static void test_real_threads(void) {
 
   /* §7's case: the higher-priority spinner on core 0 must not starve the
    * setter on core 1. */
-  const Scheduler_Config config = {cpu, CORES_0_2, true, NULL, NULL};
+  const Scheduler_Config config = {cpu, CORES_0_2, true, NULL, NULL, NULL, NULL};
   CHECK_OK(scheduler_init(&g_s, &config));
   g_done_threads = 0;
   real_thread(1, CODE_GVA, 44, 0, 0x1, DATA_GVA + FLAG_OFFSET);
@@ -829,6 +887,7 @@ int main(void) {
   test_pacing();
   test_carry_and_clock();
   test_determinism();
+  test_round_handler();
   test_validation();
   setup(0x1, true);
   g_sched = NULL;

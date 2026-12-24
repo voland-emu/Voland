@@ -64,10 +64,21 @@ Error emulator_create(Emulator* out) {
 
   /* 6. IPC (§25 Phase 1 "Minimal IPC + sm: stub"): sm:'s registry, bound
    * to the well-known port ConnectToNamedPort("sm:") resolves to
-   * (svc_ipc.c). hle_context_init already emptied the session table. No
-   * service module registers with sm yet - none exist before Phase 2+. */
+   * (svc_ipc.c). hle_context_init already emptied the session table. */
   sm_context_init(&out->sm);
   out->hle.sm_object = sm_make_service_object(&out->sm);
+
+  /* 7. Services with state of their own (nvdrv.h), registered with sm. */
+  if (arena_create(&out->service_arena, sizeof(Nvdrv_Context))) {
+    out->nvdrv = ARENA_ALLOC(&out->service_arena, Nvdrv_Context);
+  }
+  if (!out->nvdrv) {
+    emulator_destroy(out);
+    return ERR(RESULT_OUT_OF_MEMORY, "emulator_create: service arena");
+  }
+  nvdrv_init(out->nvdrv, &out->hle);
+  const Error nvdrv_err = nvdrv_register(out->nvdrv, &out->sm);
+  SWITCH_ASSERT_ALWAYS(error_is_ok(nvdrv_err), "nvdrv did not register with an empty sm");
 
   log_info("[emulator] created (backend=%s %s)",
            out->cpu_backend->name,
@@ -82,6 +93,7 @@ void emulator_destroy(Emulator* emulator) {
   if (emulator->cpu_backend && emulator->cpu_state) {
     emulator->cpu_backend->destroy(emulator->cpu_state);
   }
+  arena_destroy(&emulator->service_arena);
   vmm_destroy(emulator->vmm);
   layout_destroy();
   memset(emulator, 0, sizeof(*emulator));
@@ -99,6 +111,12 @@ static uint64_t program_core_mask(const NPDM* npdm) {
   return mask;
 }
 
+/* Scheduler_Round_Handler (§13): finished GPU work reaches the guest. */
+static void drain_completions(Scheduler* sched, void* userdata) {
+  (void)sched;
+  nvdrv_drain_completions((Nvdrv_Context*)userdata);
+}
+
 /* §7: a scheduler for the program's cores, with the main thread (the
  * emulator's own CPU_State, armed by process_enter_main_thread) as its
  * first thread, started. */
@@ -110,6 +128,8 @@ static Error start_main_thread(Emulator* emulator) {
       .deterministic = emulator->deterministic_time,
       .wake_handler = hle_on_thread_wake, /* writes blocked SVCs' results */
       .wake_userdata = &emulator->hle,
+      .round_handler = drain_completions,
+      .round_userdata = emulator->nvdrv,
   };
   Error err = scheduler_init(&emulator->scheduler, &config);
   if (!error_is_ok(err)) return err;
@@ -147,7 +167,8 @@ static Error start_main_thread(Emulator* emulator) {
 
 /* Every per-process thread object and handle goes: the scheduler first
  * (it points into the pool), then the pool (its threads' TLS blocks and
- * CPU states), then the handle table. */
+ * CPU states), then nvdrv's state, then the handle table and the events
+ * nvdrv held. */
 static void reset_threads(Emulator* emulator) {
   scheduler_reset(&emulator->scheduler);
   const Thread_Env env = {
@@ -157,6 +178,7 @@ static void reset_threads(Emulator* emulator) {
       .hle = &emulator->hle,
   };
   thread_pool_reset(&emulator->threads, &env);
+  nvdrv_reset(emulator->nvdrv);
   hle_reset_process_state(&emulator->hle);
   memset(&emulator->main_thread, 0, sizeof(emulator->main_thread));
 }

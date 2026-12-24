@@ -234,8 +234,14 @@ voland/
                              # the memory.{h,c}/svc_memory.{h,c} split above
         svc_ipc.{h,c}        # ConnectToNamedPort, SendSyncRequest, CloseHandle
       services/
-        sm/ fsp/ audio/ hid/ nfc/ network/ nvdrv/ vi/ time/ applet/
+        sm/ fsp/ audio/ hid/ nfc/ network/ vi/ time/ applet/
         account/ friends/ ssl/
+        nvdrv/
+          nvdrv.{h,c}          # the service: files, ioctl dispatch, completion drain
+          nv_device.h          # driver errors, ioctl encoding, device interface
+          syncpoint.{h,c}      # the counters (§13)
+          nvmap.{h,c}  nvhost_ctrl.{h,c}  nvhost_ctrl_gpu.{h,c}
+          nvhost_as_gpu.{h,c}  nvhost_gpu.{h,c}   # one per /dev node
       loader/
         ## PRE-DECRYPTED input only. See §1.6. No NCA decryption code.
         byte_source.{h,c}      # read-callback + slice abstraction every parser
@@ -897,6 +903,7 @@ Virtual time is one 64-bit cycle count. It backs `CNTVCT_EL0`, the `time:` servi
 - **Exit reasons (WASM_JIT.md J17 question 6, decided):** no `CPU_EXIT_YIELD`. YIELD, WFE and WFI exit as `CPU_EXIT_CYCLES_ELAPSED` with cycles left, and the scheduler ends the core's quantum either way. A distinct reason would pay off only if a core spinning in WFE counted as idle for idle skipping, which waits for evidence from a title.
 - **Clock:** `cpu.h` gains `set_time_base`. Before each run the scheduler sets the state's clock to the round start plus what its core has run, or to the thread's own clock when that is later, so `CNTVCT_EL0` stays within a quantum across cores and never goes back for a thread, even when it changes core.
 - **Wakes:** deadlines are checked at round starts, so a wake is never early and at most one quantum late while cores are busy; idle skipping makes it exact when nothing else runs. A woken thread's SVC results are written by a wake handler (the threading SVCs install it).
+- **Host completions (v3.58):** an optional round handler runs just before deadlines are checked, at the start of a round and before a slice reports idle or skips idle time. `Emulator` installs the GPU completion ring's drain (§13). A completion therefore wakes its thread in the same round, wins over a timeout due at the same moment, and is never skipped past.
 - **Pacing:** the driver passes its host clock into `scheduler_run_slice`, so the core reads no clock. A slice is measured in virtual time (`slice_ms` of it); the driver adjusts `slice_ms` from measured wall time (Sched-2, §6 "As landed").
 - **Deviation from the sketch above:** threads are registered by pointer in a fixed table (`SCHEDULER_MAX_THREADS` = 128) and ordered within a priority by a sequence number, instead of intrusive run-queue links. With tens of threads a scan is cheap, and the order is deterministic by construction.
 
@@ -1565,6 +1572,15 @@ Games will not boot past the first frame without these, in order:
 4. **Threading + sync** — CreateThread, StartThread, SleepThread, WaitSynchronization (thin layer over scheduler)
 5. **`fsp-srv`** — filesystem, RomFS, save data (pre-decrypted NCA per §1.6)
 6. **`nvdrv:`** — ioctl surface (/dev/nvmap, /dev/nvhost-as-gpu, /dev/nvhost-gpu, /dev/nvhost-ctrl, /dev/nvhost-nvdec, /dev/nvhost-vic), GPFIFO submission → GPU command ring, syncpoints, video decode (§13)
+
+   *As landed (v3.58, a stub: nothing is drawn).* `services/nvdrv/`, registered with `sm:` as `nvdrv`, `nvdrv:a`, `nvdrv:s` and `nvdrv:t` over one state. Commands Open, Ioctl, Ioctl2, Ioctl3, Close, Initialize and QueryEvent, plus three allowlisted stubs (SetAruid, SetAruidWithoutCheck, SetGraphicsFirmwareMemoryMarginEnabled). Every command succeeds as CMIF and carries the driver's own error in its payload; an unknown ioctl is NotImplemented, logged. Ioctls are matched on group and number alone, because clients disagree on the direction bits, and the argument is copied back even when the ioctl fails, because event waits return their id along with a timeout.
+   - `/dev/nvmap`: 4096 reference-counted objects over memory the guest supplies. An id and a handle are the same number, since there is one process.
+   - `/dev/nvhost-ctrl`: syncpoint reads, the CPU increment, and 64 event slots (§13).
+   - `/dev/nvhost-ctrl-gpu`: the Tegra X1's constants, and a GPU clock on virtual time.
+   - `/dev/nvhost-as-gpu`: reservations and mappings, recorded but not translated; Phase 4's `gmmu` builds on them.
+   - `/dev/nvhost-gpu`: channels. A submission completes at once (§13).
+
+   *Deviations:* SYNCPT_WAIT and SYNCPT_WAITEX block on hardware; a handler may not (§7), so an unreached fence is an immediate Timeout, logged. Changing the kind of part of a mapping is NotSupported. Mapped memory is not marked DeviceShared. Default GPU address ranges are Voland's own, and the guest reads them through GET_VA_REGIONS. The two references disagree on ALLOC_AS_EX's field order, so whichever field holds a valid page size is taken. *Transfer memory:* Initialize checks only that the handle `nvInitialize` passes is open. It keeps no reference and never touches the memory, so closing the handle unlocks the range (§12 "Handle table"). Not yet tried with a real libnx program.
 7. **`vi:` + buffer queue (nvnflinger)** — the present path. Games render via nvdrv but *present* via the vi display service and `IHOSBinderDriver`: an Android-style BufferQueue spoken in parcels (dequeue/queue buffer, vsync event). Without this there are no pixels — it is a Phase 3/4 deliverable, omitted entirely from earlier revisions of this doc (§13)
 8. **`appletOE` / `appletAE`** — lifecycle
 9. **`hid:`** — shared-memory writer + npad activation (see "hid: is a shared-memory service" above)
@@ -1606,6 +1622,8 @@ flowchart LR
 Command records reference guest memory (vertex/index/uniform data, textures) by guest physical ranges resolved by the CPU-side decoder; the GPU Worker reads them through its guest-RAM view. Record format is versioned so the two workers can never silently disagree.
 
 **The reverse path: completions and syncpoints.** The command ring is CPU→GPU; fences need GPU→CPU. Games synchronise on **syncpoints** — u32 counters incremented on GPU work completion, waited on through nvhost-ctrl events. A small **GPU completion ring** (same SPSC discipline, opposite direction, in the §4 layout) carries `(syncpoint_id, value)` records from the GPU Worker back; the CPU Worker drains it at scheduler-tick cadence and signals the corresponding kernel wait objects. Each push also bumps the CPU Worker's wake word, so an idle CPU Worker wakes at once (§6). The vsync event games wait on is the same mechanism driven by the frame pacer.
+
+*As landed (v3.58).* `core/gpu/completion.{h,c}`: a 64-byte header (write index, read index) and 4096 records of 8 bytes. A record means "this syncpoint has reached at least `value`", so a producer facing a full ring can merge records. `syncpoint.{h,c}` holds 192 syncpoints, each with a completed and a submitted count that never go back, even when a syncpoint changes owner. The scheduler's round handler (§7) drains the ring, advances the counts and signals the nvhost-ctrl event slots they reach. A guest wait never blocks in the driver: WAIT_EVENT and WAIT_EVENT_EX arm a slot and answer Timeout, and the thread sleeps on the slot's kernel event. Until the GPU command ring lands, the CPU worker is the ring's producer too: `nvhost-gpu` pushes each submission's completion as it is submitted. Pushbuffers are not read, so semaphores that commands would write stay unwritten and only the channel's own syncpoint advances. A full ring is reported as Busy, which clients retry.
 
 **The present path is vi:, not raw framebuffers.** `vi:` + the buffer-queue service (`IHOSBinderDriver`, Android BufferQueue semantics over parcels) is how a game's completed frame reaches the display: the game dequeues a buffer, renders into it via nvdrv, queues it back. Voland's buffer-queue implementation feeds queued buffers into the §6 framebuffer-slot handoff (or, past Phase 4, directly into the GPU Worker's composition). The §6 slots are the *transport*; vi/BufferQueue is the *contract* games program against.
 
@@ -2696,7 +2714,7 @@ Build-verified: both the `native-noop` and `web` presets configure, compile, and
 
 ### Phase 3 — First Pixels
 
-- [ ] Minimal nvdrv stub (nvmap + channel submit) + **syncpoint skeleton over the GPU completion ring**
+- [x] Minimal nvdrv stub (nvmap + channel submit) + **syncpoint skeleton over the GPU completion ring**. *v3.58: `core/hle/services/nvdrv/` (§12 item 6, as landed) and `core/gpu/completion.{h,c}` (§13, as landed), with the address-space and GPU-property nodes that libnx opens on the way to a channel. Nothing is drawn, and no real libnx program has been tried against it.*
 - [ ] NVDEC/VIC **syncpoint-signalling stub** (black frames that complete — cutscene titles deadlock without it, §13)
 - [x] Framebuffer-blit path: double-buffered slots + publish counters (§6). *v3.56: `core/gpu/framebuffer.{h,c}` and `bindings/framebuffer.ts` (§6 "As landed").*
 - [x] WebGPU renderer (texture upload + fullscreen quad), `Atomics.waitAsync` consumer. *v3.56: `src/presenter.ts` and `src/blit-renderer.ts` in the GPU worker. It shows the core's diagnostic frame; guest frames need `vi:` (Phase 4).*
@@ -2841,9 +2859,17 @@ The format of this register is "what could go wrong," not "what will go wrong." 
 
 ---
 
-*Document version: 3.57.0*
+*Document version: 3.58.0*
 *Last updated: December 2026*
 *Maintained by: proxy-alt and Null6598*
+
+### Changelog v3.57 → v3.58 (summary)
+
+- **§25 Phase 3 "Minimal nvdrv stub + syncpoint skeleton"; the box is ticked.** Details in §12 item 6 and §13 "The reverse path", as landed.
+  - **Headers:** new `gpu/completion.h` and `hle/services/nvdrv/{nvdrv,nv_device,syncpoint,nvmap,nvhost_ctrl,nvhost_ctrl_gpu,nvhost_as_gpu,nvhost_gpu}.h`. `scheduler.h` gains the round handler (§7). `event.h` counts readable handles, so a service can hold an event and hand out a new handle each time it is asked. `layout_create()` zeroes the completion ring's header. `Emulator` keeps service state in an arena of its own.
+  - **Deviations:** the blocking syncpoint waits time out at once; part of a mapping cannot change kind; no DeviceShared attribute. All in §12.
+  - **Not confirmed by libnx or switchbrew:** the syncpoint count, that FENCE_GET adds one increment, that a wait with timeout 0 only polls, which error each failure returns, the ZCULL context size and the ZBC slot mask.
+  - **Tests:** `completion_test` (byte layout, order, a full ring, index wrap, a producer thread), `syncpoint_test`, `nvdrv_test` (the SVC path with libnx-shaped messages, up to one thread waiting on another's submission), and additions to `event_test` and `scheduler_test`.
 
 ### Changelog v3.56 → v3.57 (summary)
 

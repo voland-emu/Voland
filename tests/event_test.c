@@ -54,6 +54,22 @@ int main(void) {
   CHECK(event_pool_free_closed(pool, 2));
   CHECK(event_pool_create(pool) == 2 && !event_pool_get(pool, 2)->signal.signaled);
 
+  /* A service's event: no readable handle, then several, then none, for as
+   * long as the writable half is held. */
+  CHECK(event_pool_release_half(pool, 2, true));
+  CHECK(!event_pool_get(pool, 2)->readable_open && !event_pool_release_half(pool, 2, true));
+  event_pool_get(pool, 2)->signal.signaled = true;
+  CHECK(event_pool_add_readable(pool, 2) && event_pool_add_readable(pool, 2));
+  CHECK(event_pool_get(pool, 2)->readable_handles == 2);
+  CHECK(event_pool_release_half(pool, 2, true) && event_pool_get(pool, 2)->readable_open);
+  CHECK(event_pool_release_half(pool, 2, true) && !event_pool_get(pool, 2)->readable_open);
+  CHECK(!event_pool_release_half(pool, 2, true));
+  CHECK(event_pool_add_readable(pool, 2) && event_pool_get(pool, 2)->signal.signaled);
+  CHECK(event_pool_release_half(pool, 2, false));
+  CHECK(event_pool_get(pool, 2) != NULL); /* one readable handle left */
+  CHECK(event_pool_release_half(pool, 2, true));
+  CHECK(pool->slots[2].state == EVENT_SLOT_CLOSED && !event_pool_add_readable(pool, 2));
+
   printf("[" CHECK_NAME "] ok\n");
   return 0;
 }

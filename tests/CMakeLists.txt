@@ -24,6 +24,11 @@ add_executable(framebuffer_test framebuffer_test.c)
 target_link_libraries(framebuffer_test PRIVATE switch_core Threads::Threads)
 add_test(NAME framebuffer_test COMMAND framebuffer_test)
 
+# GPU completion ring (§13): the stress test runs a producer thread.
+add_executable(completion_test completion_test.c)
+target_link_libraries(completion_test PRIVATE switch_core Threads::Threads)
+add_test(NAME completion_test COMMAND completion_test)
+
 add_executable(vmm_test vmm_test.c)
 target_link_libraries(vmm_test PRIVATE switch_core)
 add_test(NAME vmm_test COMMAND vmm_test)
@@ -128,6 +133,16 @@ add_test(NAME sm_test COMMAND sm_test)
 add_executable(svc_ipc_test svc_ipc_test.c)
 target_link_libraries(svc_ipc_test PRIVATE switch_core loader_fixtures)
 add_test(NAME svc_ipc_test COMMAND svc_ipc_test)
+
+# nvdrv (§12 item 6, §13): syncpoint_test is a pure unit test; nvdrv_test
+# is the SVC-path test over a loaded NRO, with libnx-shaped messages.
+add_executable(syncpoint_test syncpoint_test.c)
+target_link_libraries(syncpoint_test PRIVATE switch_core)
+add_test(NAME syncpoint_test COMMAND syncpoint_test)
+
+add_executable(nvdrv_test nvdrv_test.c)
+target_link_libraries(nvdrv_test PRIVATE switch_core loader_fixtures)
+add_test(NAME nvdrv_test COMMAND nvdrv_test)
 
 # The thread SVCs and CloseHandle (svc_thread.h, v3.49), driven through
 # hle_on_svc like svc_ipc_test.

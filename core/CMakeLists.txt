@@ -13,6 +13,7 @@ set(SWITCH_CORE_SOURCES
   cpu/a64/fp.c
   cpu/a64/crypto_ext.c
   gpu/framebuffer.c
+  gpu/completion.c
   hle/hle.c
   hle/kernel/page_allocator.c
   hle/kernel/address_space.c
@@ -31,6 +32,13 @@ set(SWITCH_CORE_SOURCES
   hle/kernel/scheduler.c
   hle/services/sm/sm.c
   hle/services/hid/input_region.c
+  hle/services/nvdrv/nvdrv.c
+  hle/services/nvdrv/syncpoint.c
+  hle/services/nvdrv/nvmap.c
+  hle/services/nvdrv/nvhost_ctrl.c
+  hle/services/nvdrv/nvhost_ctrl_gpu.c
+  hle/services/nvdrv/nvhost_as_gpu.c
+  hle/services/nvdrv/nvhost_gpu.c
   hle/loader/byte_source.c
   hle/loader/nca_parse.c
   hle/loader/exefs.c
@@ -78,6 +86,7 @@ set(SWITCH_CORE_PUBLIC_HEADERS
   cpu/a64/gen/a64_op.h
   common/virtual_time.h
   gpu/framebuffer.h
+  gpu/completion.h
   hle/hle.h
   hle/kernel/page_allocator.h
   hle/kernel/address_space.h
@@ -90,6 +99,14 @@ set(SWITCH_CORE_PUBLIC_HEADERS
   hle/kernel/thread.h
   hle/kernel/scheduler.h
   hle/services/sm/sm.h
+  hle/services/nvdrv/nvdrv.h
+  hle/services/nvdrv/nv_device.h
+  hle/services/nvdrv/syncpoint.h
+  hle/services/nvdrv/nvmap.h
+  hle/services/nvdrv/nvhost_ctrl.h
+  hle/services/nvdrv/nvhost_ctrl_gpu.h
+  hle/services/nvdrv/nvhost_as_gpu.h
+  hle/services/nvdrv/nvhost_gpu.h
   hle/loader/byte_source.h
   hle/loader/nca_parse.h
   hle/loader/exefs.h
