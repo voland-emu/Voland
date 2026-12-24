@@ -23,7 +23,19 @@ const CHROMIUM_CI_ARGS = [
   "--enable-features=Vulkan",
   "--use-vulkan=swiftshader",
   "--use-webgpu-adapter=swiftshader",
+  "--use-angle=swiftshader",
+  "--disable-vulkan-surface",
 ];
+
+/* TEMPORARY: which flags let a CI runner draw to a WebGPU canvas. Removed
+ * in the next commit. DEBUG makes the workers print Chromium's stderr. */
+const PROBES: Readonly<Record<string, readonly string[]>> = process.env.CI ? {
+  "probe-swiftshader-only": ["--enable-unsafe-webgpu", "--use-webgpu-adapter=swiftshader"],
+  "probe-angle": ["--enable-unsafe-webgpu", "--use-webgpu-adapter=swiftshader", "--use-angle=swiftshader", "--enable-unsafe-swiftshader"],
+  "probe-no-surface": ["--enable-unsafe-webgpu", "--enable-features=Vulkan", "--use-vulkan=swiftshader", "--use-webgpu-adapter=swiftshader", "--disable-vulkan-surface"],
+  "probe-angle-vulkan": ["--enable-unsafe-webgpu", "--enable-features=Vulkan", "--use-angle=vulkan", "--disable-vulkan-surface", "--ignore-gpu-blocklist"],
+} : {};
+if (process.env.CI) process.env.DEBUG = "pw:browser";
 
 export default defineConfig({
   testDir: "./e2e",
@@ -44,6 +56,12 @@ export default defineConfig({
   },
   projects: [
     { name: "chromium", use: { ...devices["Desktop Chrome"], channel: CHROMIUM_CHANNEL, launchOptions: { args: process.env.CI ? CHROMIUM_CI_ARGS : [] } } },
+    ...Object.entries(PROBES).map(([name, args]) => ({
+      name,
+      testMatch: "framebuffer.spec.ts",
+      retries: 0,
+      use: { ...devices["Desktop Chrome"], channel: CHROMIUM_CHANNEL, launchOptions: { args: [...args, "--enable-logging=stderr"] } },
+    })),
     { name: "firefox",  use: { ...devices["Desktop Firefox"] } },
     { name: "webkit",   use: { ...devices["Desktop Safari"] } },
   ],
