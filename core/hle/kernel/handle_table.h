@@ -13,8 +13,9 @@
  * Slots are taken lowest-free-first, so handle values are deterministic.
  *
  * The table maps handles to (kind, object index); the objects live in
- * their own fixed pools (thread.h Thread_Pool, ipc.h IPC_Session_Table),
- * which own their lifetimes. Pseudo-handles name "the current thread" and
+ * their own fixed pools (thread.h Thread_Pool, ipc.h IPC_Session_Table,
+ * event.h Event_Pool, transfer_memory.h Transfer_Memory_Pool), which own
+ * their lifetimes. Pseudo-handles name "the current thread" and
  * "the current process": only the SVC layer knows what those are, so it
  * resolves them before calling in here; this table never stores them and
  * reports them as not found.
@@ -42,6 +43,7 @@ typedef enum Kernel_Object_Kind {
   KERNEL_OBJECT_SESSION,  /* object = IPC_Session_Table slot */
   KERNEL_OBJECT_READABLE_EVENT, /* object = Event_Pool slot (event.h) */
   KERNEL_OBJECT_WRITABLE_EVENT, /* object = Event_Pool slot, the other half */
+  KERNEL_OBJECT_TRANSFER_MEMORY, /* object = Transfer_Memory_Pool slot */
   KERNEL_OBJECT_KIND_COUNT,
 } Kernel_Object_Kind;
 

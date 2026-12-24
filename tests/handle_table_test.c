@@ -68,6 +68,17 @@ static void test_invalid_and_pseudo(void) {
   CHECK(handle_table_add(&g_table, KERNEL_OBJECT_THREAD, 0, NULL).code == RESULT_INVALID_ARGUMENT);
 }
 
+/* Transfer memory is a kind of its own: no other filter finds it. */
+static void test_transfer_memory_kind(void) {
+  handle_table_init(&g_table);
+  const uint32_t handle = add(KERNEL_OBJECT_TRANSFER_MEMORY, 5);
+  uint32_t object = 0;
+  CHECK(!handle_table_get(&g_table, handle, KERNEL_OBJECT_WRITABLE_EVENT, NULL, NULL));
+  CHECK(!handle_table_get(&g_table, handle, KERNEL_OBJECT_THREAD, NULL, NULL));
+  CHECK(handle_table_get(&g_table, handle, KERNEL_OBJECT_TRANSFER_MEMORY, NULL, &object));
+  CHECK(object == 5);
+}
+
 static void test_stale_handle(void) {
   handle_table_init(&g_table);
   const uint32_t a = add(KERNEL_OBJECT_THREAD, 1);
@@ -121,6 +132,7 @@ static void test_capacity(void) {
 int main(void) {
   test_encoding();
   test_invalid_and_pseudo();
+  test_transfer_memory_kind();
   test_stale_handle();
   test_lowest_free_slot();
   test_linear_id_wraps_past_zero();

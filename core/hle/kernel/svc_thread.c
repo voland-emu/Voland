@@ -7,6 +7,7 @@
 #include "common/assert.h"
 #include "hle/kernel/handle_table.h"
 #include "hle/kernel/scheduler.h"
+#include "hle/kernel/svc_memory.h"
 #include "hle/kernel/svc_sync.h"
 #include "hle/kernel/thread.h"
 
@@ -327,6 +328,11 @@ bool svc_close_handle(HLE_Context *context, uint32_t handle) {
         event_pool_release_half(&context->events, object, kind == KERNEL_OBJECT_READABLE_EVENT);
     SWITCH_ASSERT_ALWAYS(released, "CloseHandle: an event handle named a closed half");
     svc_sync_sweep_events(context);
+    break;
+  }
+  case KERNEL_OBJECT_TRANSFER_MEMORY: {
+    const bool released = svc_release_transfer_memory(context, object);
+    SWITCH_ASSERT_ALWAYS(released, "CloseHandle: a transfer memory handle named a free slot");
     break;
   }
   default:

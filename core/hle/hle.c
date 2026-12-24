@@ -27,6 +27,7 @@ void hle_context_init(HLE_Context *context, const CPU_Backend *backend,
   context->sm_object = (Service_Object){.interface = NULL, .instance = NULL};
   /* Storage from the caller, not yet ours: nothing in it to release. */
   ipc_session_table_init(&context->sessions);
+  transfer_memory_pool_init(&context->transfer_memory);
   hle_reset_process_state(context);
 }
 
@@ -35,6 +36,7 @@ void hle_reset_process_state(HLE_Context *context)
   SWITCH_ASSERT_ALWAYS(context != NULL, "hle_reset_process_state: context is NULL");
   handle_table_init(&context->handles);
   event_pool_init(&context->events);
+  svc_release_all_transfer_memory(context);
   context->next_sync_seq = 0;
   ipc_session_table_reset(&context->sessions);
 }
@@ -113,6 +115,10 @@ static const char *svc_name(uint32_t swi)
     return "GetInfo";
   case 0x45:
     return "CreateEvent";
+  case 0x51:
+    return "MapTransferMemory";
+  case 0x52:
+    return "UnmapTransferMemory";
   default:
     return "<unknown>";
   }
@@ -140,7 +146,7 @@ void hle_on_svc(CPU_State *cpu_state, uint32_t swi, void *userdata)
    * each call keeps at most one borrow live at a time regardless of how
    * many pages a handler walks. */
 
-  /* §12's dispatch table: the four memory SVCs (hle/kernel/svc_memory.h),
+  /* §12's dispatch table: the memory SVCs (hle/kernel/svc_memory.h),
    * the IPC SVCs (hle/kernel/svc_ipc.h), the thread SVCs and CloseHandle
    * (hle/kernel/svc_thread.h, v3.49), the sync SVCs (hle/kernel/svc_sync.h,
    * v3.50), GetInfo (hle/kernel/svc_info.h), plus the §12 unimplemented-surface
@@ -192,6 +198,9 @@ void hle_on_svc(CPU_State *cpu_state, uint32_t swi, void *userdata)
     break;
   case 0x12:
     hle_svc_clear_event(context, cpu_state);
+    break;
+  case 0x15:
+    hle_svc_create_transfer_memory(context, cpu_state);
     break;
   case 0x16:
     hle_svc_close_handle(context, cpu_state);
