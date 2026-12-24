@@ -24,6 +24,7 @@ set(SWITCH_CORE_SOURCES
   hle/kernel/handle_table.c
   hle/kernel/svc_thread.c
   hle/kernel/event.c
+  hle/kernel/transfer_memory.c
   hle/kernel/svc_sync.c
   hle/kernel/tls.c
   hle/kernel/thread.c

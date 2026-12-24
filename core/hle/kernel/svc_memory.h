@@ -1,11 +1,16 @@
 /**
- * Memory SVCs: SetHeapSize, MapMemory, UnmapMemory, QueryMemory - a thin
- * layer over vmm (§5), the process's address space (address_space.h) and
- * the guest physical page allocator (page_allocator.h). Phase 1, §25
- * checkbox 5; §12 priority list item 2.
+ * Memory SVCs: SetHeapSize, MapMemory, UnmapMemory, QueryMemory and
+ * CreateTransferMemory - a thin layer over vmm (§5), the process's address
+ * space (address_space.h) and the guest physical page allocator
+ * (page_allocator.h). Phase 1, §25 checkbox 5; §12 priority list item 2.
  *
- * Scope. Exactly these four SVCs - the ones the checkbox and the priority
- * list both name. SetMemoryPermission (0x02) and SetMemoryAttribute (0x03)
+ * Scope. The first four are the ones the checkbox and the priority list
+ * both name; CreateTransferMemory (0x15) joined them in Phase 3 because
+ * libnx's nvInitialize calls it before nvdrv's own Initialize.
+ * MapTransferMemory (0x51) and UnmapTransferMemory (0x52) stay
+ * HLE_RESULT_NOT_IMPLEMENTED: they are the receiving process's half, libnx
+ * marks them privileged, and Voland's services are not guest processes.
+ * SetMemoryPermission (0x02) and SetMemoryAttribute (0x03)
  * are separate SVCs and stay HLE_RESULT_NOT_IMPLEMENTED in hle.c's
  * dispatch table until their own task lands. GetInfo (0x29) is
  * svc_info.h's.
@@ -16,7 +21,7 @@
  * rule 2 is about not copying emulator code, and does not reach reading
  * the platform's own published ABI). §12's dispatch table comment says
  * arguments arrive in W0-W7/X0-X7 in C parameter order; that is NOT
- * uniformly true for these four - two of them have an out-pointer as
+ * uniformly true for these five - three of them have an out-pointer as
  * their first C parameter, and libnx's raw asm stubs shift the real
  * scalar argument down into the register the pointer would have occupied
  * rather than passing the (meaningless, caller-local) pointer to the
@@ -47,6 +52,14 @@
  *                 (X1 is never read by the kernel, same reasoning as
  *                 SetHeapSize's X0)
  *
+ *   CreateTransferMemory
+ *                 C: Result(Handle* out, void* addr, size_t size, u32 perm)
+ *                 in:  X1 = addr, X2 = size, W3 = perm (the access the
+ *                      guest KEEPS to its own range: 0 none, 1 R, 3 RW)
+ *                 out: W0 = Result, W1 = handle (untouched on failure)
+ *                 (X0 is never read by the kernel, same reasoning as
+ *                 SetHeapSize's X0)
+ *
  * MapMemory/UnmapMemory semantics (libnx's doc comment on svcMapMemory,
  * corroborated by the switchbrew SVC page): "Mainly used for adding guard
  * pages around stack. Source range gets reprotected to Perm_None (it can
@@ -74,6 +87,53 @@
  *     otherwise. No title is known to need partial unmap for the guard-
  *     page use case; revisit if one surfaces.
  *
+ * CreateTransferMemory semantics (switchbrew SVC page; order of checks
+ * from the behavior of Atmosphere's open-source kernel):
+ *   - The source range is reprotected to `perm` and locked. Its contents,
+ *     its mapping and its physical pages do not change.
+ *   - CloseHandle on the handle unlocks it and makes it RW again. RW is
+ *     always right: only an RW range can become transfer memory. The bytes
+ *     are whatever was last written; nothing is cleared.
+ *   - Checks, first failure wins, nothing changed on any failure:
+ *       addr not page-aligned              HLE_RESULT_INVALID_POINTER
+ *       size 0 or not a page multiple      HLE_RESULT_INVALID_SIZE
+ *       addr + size wraps                  HLE_RESULT_INVALID_MEMORY_STATE
+ *       perm not 0, 1 or 3                 HLE_RESULT_INVALID_NEW_MEMORY_PERMISSION
+ *       TRANSFER_MEMORY_POOL_CAPACITY live HLE_RESULT_LIMIT_REACHED
+ *       range not eligible (below)         HLE_RESULT_INVALID_MEMORY_STATE
+ *       handle table full                  HLE_RESULT_OUT_OF_HANDLES
+ *   - Eligible: every page mapped exactly RW, not locked by another
+ *     transfer memory, and the range wholly inside the committed heap or
+ *     one module's data region (.data + .bss). Those are the ranges Voland
+ *     maps whose Horizon memory state allows transfer; stacks, MapMemory
+ *     aliases, TLS, .text and .rodata do not. A MapMemory source is
+ *     inaccessible and so fails the RW test. Pages need not be physically
+ *     contiguous.
+ *   - While locked, a range refuses other changes even if perm left it RW:
+ *     SetHeapSize shrinking across it and MapMemory with a source that
+ *     overlaps it fail with HLE_RESULT_INVALID_MEMORY_STATE.
+ *   - The softmmu enforces the permission on HLE too: a service handed a
+ *     buffer inside a range created with perm 0 faults on it.
+ *   - DEVIATION: Horizon unlocks the range when the LAST reference goes,
+ *     and a service that received the handle holds one. Voland services
+ *     hold none, so the range is RW again as soon as the guest closes its
+ *     handle, even while on hardware the service would still use it. libnx
+ *     closes its handle right after nvdrv's Initialize and calls
+ *     tmemWaitForPermission(Perm_Rw) only in nvExit; that wait then ends on
+ *     its first QueryMemory. Before any service reads or writes memory it
+ *     was given this way, the object must count that service's reference:
+ *     until then the guest may reuse the range at the same time.
+ *
+ * QueryMemory on transfer memory. Inside a locked source range it reports
+ * the type the range had before (HLE_MEMTYPE_HEAP or
+ * HLE_MEMTYPE_CODE_STATIC: Horizon keeps the source's state, and 0x0D and
+ * 0x0E are only for the receiver's mapping), attr = HLE_MEMATTR_LOCKED,
+ * and the perm the range was created with. addr and size are exactly the
+ * source range, and a query beside one stops at its edge: vmm merges pages
+ * by permission alone and would run a locked RW range into the free heap
+ * around it. After CloseHandle the range is ordinary RW memory with
+ * attr 0, merged with its neighbors.
+ *
  * QueryMemory's HLE_Memory_Info.type - ANOTHER FLAGGED SIMPLIFICATION:
  * Horizon's real MemoryType enum has ~30 values (module code, transfer
  * memory, IPC buffers, kernel stack, ...) covering kernel objects Voland
@@ -82,14 +142,15 @@
  * that decodes the raw integer is not lied to for those), derived by
  * which address_space.h region a queried gva falls in, and reports
  * HLE_MEMTYPE_UNMAPPED for anything outside every region. `attr` is
- * always reported as 0: MemAttr_IsBorrowed on a MapMemory source is not
- * modeled (the source's `perm` field alone already tells a title the
- * range is inaccessible, which is the observable behavior that matters
- * most). Extend both when a title's behavior demands more precision.
+ * reported as 0 except on transfer memory: MemAttr_IsBorrowed on a
+ * MapMemory source is not modeled (the source's `perm` field alone
+ * already tells a title the range is inaccessible, which is the observable
+ * behavior that matters most). Extend both when a title's behavior demands more precision.
  */
 #ifndef SWITCH_HLE_KERNEL_SVC_MEMORY_H
 #define SWITCH_HLE_KERNEL_SVC_MEMORY_H
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #include "cpu/cpu.h"
@@ -109,6 +170,10 @@ typedef enum HLE_Memory_Type {
   HLE_MEMTYPE_THREAD_LOCAL = 0x0C,  /* address_space.tls_io */
   HLE_MEMTYPE_NORMAL = 0x02,        /* address_space.stack, not a MapMemory alias (plain stack) */
 } HLE_Memory_Type;
+
+/* HLE_Memory_Info.attr bit 0: libnx MemAttr_IsBorrowed, switchbrew
+ * "Locked". Reported for transfer memory sources only (see above). */
+#define HLE_MEMATTR_LOCKED ((uint32_t)1)
 
 /* Byte-for-byte Horizon's MemoryInfo (libnx svc.h): QueryMemory writes
  * this into guest memory at the caller-supplied address via
@@ -139,5 +204,17 @@ void hle_svc_set_heap_size(HLE_Context *context, CPU_State *cpu_state);
 void hle_svc_map_memory(HLE_Context *context, CPU_State *cpu_state);
 void hle_svc_unmap_memory(HLE_Context *context, CPU_State *cpu_state);
 void hle_svc_query_memory(HLE_Context *context, CPU_State *cpu_state);
+void hle_svc_create_transfer_memory(HLE_Context *context, CPU_State *cpu_state);
+
+/* Ends the transfer memory in `slot`: its source range becomes RW again and
+ * the slot FREE. For svc_close_handle (svc_thread.c), which has already
+ * dropped the handle. False, with nothing changed, if the slot is FREE. */
+bool svc_release_transfer_memory(HLE_Context *context, uint32_t slot);
+
+/* svc_release_transfer_memory for every live slot, for
+ * hle_reset_process_state. Never touches context->vmm or
+ * context->process when no slot is live: hle_context_init runs it, over an
+ * emptied pool, before either need exist. */
+void svc_release_all_transfer_memory(HLE_Context *context);
 
 #endif /* SWITCH_HLE_KERNEL_SVC_MEMORY_H */

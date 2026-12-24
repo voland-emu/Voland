@@ -230,7 +230,9 @@ const Process_Module *process_find_module(const Process *process, uint64_t gva);
  * plus anything the memory HLE added afterwards: the committed heap
  * (heap_size bytes at address_space.heap.base) and every live
  * svcMapMemory alias (both the stack-region mirror and the reprotect on
- * its heap source are undone). The heap's physical pages are returned to
+ * its heap source are undone). Transfer memory is not undone here: its
+ * owner releases it first (hle_reset_process_state, hle.h), or heap pages
+ * it left inaccessible are not freed. The heap's physical pages are returned to
  * `pages` (page_allocator_free, hle/kernel/page_allocator.h); the
  * bootstrap's own pages are still not reclaimed (unchanged from before -
  * see page_allocator.h). Zeroes `process`. Safe on a zeroed Process. */
