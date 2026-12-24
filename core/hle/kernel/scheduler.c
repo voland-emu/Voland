@@ -65,6 +65,13 @@ static void wake_due(Scheduler *sched) {
   }
 }
 
+/* Outside work first, so that a signal beats a timeout due at the same
+ * moment. */
+static void wake_ready(Scheduler *sched) {
+  if (sched->config.round_handler) sched->config.round_handler(sched, sched->config.round_userdata);
+  wake_due(sched);
+}
+
 static uint64_t next_deadline(const Scheduler *sched) {
   uint64_t earliest = SCHEDULER_NO_DEADLINE;
   for (uint32_t i = 0; i < sched->thread_count; i++) {
@@ -260,7 +267,7 @@ void scheduler_tick(Scheduler *sched) {
   if (!sched || sched->stopped) return;
   sched->round++;
   if (sched->round > 1 && (sched->round - 1) % SCHEDULER_ROTATION_ROUNDS == 0) rotate(sched);
-  wake_due(sched);
+  wake_ready(sched);
   for (uint32_t core = 0; core < THREAD_CORE_COUNT; core++) {
     if (!core_usable(sched, core)) continue;
     if (!run_core(sched, core)) break;
@@ -311,7 +318,7 @@ Scheduler_Slice scheduler_run_slice(Scheduler *sched, uint32_t slice_ms, uint64_
       stop(sched, SCHEDULER_STOP_ALL_EXITED, NULL);
       continue;
     }
-    wake_due(sched);
+    wake_ready(sched);
     const uint64_t limit = paced ? pacing_limit(sched, host_now_ns) : UINT64_MAX;
     if (!any_runnable(sched)) {
       const uint64_t deadline = next_deadline(sched);

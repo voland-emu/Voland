@@ -11,6 +11,11 @@
  * FREE again only when the SVC layer has checked that no thread still
  * waits on it (svc_sync.c), so a waiter's pointer never aliases a new
  * event in a reused slot.
+ *
+ * A service's event (nvdrv) has no writable handle: the service itself
+ * holds that half, and hands the guest a new readable handle each time it
+ * asks. So the readable half counts its handles. It may drop to none and be
+ * opened again for as long as the writable half is held.
  */
 #ifndef SWITCH_HLE_KERNEL_EVENT_H
 #define SWITCH_HLE_KERNEL_EVENT_H
@@ -33,6 +38,7 @@ typedef struct Kernel_Event {
   Event_Slot_State state;
   bool readable_open;
   bool writable_open;
+  uint32_t readable_handles; /* handles on the readable half; readable_open while any */
   Wait_Object signal;
 } Kernel_Event;
 
@@ -50,8 +56,13 @@ uint32_t event_pool_create(Event_Pool *pool);
 /* The event in `slot` if it is OPEN; NULL otherwise. */
 Kernel_Event *event_pool_get(Event_Pool *pool, uint32_t slot);
 
-/* One half's handle closed. Once both have, the slot is CLOSED. False if
- * the slot is not OPEN or that half was already closed. */
+/* One more handle on the readable half, opening it again if it was closed.
+ * False if the slot is not OPEN. */
+bool event_pool_add_readable(Event_Pool *pool, uint32_t slot);
+
+/* One handle on that half closed; the readable half closes with its last.
+ * Once both halves have, the slot is CLOSED. False if the slot is not OPEN
+ * or that half was already closed. */
 bool event_pool_release_half(Event_Pool *pool, uint32_t slot, bool readable);
 
 /* A CLOSED slot whose signal no thread waits on becomes FREE. False if

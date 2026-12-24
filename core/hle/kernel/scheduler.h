@@ -123,12 +123,22 @@ struct Scheduler;
 typedef void (*Scheduler_Wake_Handler)(struct Scheduler *sched, Guest_Thread *thread,
                                        void *userdata);
 
+/* Called before due deadlines are looked at: at the start of every round,
+ * and before a slice decides that nothing can run or skips idle time. This
+ * is where work finished outside the guest (GPU completions, DESIGN.md §13)
+ * signals its wait objects, so it wakes threads in that same round, wins
+ * over a timeout due at the same moment, and is never skipped past. May
+ * run more than once per round; no thread is current. */
+typedef void (*Scheduler_Round_Handler)(struct Scheduler *sched, void *userdata);
+
 typedef struct Scheduler_Config {
   const CPU_Backend *backend;
   uint64_t core_mask;            /* usable cores, bit n = core n (npdm min..max core) */
   bool deterministic;            /* ignore the host clock (no pacing) */
   Scheduler_Wake_Handler wake_handler; /* optional */
   void *wake_userdata;
+  Scheduler_Round_Handler round_handler; /* optional */
+  void *round_userdata;
 } Scheduler_Config;
 
 typedef struct Scheduler {

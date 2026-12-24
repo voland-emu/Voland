@@ -1,0 +1,1481 @@
+/**
+ * core/hle/services/nvdrv SVC-path test (docs/DESIGN.md §12 item 6, §13):
+ * every request goes in as bytes in the thread's TLS block and through
+ * hle_on_svc, and every answer is read back from guest memory.
+ *
+ * Messages are built the way libnx builds them (serviceDispatch with
+ * auto-selected buffers, sf/cmif.h), with literal offsets rather than
+ * ipc.h's constants. Request words, structure layouts and expected values
+ * are literals from libnx 846b36e and switchbrew, not from nvdrv's headers.
+ * White-box looks at the emulator are limited to counting what is held.
+ */
+#define CHECK_NAME "nvdrv_test"
+#include "check.h"
+
+#include "emulator.h"
+#include "gpu/completion.h"
+#include "hle/kernel/svc_sync.h"
+#include "ipc_fixtures.h"
+#include "loader_fixtures.h"
+
+#include <string.h>
+
+#define SVC_CREATE_THREAD 0x08u
+#define SVC_START_THREAD 0x09u
+#define SVC_CLOSE_HANDLE 0x16u
+#define SVC_RESET_SIGNAL 0x17u
+#define SVC_WAIT_SYNCHRONIZATION 0x18u
+#define SVC_CONNECT_TO_NAMED_PORT 0x1Fu
+#define SVC_SEND_SYNC_REQUEST 0x21u
+#define SVC_CREATE_EVENT 0x45u
+
+#define KERNEL_TIMED_OUT 0xEA01u
+#define KERNEL_OUT_OF_HANDLES 0xD201u
+#define KERNEL_INVALID_MEMORY_STATE 0xD401u
+#define CMIF_PRECONDITION 0x60Au
+#define CMIF_INVALID_REQUEST 0x3480Bu
+
+/* Driver errors (switchbrew). */
+enum {
+  NV_OK = 0,
+  NV_NOT_IMPLEMENTED = 1,
+  NV_NOT_SUPPORTED = 2,
+  NV_NOT_INITIALIZED = 3,
+  NV_BAD_PARAMETER = 4,
+  NV_TIMEOUT = 5,
+  NV_NO_MEMORY = 6,
+  NV_INVALID_STATE = 8,
+  NV_INVALID_ADDRESS = 9,
+  NV_INVALID_SIZE = 0xA,
+  NV_ALREADY_ALLOCATED = 0xD,
+  NV_BUSY = 0xE,
+  NV_NO_DEVICE = 0x30011,
+};
+
+/* Linux's _IOWR / _IOW / _IOR as libnx defines them. */
+#define IOWR(type, nr, size) (0xC0000000u | (uint32_t)(size) << 16 | (type) << 8 | (nr))
+#define IOW(type, nr, size) (0x40000000u | (uint32_t)(size) << 16 | (type) << 8 | (nr))
+#define IOR(type, nr, size) (0x80000000u | (uint32_t)(size) << 16 | (type) << 8 | (nr))
+
+#define FILL 0xAAu
+#define NEW_EVENT 0x10000000u
+#define UNMAPPED ((uint64_t)0x1000) /* never mapped */
+
+static Emulator emu;
+static Guest_Thread *g_thread; /* the caller of every SVC */
+static uint64_t g_scratch;     /* guest buffers: argument, inline, path, handles */
+static uint32_t g_nvdrv;       /* the session under test */
+
+#define ARG_GVA (g_scratch + 0x0000u)
+#define INLINE_GVA (g_scratch + 0x5000u)
+#define PATH_GVA (g_scratch + 0xA000u)
+#define MEMORY_GVA (g_scratch + 0x10000u) /* what nvmap objects point at */
+
+/* ------------------------------------------------------------------ */
+/* Harness.                                                             */
+/* ------------------------------------------------------------------ */
+
+static CPU_Register_File *regs(void) {
+  return emu.cpu_backend->get_register_file(g_thread->cpu_state);
+}
+
+static uint32_t svc(uint32_t id) {
+  emu.scheduler.current = g_thread;
+  hle_on_svc(g_thread->cpu_state, id, &emu.hle);
+  emu.scheduler.current = NULL;
+  return (uint32_t)regs()->x[0];
+}
+
+static void write_guest(uint64_t gva, const void *data, uint64_t size) {
+  CHECK_OK(vmm_write_block(emu.vmm, gva, data, size));
+}
+static void read_guest(uint64_t gva, void *out, uint64_t size) {
+  CHECK_OK(vmm_read_block(emu.vmm, gva, out, size));
+}
+
+static void load_program(void) {
+  static uint8_t text[0x1000];
+  for (size_t i = 0; i < sizeof(text); i += 4) memcpy(text + i, "\x00\x00\x00\x14", 4); /* b . */
+  Fixture_NRO_Params params;
+  memset(&params, 0, sizeof(params));
+  params.text = text;
+  params.text_size = sizeof(text);
+  Fixture_Buffer image;
+  fixture_build_nro(&params, &image);
+  const Byte_Source source = byte_source_from_memory(image.bytes, image.size);
+  CHECK_OK(emulator_load_nro(&emu, &source, 0));
+  fixture_buffer_free(&image);
+  g_thread = &emu.main_thread;
+  g_scratch = emu.process.main_thread_stack.base;
+}
+
+typedef struct Buffer {
+  uint64_t gva;
+  uint64_t size;
+} Buffer;
+
+typedef struct Message {
+  uint32_t command;
+  const void *data;
+  uint32_t data_size;
+  uint32_t handle_count;
+  uint32_t handles[2];
+  bool send_pid;
+  uint32_t plain_in; /* leading in buffers with no pointer twin (Open's path) */
+  uint32_t in_count, out_count;
+  Buffer in[2], out[2];
+  bool no_slack;    /* declare no more data than there is, unlike libnx */
+  bool as_pointers; /* auto buffers go through X/C instead of A/B */
+} Message;
+
+static void put32(uint8_t *buf, uint32_t *offset, uint32_t value) {
+  memcpy(buf + *offset, &value, 4);
+  *offset += 4;
+}
+
+static void put_map_descriptor(uint8_t *buf, uint32_t *offset, Buffer b) {
+  put32(buf, offset, (uint32_t)b.size);
+  put32(buf, offset, (uint32_t)b.gva);
+  put32(buf, offset, (uint32_t)((b.gva >> 36) & 0x7u) << 2 | (uint32_t)((b.size >> 32) & 0xFu) << 24 |
+                         (uint32_t)((b.gva >> 32) & 0xFu) << 28);
+}
+
+/* Returns SendSyncRequest's own result; *view is the response if it is 0. */
+static uint32_t send_message(uint32_t session, const Message *m, Fixture_Libnx_Response *view,
+                             uint8_t tls[FIXTURE_IPC_BUFFER_BYTES]) {
+  const Buffer none = {0, 0};
+  uint8_t buf[FIXTURE_IPC_BUFFER_BYTES];
+  memset(buf, FILL, sizeof(buf));
+  const uint32_t statics = m->in_count - m->plain_in;
+  const bool special = m->handle_count > 0 || m->send_pid;
+  uint32_t offset = 0;
+  /* 16 of alignment slack, the 16-byte header, the payload, a u16 size per
+   * out pointer. */
+  const uint32_t words =
+      m->no_slack ? (8u + 16u + m->data_size) / 4u /* the header is at 8, its data at 16 */
+                  : (16u + 16u + m->data_size + 2u * m->out_count + 3u) / 4u;
+  put32(buf, &offset, 4u | statics << 16 | m->in_count << 20 | m->out_count << 24);
+  put32(buf, &offset, words | (m->out_count ? 2u + m->out_count : 0u) << 10 |
+                          (special ? 0x80000000u : 0u));
+  if (special) {
+    put32(buf, &offset, (m->send_pid ? 1u : 0u) | m->handle_count << 1);
+    if (m->send_pid) offset += 8;
+    for (uint32_t i = 0; i < m->handle_count; i++) put32(buf, &offset, m->handles[i]);
+  }
+  for (uint32_t i = m->plain_in; i < m->in_count; i++) {
+    const Buffer b = m->as_pointers ? m->in[i] : none;
+    put32(buf, &offset, (uint32_t)((b.gva >> 36) & 0x3Fu) << 6 |
+                            (uint32_t)((b.gva >> 32) & 0xFu) << 12 | (uint32_t)b.size << 16);
+    put32(buf, &offset, (uint32_t)b.gva);
+  }
+  for (uint32_t i = 0; i < m->in_count; i++) {
+    put_map_descriptor(buf, &offset, m->as_pointers && i >= m->plain_in ? none : m->in[i]);
+  }
+  for (uint32_t i = 0; i < m->out_count; i++) {
+    put_map_descriptor(buf, &offset, m->as_pointers ? none : m->out[i]);
+  }
+  const uint32_t data_start = offset;
+  offset = (offset + 15u) & ~15u;
+  put32(buf, &offset, 0x49434653u); /* "SFCI" */
+  put32(buf, &offset, 0);
+  put32(buf, &offset, m->command);
+  put32(buf, &offset, 0);
+  if (m->data_size) memcpy(buf + offset, m->data, m->data_size);
+  offset = data_start + words * 4u;
+  for (uint32_t i = 0; i < m->out_count; i++) {
+    const Buffer b = m->as_pointers ? m->out[i] : none;
+    put32(buf, &offset, (uint32_t)b.gva);
+    put32(buf, &offset, (uint32_t)((b.gva >> 32) & 0xFFFFu) | (uint32_t)b.size << 16);
+  }
+  CHECK(offset <= sizeof(buf));
+
+  write_guest(g_thread->tls_gva, buf, sizeof(buf));
+  regs()->x[0] = session;
+  const uint32_t result = svc(SVC_SEND_SYNC_REQUEST);
+  if (result != 0) return result;
+  read_guest(g_thread->tls_gva, tls, FIXTURE_IPC_BUFFER_BYTES);
+  CHECK(fixture_libnx_read_response(tls, view));
+  return 0;
+}
+
+/* The CMIF Result; the first `out_words` payload words go to `out`. */
+static uint32_t command(const Message *m, uint32_t *out, uint32_t out_words,
+                        Fixture_Libnx_Response *view) {
+  uint8_t tls[FIXTURE_IPC_BUFFER_BYTES];
+  CHECK(send_message(g_nvdrv, m, view, tls) == 0);
+  if (view->result == 0 && out_words) memcpy(out, tls + view->data_offset, out_words * 4u);
+  return view->result;
+}
+
+/* A command that answers with a driver error alone. */
+static uint32_t nv_command(const Message *m) {
+  Fixture_Libnx_Response view;
+  uint32_t error = 0xFFFFFFFFu;
+  CHECK(command(m, &error, 1, &view) == 0);
+  return error;
+}
+
+static uint32_t close_handle(uint32_t handle) {
+  regs()->x[0] = handle;
+  return svc(SVC_CLOSE_HANDLE);
+}
+
+static uint32_t get_service(const char *name) {
+  write_guest(PATH_GVA, "sm:", 4);
+  regs()->x[1] = PATH_GVA;
+  CHECK(svc(SVC_CONNECT_TO_NAMED_PORT) == 0);
+  const uint32_t sm = (uint32_t)regs()->x[1];
+  uint8_t padded[8] = {0};
+  memcpy(padded, name, strlen(name));
+  const Message m = {.command = 1, .data = padded, .data_size = 8};
+  Fixture_Libnx_Response view;
+  uint8_t tls[FIXTURE_IPC_BUFFER_BYTES];
+  CHECK(send_message(sm, &m, &view, tls) == 0);
+  CHECK(view.result == 0 && view.num_move_handles == 1);
+  CHECK(close_handle(sm) == 0);
+  return view.move_handles[0];
+}
+
+static uint32_t new_event_handle(void) {
+  CHECK(svc(SVC_CREATE_EVENT) == 0);
+  CHECK(close_handle((uint32_t)regs()->x[1]) == 0);
+  return (uint32_t)regs()->x[2];
+}
+
+/* nvInitialize's third command. Any handle stands in for the transfer
+ * memory (nvdrv.h). */
+static uint32_t initialize(uint32_t transfer_memory) {
+  const uint32_t size = 0x800000;
+  const Message m = {.command = 3, .data = &size, .data_size = 4, .handle_count = 2,
+                     .handles = {0xFFFF8001u, transfer_memory}};
+  return nv_command(&m);
+}
+
+static uint32_t open_path(const void *path, uint32_t size, uint32_t *out_error) {
+  write_guest(PATH_GVA, path, size);
+  const Message m = {.command = 0, .plain_in = 1, .in_count = 1, .in = {{PATH_GVA, size}}};
+  Fixture_Libnx_Response view;
+  uint32_t out[2] = {0, 0};
+  CHECK(command(&m, out, 2, &view) == 0);
+  *out_error = out[1];
+  return out[0];
+}
+
+static uint32_t open_device(const char *path) {
+  uint32_t error = 0;
+  const uint32_t file = open_path(path, (uint32_t)strlen(path), &error);
+  CHECK(error == NV_OK && file != 0);
+  return file;
+}
+
+static uint32_t close_file(uint32_t file) {
+  const Message m = {.command = 2, .data = &file, .data_size = 4};
+  return nv_command(&m);
+}
+
+static uint32_t g_ioctl_result; /* the CMIF Result of the last ioctl */
+
+/* nvIoctl / nvIoctl2 / nvIoctl3 (`command_id` 1, 11, 12). */
+static uint32_t ioctl_ex(uint32_t command_id, uint32_t file, uint32_t request, void *arg,
+                         Buffer extra, bool as_pointers) {
+  const uint32_t size = (request >> 16) & 0x3FFFu;
+  const uint32_t data[2] = {file, request};
+  const Buffer whole = {ARG_GVA, size};
+  Message m = {.command = command_id, .data = data, .data_size = 8, .in_count = 1, .out_count = 1,
+               .as_pointers = as_pointers};
+  if (request & 0x40000000u) m.in[0] = whole;
+  if (request & 0x80000000u) m.out[0] = whole;
+  if (command_id == 11) m.in[m.in_count++] = extra;
+  if (command_id == 12) m.out[m.out_count++] = extra;
+  if (size) write_guest(ARG_GVA, arg, size);
+  Fixture_Libnx_Response view;
+  uint32_t error = 0xFFFFFFFFu;
+  g_ioctl_result = command(&m, &error, 1, &view);
+  if (size) read_guest(ARG_GVA, arg, size);
+  return error;
+}
+
+static uint32_t nv_ioctl(uint32_t file, uint32_t request, void *arg) {
+  const Buffer none = {0, 0};
+  const uint32_t error = ioctl_ex(1, file, request, arg, none, false);
+  CHECK(g_ioctl_result == 0);
+  return error;
+}
+
+static uint32_t query_event(uint32_t file, uint32_t event_id, uint32_t *out_handle) {
+  const uint32_t data[2] = {file, event_id};
+  const Message m = {.command = 4, .data = data, .data_size = 8};
+  Fixture_Libnx_Response view;
+  uint32_t error = 0xFFFFFFFFu;
+  CHECK(command(&m, &error, 1, &view) == 0);
+  CHECK(view.num_copy_handles == (error == NV_OK ? 1u : 0u));
+  if (error == NV_OK) *out_handle = view.copy_handles[0];
+  return error;
+}
+
+static uint32_t wait_handle(uint32_t handle, uint64_t timeout_ns) {
+  const uint64_t list = g_scratch + 0xB000u;
+  write_guest(list, &handle, 4);
+  regs()->x[1] = list;
+  regs()->x[2] = 1;
+  regs()->x[3] = timeout_ns;
+  return svc(SVC_WAIT_SYNCHRONIZATION);
+}
+
+static bool signaled(uint32_t handle) {
+  const uint32_t result = wait_handle(handle, 0);
+  CHECK(result == 0 || result == KERNEL_TIMED_OUT);
+  return result == 0;
+}
+
+/* One scheduler round: what completes is seen by the guest. */
+static void round_(void) { scheduler_tick(&emu.scheduler); }
+
+static uint32_t events_in_use(void) {
+  svc_sync_sweep_events(&emu.hle);
+  uint32_t count = 0;
+  for (uint32_t i = 0; i < EVENT_POOL_CAPACITY; i++) {
+    count += emu.hle.events.slots[i].state != EVENT_SLOT_FREE ? 1u : 0u;
+  }
+  return count;
+}
+
+/* A fresh program with an initialized nvdrv session. */
+static void restart(void) {
+  emulator_unload_program(&emu);
+  load_program();
+  g_nvdrv = get_service("nvdrv");
+  const uint32_t handle = new_event_handle();
+  CHECK(initialize(handle) == NV_OK);
+  CHECK(close_handle(handle) == 0);
+  CHECK(events_in_use() == 0);
+}
+
+/* ------------------------------------------------------------------ */
+/* The service.                                                         */
+/* ------------------------------------------------------------------ */
+
+#define NVMAP_CREATE IOWR(0x01, 0x01, 8)
+
+static void test_names_and_initialize(void) {
+  load_program();
+  uint32_t sessions[4];
+  const char *names[4] = {"nvdrv", "nvdrv:a", "nvdrv:s", "nvdrv:t"};
+  for (int i = 0; i < 4; i++) sessions[i] = get_service(names[i]);
+
+  /* Nothing works before Initialize, whatever the arguments. */
+  g_nvdrv = sessions[0];
+  uint32_t error = 0;
+  CHECK(open_path("/dev/nvmap", 10, &error) == 0 && error == NV_NOT_INITIALIZED);
+  uint32_t create[2] = {0x1000, 0};
+  CHECK(nv_ioctl(1, NVMAP_CREATE, create) == NV_NOT_INITIALIZED);
+  CHECK(close_file(1) == NV_NOT_INITIALIZED);
+  uint32_t handle = 0;
+  CHECK(query_event(1, 0, &handle) == NV_NOT_INITIALIZED);
+  CHECK(initialize(0) == NV_BAD_PARAMETER);
+  CHECK(open_path("/dev/nvmap", 10, &error) == 0 && error == NV_NOT_INITIALIZED);
+  const uint32_t size = 0x1000;
+  const Message no_handles = {.command = 3, .data = &size, .data_size = 4};
+  Fixture_Libnx_Response view;
+  CHECK(command(&no_handles, NULL, 0, &view) == CMIF_INVALID_REQUEST);
+
+  /* The four names share one state. */
+  const uint32_t event = new_event_handle();
+  CHECK(initialize(event) == NV_OK);
+  g_nvdrv = sessions[3];
+  CHECK(open_device("/dev/nvmap") == 1);
+  g_nvdrv = sessions[1];
+  CHECK(nv_ioctl(1, NVMAP_CREATE, create) == NV_OK && create[1] == 1);
+
+  /* The rest of nvInitialize, and what the SDK sends after it. */
+  const uint64_t aruid = 0;
+  const Message set_aruid = {.command = 8, .data = &aruid, .data_size = 8, .send_pid = true};
+  CHECK(nv_command(&set_aruid) == NV_OK);
+  const Message without_check = {.command = 7, .data = &aruid, .data_size = 8};
+  CHECK(nv_command(&without_check) == NV_OK);
+  const uint64_t one = 1;
+  const Message margin = {.command = 13, .data = &one, .data_size = 8};
+  CHECK(command(&margin, NULL, 0, &view) == 0);
+  /* Unimplemented commands say so. */
+  for (uint32_t id = 5; id <= 10; id++) {
+    if (id == 7 || id == 8) continue;
+    const Message m = {.command = id, .data = &one, .data_size = 8};
+    CHECK(command(&m, NULL, 0, &view) == 0x4201u);
+  }
+
+  /* CloneCurrentObjectEx, as nvInitialize uses it. */
+  uint8_t buf[FIXTURE_IPC_BUFFER_BYTES];
+  fixture_ipc_load(buf, &k_fixture_control);
+  const uint32_t words = 9, clone_ex = 4, tag = 0;
+  memcpy(buf + 4, &words, 4);
+  memcpy(buf + FIXTURE_CONTROL_COMMAND_OFFSET, &clone_ex, 4);
+  memcpy(buf + FIXTURE_CONTROL_ARGUMENT_OFFSET, &tag, 4);
+  write_guest(g_thread->tls_gva, buf, sizeof(buf));
+  regs()->x[0] = sessions[0];
+  CHECK(svc(SVC_SEND_SYNC_REQUEST) == 0);
+  read_guest(g_thread->tls_gva, buf, sizeof(buf));
+  CHECK(fixture_libnx_read_response(buf, &view) && view.num_move_handles == 1);
+  g_nvdrv = view.move_handles[0];
+  uint32_t param[3] = {1, 1, 0};
+  CHECK(nv_ioctl(1, IOWR(0x01, 0x09, 12), param) == NV_OK && param[2] == 0x1000);
+}
+
+static void test_files(void) {
+  restart();
+  uint32_t error = 0;
+  CHECK(open_path("/dev/nvhost-nvdec", 17, &error) == 0 && error == NV_NO_DEVICE);
+  CHECK(open_path("/dev/nvma", 9, &error) == 0 && error == NV_NO_DEVICE);
+  char longest[65];
+  memset(longest, 'x', sizeof(longest));
+  CHECK(open_path(longest, 64, &error) == 0 && error == NV_NO_DEVICE);
+  CHECK(open_path(longest, 65, &error) == 0 && error == NV_NO_DEVICE);
+  /* With a terminator, as some clients send it. */
+  CHECK(open_path("/dev/nvmap", 11, &error) == 1 && error == NV_OK);
+  const Message no_buffer = {.command = 0};
+  Fixture_Libnx_Response view;
+  CHECK(command(&no_buffer, NULL, 0, &view) == CMIF_INVALID_REQUEST);
+  const Message bad_buffer = {.command = 0, .plain_in = 1, .in_count = 1, .in = {{UNMAPPED, 10}}};
+  CHECK(command(&bad_buffer, NULL, 0, &view) == KERNEL_INVALID_MEMORY_STATE);
+
+  for (uint32_t file = 2; file <= 64; file++) CHECK(open_device("/dev/nvmap") == file);
+  CHECK(open_path("/dev/nvmap", 10, &error) == 0 && error == NV_NO_MEMORY);
+  CHECK(close_file(7) == NV_OK && close_file(7) == NV_BAD_PARAMETER);
+  CHECK(close_file(0) == NV_BAD_PARAMETER && close_file(65) == NV_BAD_PARAMETER);
+  uint32_t create[2] = {0x1000, 0};
+  CHECK(nv_ioctl(7, NVMAP_CREATE, create) == NV_BAD_PARAMETER);
+  CHECK(open_device("/dev/nvmap") == 7); /* lowest free */
+  uint32_t handle = 0;
+  CHECK(query_event(7, 0, &handle) == NV_BAD_PARAMETER); /* nvmap has no events */
+  CHECK(query_event(65, 0, &handle) == NV_BAD_PARAMETER);
+}
+
+static void test_ioctl_plumbing(void) {
+  restart();
+  const Buffer none = {0, 0};
+  const uint32_t file = open_device("/dev/nvmap");
+  uint32_t args[16] = {0x1000, 0xFFFFFFFFu};
+  /* Unknown, and known only on another device. */
+  CHECK(nv_ioctl(file, IOWR(0x01, 0x7F, 8), args) == NV_NOT_IMPLEMENTED);
+  CHECK(nv_ioctl(file, IOWR(0x00, 0x14, 8), args) == NV_NOT_IMPLEMENTED);
+  CHECK(args[0] == 0x1000 && args[1] == 0xFFFFFFFFu);
+  /* Too small, exact, and larger than needed. */
+  CHECK(nv_ioctl(file, IOWR(0x01, 0x01, 4), args) == NV_INVALID_SIZE);
+  CHECK(nv_ioctl(file, IOWR(0x01, 0x01, 8), args) == NV_OK && args[1] == 1);
+  args[15] = 0x1234;
+  CHECK(nv_ioctl(file, IOWR(0x01, 0x01, 64), args) == NV_OK && args[1] == 2 && args[15] == 0x1234);
+  static uint8_t largest[0x3FFF];
+  largest[0] = 1;
+  largest[0x3FFE] = 0x77;
+  CHECK(nv_ioctl(file, IOWR(0x01, 0x01, 0x3FFF), largest) == NV_OK);
+  CHECK(largest[4] == 3 && largest[0x3FFE] == 0x77);
+
+  /* The direction decides the copies: in only leaves the guest's argument
+   * alone, out only hides what it held. */
+  uint32_t in_only[2] = {0x1000, 0x5555};
+  CHECK(nv_ioctl(file, IOW(0x01, 0x01, 8), in_only) == NV_OK && in_only[1] == 0x5555);
+  uint32_t out_only[2] = {0x1000, 0};
+  CHECK(nv_ioctl(file, IOR(0x01, 0x01, 8), out_only) == NV_BAD_PARAMETER && out_only[0] == 0);
+
+  /* Pointer descriptors. */
+  uint32_t pointers[2] = {0x1000, 0};
+  CHECK(ioctl_ex(1, file, NVMAP_CREATE, pointers, none, true) == NV_OK);
+  CHECK(g_ioctl_result == 0 && pointers[1] == 5);
+
+  /* Buffers the driver cannot use fail the command itself. */
+  const uint32_t data[2] = {file, NVMAP_CREATE};
+  Message m = {.command = 1, .data = data, .data_size = 8, .in_count = 1, .out_count = 1,
+               .in = {{UNMAPPED, 8}}, .out = {{ARG_GVA, 8}}};
+  Fixture_Libnx_Response view;
+  CHECK(command(&m, NULL, 0, &view) == KERNEL_INVALID_MEMORY_STATE);
+  m.in[0] = (Buffer){ARG_GVA, 4}; /* shorter than the request word says */
+  CHECK(command(&m, NULL, 0, &view) == CMIF_PRECONDITION);
+  m.in[0] = (Buffer){ARG_GVA, 8};
+  m.out[0] = (Buffer){UNMAPPED, 8};
+  CHECK(command(&m, NULL, 0, &view) == KERNEL_INVALID_MEMORY_STATE);
+  const Message short_data = {.command = 1, .data = data, .data_size = 4, .no_slack = true};
+  CHECK(command(&short_data, NULL, 0, &view) == CMIF_INVALID_REQUEST);
+}
+
+/* ------------------------------------------------------------------ */
+/* nvmap.                                                               */
+/* ------------------------------------------------------------------ */
+
+typedef struct Alloc_Args {
+  uint32_t handle, heap_mask, flags, align;
+  uint8_t kind, pad[7];
+  uint64_t address;
+} Alloc_Args;
+typedef struct Free_Args {
+  uint32_t handle, pad;
+  uint64_t address;
+  uint32_t size, flags;
+} Free_Args;
+#define NVMAP_ALLOC IOWR(0x01, 0x04, 32)
+#define NVMAP_FREE IOWR(0x01, 0x05, 24)
+#define NVMAP_PARAM IOWR(0x01, 0x09, 12)
+
+static uint32_t create_object(uint32_t file, uint32_t size, uint32_t align, uint8_t kind) {
+  uint32_t create[2] = {size, 0};
+  CHECK(nv_ioctl(file, NVMAP_CREATE, create) == NV_OK);
+  Alloc_Args alloc = {.handle = create[1], .flags = 1, .align = align, .kind = kind,
+                      .address = MEMORY_GVA};
+  CHECK(nv_ioctl(file, NVMAP_ALLOC, &alloc) == NV_OK);
+  return create[1];
+}
+
+static uint32_t nvmap_param(uint32_t file, uint32_t handle, uint32_t param, uint32_t *out) {
+  uint32_t args[3] = {handle, param, 0};
+  const uint32_t error = nv_ioctl(file, NVMAP_PARAM, args);
+  *out = args[2];
+  return error;
+}
+
+static void test_nvmap(void) {
+  restart();
+  const uint32_t file = open_device("/dev/nvmap");
+  uint32_t create[2] = {0, 0};
+  CHECK(nv_ioctl(file, NVMAP_CREATE, create) == NV_BAD_PARAMETER);
+  create[0] = 0x2345;
+  CHECK(nv_ioctl(file, NVMAP_CREATE, create) == NV_OK && create[1] == 1);
+
+  /* nvMapCreate: ALLOC with the caller's memory, then GET_ID. */
+  Alloc_Args alloc = {.handle = 1, .flags = 3, .align = 0x20, .kind = 0xFE, .address = MEMORY_GVA};
+  Alloc_Args bad = alloc;
+  bad.handle = 2;
+  CHECK(nv_ioctl(file, NVMAP_ALLOC, &bad) == NV_BAD_PARAMETER);
+  bad = alloc;
+  bad.align = 0x3000;
+  CHECK(nv_ioctl(file, NVMAP_ALLOC, &bad) == NV_BAD_PARAMETER);
+  bad = alloc;
+  bad.address += 8;
+  CHECK(nv_ioctl(file, NVMAP_ALLOC, &bad) == NV_BAD_PARAMETER);
+  bad.address = 0;
+  CHECK(nv_ioctl(file, NVMAP_ALLOC, &bad) == NV_BAD_PARAMETER);
+  CHECK(nv_ioctl(file, NVMAP_ALLOC, &alloc) == NV_OK && alloc.align == 0x1000);
+  CHECK(nv_ioctl(file, NVMAP_ALLOC, &alloc) == NV_ALREADY_ALLOCATED);
+  uint32_t get_id[2] = {0, 1};
+  CHECK(nv_ioctl(file, IOWR(0x01, 0x0E, 8), get_id) == NV_OK && get_id[0] == 1);
+  get_id[1] = 9;
+  CHECK(nv_ioctl(file, IOWR(0x01, 0x0E, 8), get_id) == NV_BAD_PARAMETER);
+  CHECK(get_id[0] == 0xFFFFFFFFu); /* copied back though it failed */
+
+  uint32_t value = 0;
+  CHECK(nvmap_param(file, 1, 1, &value) == NV_OK && value == 0x2345);
+  CHECK(nvmap_param(file, 1, 2, &value) == NV_OK && value == 0x1000);
+  CHECK(nvmap_param(file, 1, 3, &value) == NV_BAD_PARAMETER);
+  CHECK(nvmap_param(file, 1, 4, &value) == NV_OK && value == 0x40000000u);
+  CHECK(nvmap_param(file, 1, 5, &value) == NV_OK && value == 0xFE);
+  CHECK(nvmap_param(file, 1, 6, &value) == NV_BAD_PARAMETER);
+  CHECK(nvmap_param(file, 0, 1, &value) == NV_BAD_PARAMETER);
+  CHECK(nvmap_param(file, 4097, 1, &value) == NV_BAD_PARAMETER);
+
+  /* A second reference; the memory comes back with the last. */
+  uint32_t from_id[2] = {1, 0};
+  CHECK(nv_ioctl(file, IOWR(0x01, 0x03, 8), from_id) == NV_OK && from_id[1] == 1);
+  from_id[0] = 2;
+  CHECK(nv_ioctl(file, IOWR(0x01, 0x03, 8), from_id) == NV_BAD_PARAMETER);
+  Free_Args release = {.handle = 1, .address = 0x5555};
+  CHECK(nv_ioctl(file, NVMAP_FREE, &release) == NV_OK);
+  CHECK(release.address == 0 && release.size == 0x2345 && release.flags == 1);
+  CHECK(nv_ioctl(file, NVMAP_FREE, &release) == NV_OK && release.address == MEMORY_GVA);
+  CHECK(nv_ioctl(file, NVMAP_FREE, &release) == NV_BAD_PARAMETER);
+
+  /* What hardware refuses. */
+  static const uint32_t refused[] = {0x02, 0x06, 0x07, 0x08, 0x0A, 0x0B, 0x0C, 0x0D, 0x0F, 0x10, 0x11};
+  for (uint32_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
+    CHECK(nv_ioctl(file, 0x100u | refused[i], NULL) == NV_NOT_SUPPORTED);
+  }
+
+  /* Objects outlive the file; 4096 of them fit. */
+  create[0] = 0x1000;
+  for (uint32_t i = 1; i <= 4096; i++) {
+    CHECK(nv_ioctl(file, NVMAP_CREATE, create) == NV_OK && create[1] == i);
+  }
+  CHECK(nv_ioctl(file, NVMAP_CREATE, create) == NV_NO_MEMORY);
+  CHECK(close_file(file) == NV_OK);
+  CHECK(nvmap_param(open_device("/dev/nvmap"), 4096, 1, &value) == NV_OK && value == 0x1000);
+}
+
+/* ------------------------------------------------------------------ */
+/* nvhost-ctrl.                                                         */
+/* ------------------------------------------------------------------ */
+
+typedef struct Wait_Args {
+  uint32_t id, threshold;
+  int32_t timeout;
+  uint32_t value;
+} Wait_Args;
+#define SYNCPT_READ IOWR(0x00, 0x14, 8)
+#define SYNCPT_INCR IOWR(0x00, 0x15, 4)
+#define SYNCPT_WAIT IOWR(0x00, 0x16, 12)
+#define SYNCPT_WAITEX IOWR(0x00, 0x19, 16)
+#define SYNCPT_READ_MAX IOWR(0x00, 0x1A, 8)
+#define CLEAR_EVENT_WAIT IOWR(0x00, 0x1C, 4)
+#define WAIT_EVENT IOWR(0x00, 0x1D, 16)
+#define WAIT_EVENT_EX IOWR(0x00, 0x1E, 16)
+#define ALLOC_EVENT IOWR(0x00, 0x1F, 4)
+#define FREE_EVENT IOWR(0x00, 0x20, 4)
+
+static uint32_t ioctl_u32(uint32_t file, uint32_t request, uint32_t value) {
+  return nv_ioctl(file, request, &value);
+}
+
+static uint32_t syncpoint(uint32_t file, uint32_t request, uint32_t id) {
+  uint32_t args[2] = {id, 0};
+  CHECK(nv_ioctl(file, request, args) == NV_OK);
+  return args[1];
+}
+
+static uint32_t wait_event(uint32_t file, uint32_t request, Wait_Args *args, uint32_t id,
+                           uint32_t threshold, int32_t timeout, uint32_t value) {
+  *args = (Wait_Args){id, threshold, timeout, value};
+  return nv_ioctl(file, request, args);
+}
+
+static void test_ctrl_syncpoints(void) {
+  restart();
+  const uint32_t ctrl = open_device("/dev/nvhost-ctrl");
+  CHECK(syncpoint(ctrl, SYNCPT_READ, 20) == 0);
+  CHECK(ioctl_u32(ctrl, SYNCPT_INCR, 20) == NV_OK);
+  CHECK(ioctl_u32(ctrl, 0x40040015u, 20) == NV_OK); /* switchbrew's request word */
+  CHECK(syncpoint(ctrl, SYNCPT_READ, 20) == 2 && syncpoint(ctrl, SYNCPT_READ_MAX, 20) == 2);
+  uint32_t bad[2] = {192, 0};
+  CHECK(nv_ioctl(ctrl, SYNCPT_READ, bad) == NV_BAD_PARAMETER);
+  CHECK(nv_ioctl(ctrl, SYNCPT_READ_MAX, bad) == NV_BAD_PARAMETER);
+  CHECK(ioctl_u32(ctrl, SYNCPT_INCR, 192) == NV_BAD_PARAMETER);
+
+  /* The blocking waits: reached, or a timeout at once. */
+  Wait_Args w;
+  CHECK(wait_event(ctrl, SYNCPT_WAIT, &w, 20, 2, -1, 0) == NV_OK);
+  CHECK(wait_event(ctrl, SYNCPT_WAIT, &w, 20, 3, -1, 0) == NV_TIMEOUT);
+  CHECK(wait_event(ctrl, SYNCPT_WAITEX, &w, 20, 1, -1, 0) == NV_OK && w.value == 2);
+  CHECK(wait_event(ctrl, SYNCPT_WAITEX, &w, 20, 3, 500, 0) == NV_TIMEOUT && w.value == 2);
+  CHECK(wait_event(ctrl, SYNCPT_WAITEX, &w, 192, 3, 500, 7) == NV_BAD_PARAMETER);
+  CHECK(wait_event(ctrl, SYNCPT_WAIT, &w, 192, 3, 500, 0) == NV_BAD_PARAMETER);
+  CHECK(g_thread->run_state == THREAD_RUNNABLE);
+
+  static uint8_t config[0x183];
+  CHECK(nv_ioctl(ctrl, IOWR(0x00, 0x1B, 0x183), config) == NV_NOT_SUPPORTED);
+}
+
+/* libnx's nvFenceWait: ALLOC_EVENT, QueryEvent, WAIT_EVENT_EX. */
+static void test_ctrl_wait_event_ex(void) {
+  restart();
+  const uint32_t ctrl = open_device("/dev/nvhost-ctrl");
+  uint32_t handle = 0;
+  Wait_Args w;
+  CHECK(query_event(ctrl, NEW_EVENT | 5, &handle) == NV_BAD_PARAMETER);
+  CHECK(wait_event(ctrl, WAIT_EVENT_EX, &w, 20, 1, -1, 5) == NV_BAD_PARAMETER);
+  CHECK(ioctl_u32(ctrl, ALLOC_EVENT, 5) == NV_OK);
+  CHECK(ioctl_u32(ctrl, ALLOC_EVENT, 5) == NV_BUSY);
+  CHECK(ioctl_u32(ctrl, ALLOC_EVENT, 64) == NV_BAD_PARAMETER);
+  CHECK(query_event(ctrl, NEW_EVENT | 64, &handle) == NV_BAD_PARAMETER);
+  CHECK(query_event(ctrl, NEW_EVENT | 5, &handle) == NV_OK && !signaled(handle));
+
+  /* Reached: success, the value, and the slot stays idle. */
+  CHECK(wait_event(ctrl, WAIT_EVENT_EX, &w, 20, 0, -1, 5) == NV_OK && w.value == 0);
+  /* A poll arms nothing. */
+  CHECK(wait_event(ctrl, WAIT_EVENT_EX, &w, 20, 1, 0, 5) == NV_TIMEOUT && w.value == 0);
+  /* Not reached: armed, and busy until it is over. */
+  CHECK(wait_event(ctrl, WAIT_EVENT_EX, &w, 20, 2, -1, 5) == NV_TIMEOUT);
+  CHECK(w.value == (5u | 20u << 4));
+  CHECK(wait_event(ctrl, WAIT_EVENT_EX, &w, 20, 2, -1, 5) == NV_BUSY);
+  CHECK(ioctl_u32(ctrl, FREE_EVENT, 5) == NV_BUSY);
+  for (int i = 0; i < 3; i++) CHECK(ioctl_u32(ctrl, SYNCPT_INCR, 21) == NV_OK);
+  CHECK(!signaled(handle)); /* another syncpoint, though past the threshold */
+  CHECK(ioctl_u32(ctrl, SYNCPT_INCR, 20) == NV_OK);
+  CHECK(!signaled(handle));
+  CHECK(ioctl_u32(ctrl, SYNCPT_INCR, 20) == NV_OK);
+  CHECK(signaled(handle));
+
+  /* Arming again drops the old signal. */
+  CHECK(wait_event(ctrl, WAIT_EVENT_EX, &w, 20, 3, -1, 5) == NV_TIMEOUT);
+  CHECK(!signaled(handle));
+  /* Giving up: libnx passes the new-style id. Later work signals nothing. */
+  CHECK(ioctl_u32(ctrl, CLEAR_EVENT_WAIT, NEW_EVENT | 5) == NV_OK);
+  CHECK(ioctl_u32(ctrl, SYNCPT_INCR, 20) == NV_OK && !signaled(handle));
+  /* Clearing also drops a signal that came just before. */
+  CHECK(wait_event(ctrl, WAIT_EVENT_EX, &w, 20, 4, -1, 5) == NV_TIMEOUT);
+  CHECK(ioctl_u32(ctrl, SYNCPT_INCR, 20) == NV_OK && signaled(handle));
+  CHECK(ioctl_u32(ctrl, CLEAR_EVENT_WAIT, 5) == NV_OK && !signaled(handle));
+  CHECK(ioctl_u32(ctrl, CLEAR_EVENT_WAIT, 6) == NV_BAD_PARAMETER);
+  CHECK(ioctl_u32(ctrl, CLEAR_EVENT_WAIT, 64) == NV_BAD_PARAMETER);
+
+  /* Freed: the handle stays valid and silent, then the slot is reusable. */
+  CHECK(events_in_use() == 1);
+  CHECK(ioctl_u32(ctrl, FREE_EVENT, 5) == NV_OK);
+  CHECK(ioctl_u32(ctrl, FREE_EVENT, 5) == NV_BAD_PARAMETER);
+  CHECK(ioctl_u32(ctrl, FREE_EVENT, 64) == NV_BAD_PARAMETER);
+  CHECK(!signaled(handle) && events_in_use() == 1);
+  CHECK(close_handle(handle) == 0 && events_in_use() == 0);
+  CHECK(ioctl_u32(ctrl, ALLOC_EVENT, 5) == NV_OK);
+  uint32_t other = 0;
+  CHECK(query_event(ctrl, NEW_EVENT | 5, &handle) == NV_OK);
+  CHECK(query_event(ctrl, 5, &other) == NV_OK && other != handle); /* old-style id */
+  CHECK(close_handle(handle) == 0 && !signaled(other) && close_handle(other) == 0);
+  for (int i = 0; i < 1000; i++) { /* more than there are event slots */
+    CHECK(query_event(ctrl, NEW_EVENT | 5, &handle) == NV_OK && close_handle(handle) == 0);
+  }
+  CHECK(events_in_use() == 1);
+}
+
+static void test_ctrl_wait_event(void) {
+  restart();
+  const uint32_t ctrl = open_device("/dev/nvhost-ctrl");
+  Wait_Args w;
+  uint32_t handle = 0;
+  CHECK(wait_event(ctrl, WAIT_EVENT, &w, 192, 1, -1, 0) == NV_BAD_PARAMETER);
+  CHECK(wait_event(ctrl, WAIT_EVENT, &w, 30, 0, -1, 0) == NV_OK && w.value == 0);
+  CHECK(wait_event(ctrl, WAIT_EVENT, &w, 30, 1, 0, 0) == NV_TIMEOUT && w.value == 0);
+  CHECK(events_in_use() == 0);
+  /* The driver picks a slot and names it in the id. */
+  CHECK(ioctl_u32(ctrl, ALLOC_EVENT, 1) == NV_OK);
+  CHECK(wait_event(ctrl, WAIT_EVENT, &w, 30, 1, -1, 0) == NV_TIMEOUT);
+  CHECK(w.value == (NEW_EVENT | 30u << 16 | 1u)); /* the idle one first */
+  CHECK(query_event(ctrl, w.value, &handle) == NV_OK);
+  for (uint32_t i = 0; i < 63; i++) {
+    CHECK(wait_event(ctrl, WAIT_EVENT, &w, 31, i + 1u, -1, 0) == NV_TIMEOUT);
+    CHECK((w.value & 0xFFFFu) == (i == 0 ? 0u : i + 1u));
+  }
+  CHECK(wait_event(ctrl, WAIT_EVENT, &w, 31, 9, -1, 0) == NV_NO_MEMORY);
+  CHECK(ioctl_u32(ctrl, SYNCPT_INCR, 30) == NV_OK && signaled(handle));
+
+  /* FREE_EVENT_BATCH: frees what it can, reports the first problem. */
+  uint64_t mask = 1u << 1 | 1u << 2; /* idle, armed */
+  CHECK(nv_ioctl(ctrl, IOWR(0x00, 0x21, 8), &mask) == NV_BUSY);
+  CHECK(ioctl_u32(ctrl, FREE_EVENT, 1) == NV_BAD_PARAMETER); /* it was freed */
+  mask = (uint64_t)1 << 63;
+  CHECK(ioctl_u32(ctrl, CLEAR_EVENT_WAIT, 63) == NV_OK);
+  CHECK(nv_ioctl(ctrl, IOWR(0x00, 0x21, 8), &mask) == NV_OK);
+  CHECK(nv_ioctl(ctrl, IOWR(0x00, 0x21, 8), &mask) == NV_BAD_PARAMETER);
+
+  /* Slots go with the last nvhost-ctrl file. */
+  const uint32_t second = open_device("/dev/nvhost-ctrl");
+  CHECK(close_file(ctrl) == NV_OK && events_in_use() == 63); /* 62 slots, 1 guest handle */
+  CHECK(close_file(second) == NV_OK && events_in_use() == 1);
+  CHECK(close_handle(handle) == 0 && events_in_use() == 0);
+
+  /* No kernel event left. */
+  const uint32_t third = open_device("/dev/nvhost-ctrl");
+  while (event_pool_create(&emu.hle.events) != EVENT_NO_SLOT) {
+  }
+  CHECK(ioctl_u32(third, ALLOC_EVENT, 0) == NV_NO_MEMORY);
+  CHECK(wait_event(third, WAIT_EVENT, &w, 31, 9, -1, 0) == NV_NO_MEMORY);
+}
+
+/* A full handle table fails QueryEvent and leaks nothing. */
+static void test_query_event_without_handles(void) {
+  restart();
+  const uint32_t ctrl = open_device("/dev/nvhost-ctrl");
+  CHECK(ioctl_u32(ctrl, ALLOC_EVENT, 0) == NV_OK);
+  uint32_t filler = 0;
+  while (error_is_ok(handle_table_add(&emu.hle.handles, KERNEL_OBJECT_THREAD, 0, &filler))) {
+  }
+  const uint32_t data[2] = {ctrl, NEW_EVENT};
+  const Message m = {.command = 4, .data = data, .data_size = 8};
+  Fixture_Libnx_Response view;
+  CHECK(command(&m, NULL, 0, &view) == KERNEL_OUT_OF_HANDLES);
+  CHECK(ioctl_u32(ctrl, FREE_EVENT, 0) == NV_OK && events_in_use() == 0);
+}
+
+/* ------------------------------------------------------------------ */
+/* nvhost-ctrl-gpu.                                                     */
+/* ------------------------------------------------------------------ */
+
+static void test_ctrl_gpu(void) {
+  restart();
+  const uint32_t gpu = open_device("/dev/nvhost-ctrl-gpu");
+  uint32_t value = 0;
+  CHECK(nv_ioctl(gpu, IOR(0x47, 0x01, 4), &value) == NV_OK && value != 0);
+
+  static const uint32_t zcull_expected[10] = {0x20, 0x20, 0x400, 0x800, 0x20,
+                                              0x20, 0xC0, 0x20,  0x40,  0x10};
+  uint32_t zcull[10];
+  CHECK(nv_ioctl(gpu, IOR(0x47, 0x02, 40), zcull) == NV_OK);
+  CHECK(memcmp(zcull, zcull_expected, sizeof(zcull)) == 0);
+
+  /* The structure word by word, u64 fields as low and high. */
+  static const uint32_t expected[40] = {
+      0x120, 0xB, 0xA1, 1, 0x40000, 0, 0, 0, 2, 0x20, 0x20000, 0x20000, 0x1B, 0x30000, 1, 0x503,
+      0x503, 0x80, 0x28, 0, 0x55, 0, 0x902D, 0xB197, 0xB1C0, 0xB06F, 0xA140, 0xB0B5, 1, 0, 2, 1, 0,
+      1, 0x21D70, 0, 0x30326D67, 0x62, 0, 0};
+  uint32_t args[44] = {0xA0, 0, 1, 0};
+  CHECK(nv_ioctl(gpu, IOWR(0x47, 0x05, 176), args) == NV_OK);
+  CHECK(args[0] == 160 && args[1] == 0 && args[2] == 1);
+  CHECK(memcmp(args + 4, expected, sizeof(expected)) == 0);
+  /* Ioctl3 answers in the second buffer as well, as far as it goes. */
+  uint32_t copy[40];
+  memset(copy, 0, sizeof(copy));
+  write_guest(INLINE_GVA, copy, sizeof(copy));
+  CHECK(ioctl_ex(12, gpu, IOWR(0x47, 0x05, 176), args, (Buffer){INLINE_GVA, 160}, false) == NV_OK);
+  read_guest(INLINE_GVA, copy, sizeof(copy));
+  CHECK(memcmp(copy, expected, sizeof(expected)) == 0);
+  memset(copy, 0, sizeof(copy));
+  write_guest(INLINE_GVA, copy, sizeof(copy));
+  CHECK(ioctl_ex(12, gpu, IOWR(0x47, 0x05, 176), args, (Buffer){INLINE_GVA, 8}, false) == NV_OK);
+  read_guest(INLINE_GVA, copy, sizeof(copy));
+  CHECK(copy[1] == 0xB && copy[2] == 0);
+  CHECK(ioctl_ex(12, gpu, IOWR(0x47, 0x05, 176), args, (Buffer){UNMAPPED, 160}, false) ==
+        NV_INVALID_ADDRESS);
+
+  uint32_t masks[6] = {8, 0, 0, 0, 0xFF, 0xFF};
+  CHECK(ioctl_ex(12, gpu, IOWR(0x47, 0x06, 24), masks, (Buffer){INLINE_GVA, 8}, false) == NV_OK);
+  CHECK(masks[4] == 3 && masks[5] == 0);
+  read_guest(INLINE_GVA, copy, 8);
+  CHECK(copy[0] == 3 && copy[1] == 0);
+
+  uint32_t slot[2] = {0, 0};
+  CHECK(nv_ioctl(gpu, IOR(0x47, 0x14, 8), slot) == NV_OK && slot[0] == 7 && slot[1] == 1);
+  uint32_t zbc[11] = {0};
+  CHECK(nv_ioctl(gpu, IOW(0x47, 0x03, 44), zbc) == NV_OK);
+  uint32_t table[13] = {0};
+  CHECK(nv_ioctl(gpu, IOWR(0x47, 0x04, 52), table) == NV_NOT_IMPLEMENTED);
+
+  /* 1.02 GHz of virtual time in 1.625 ns ticks: a second is 615384615. */
+  uint64_t time[2] = {0, 0};
+  emu.scheduler.vt = 1020000000u;
+  g_thread->clock_vt = 0;
+  emu.scheduler.current_base = emu.scheduler.vt;
+  CHECK(nv_ioctl(gpu, IOR(0x47, 0x1C, 16), time) == NV_OK);
+  CHECK(time[0] >= 615384615u && time[0] < 615384615u + 100000u && time[1] == 0);
+}
+
+/* ------------------------------------------------------------------ */
+/* nvhost-as-gpu.                                                       */
+/* ------------------------------------------------------------------ */
+
+typedef struct Space_Args {
+  uint32_t pages, page_size, flags, pad;
+  uint64_t offset;
+} Space_Args;
+typedef struct Map_Args {
+  uint32_t flags, kind, handle, page_size;
+  uint64_t buffer_offset, size, offset;
+} Map_Args;
+typedef struct Region {
+  uint64_t offset;
+  uint32_t page_size, pad;
+  uint64_t pages;
+} Region;
+typedef struct Regions_Args {
+  uint64_t buffer;
+  uint32_t size, pad;
+  Region regions[2];
+} Regions_Args;
+typedef struct As_Ex_Args {
+  uint32_t first, as_fd, third, reserved;
+  uint64_t start, end, split;
+} As_Ex_Args;
+#define AS_ALLOC_SPACE IOWR(0x41, 0x02, 24)
+#define AS_FREE_SPACE IOWR(0x41, 0x03, 16)
+#define AS_MAP IOWR(0x41, 0x06, 40)
+#define AS_UNMAP IOWR(0x41, 0x05, 8)
+#define AS_REGIONS IOWR(0x41, 0x08, 64)
+#define AS_ALLOC_EX IOW(0x41, 0x09, 40)
+
+/* nvAddressSpaceCreate. */
+static uint32_t create_space(uint32_t big_page_size) {
+  const uint32_t file = open_device("/dev/nvhost-as-gpu");
+  As_Ex_Args init = {.first = 1, .third = big_page_size};
+  CHECK(nv_ioctl(file, AS_ALLOC_EX, &init) == NV_OK);
+  return file;
+}
+
+static uint32_t map(uint32_t file, Map_Args args, uint64_t *out_offset) {
+  const uint32_t error = nv_ioctl(file, AS_MAP, &args);
+  *out_offset = args.offset;
+  return error;
+}
+
+static uint32_t unmap(uint32_t file, uint64_t offset) { return nv_ioctl(file, AS_UNMAP, &offset); }
+
+static uint32_t free_space(uint32_t file, uint64_t offset, uint32_t pages, uint32_t page_size) {
+  struct {
+    uint64_t offset;
+    uint32_t pages, page_size;
+  } args = {offset, pages, page_size};
+  return nv_ioctl(file, AS_FREE_SPACE, &args);
+}
+
+static void test_as_setup(void) {
+  restart();
+  uint32_t file = open_device("/dev/nvhost-as-gpu");
+  /* Nothing before ALLOC_AS. */
+  Regions_Args r = {0};
+  Space_Args s = {.pages = 1, .page_size = 0x1000};
+  uint64_t offset = 0;
+  uint32_t channel = open_device("/dev/nvhost-gpu");
+  CHECK(nv_ioctl(file, AS_REGIONS, &r) == NV_INVALID_STATE);
+  CHECK(nv_ioctl(file, AS_ALLOC_SPACE, &s) == NV_INVALID_STATE);
+  CHECK(free_space(file, 0x1000, 1, 0x1000) == NV_INVALID_STATE);
+  CHECK(map(file, (Map_Args){.handle = 1}, &offset) == NV_INVALID_STATE);
+  CHECK(unmap(file, 0x1000) == NV_INVALID_STATE);
+  CHECK(nv_ioctl(file, IOW(0x41, 0x01, 4), &channel) == NV_INVALID_STATE);
+
+  /* Both descriptions of ALLOC_AS_EX, and neither. */
+  static const struct {
+    uint32_t first, third, expected;
+  } cases[] = {{1, 0x10000, 0x10000}, {0x10000, 1, 0x10000}, {0x20000, 0, 0x20000}, {0, 0, 0x20000}};
+  for (uint32_t i = 0; i < 4; i++) {
+    CHECK(close_file(file) == NV_OK);
+    file = open_device("/dev/nvhost-as-gpu");
+    As_Ex_Args init = {.first = cases[i].first, .third = cases[i].third};
+    CHECK(nv_ioctl(file, AS_ALLOC_EX, &init) == NV_OK);
+    CHECK(nv_ioctl(file, AS_ALLOC_EX, &init) == NV_INVALID_STATE);
+    CHECK(nv_ioctl(file, AS_REGIONS, &r) == NV_OK);
+    CHECK(r.size == 48 && r.regions[0].page_size == 0x1000);
+    CHECK(r.regions[1].page_size == cases[i].expected);
+    CHECK(r.regions[0].offset != 0);
+    CHECK(r.regions[0].offset + r.regions[0].pages * 0x1000 == r.regions[1].offset);
+  }
+  /* The older ALLOC_AS. */
+  CHECK(close_file(file) == NV_OK);
+  file = open_device("/dev/nvhost-as-gpu");
+  uint32_t alloc[4] = {0x30000, 0, 0, 0};
+  CHECK(nv_ioctl(file, IOWR(0x41, 0x07, 16), alloc) == NV_BAD_PARAMETER);
+  alloc[0] = 0;
+  CHECK(nv_ioctl(file, IOWR(0x41, 0x07, 16), alloc) == NV_OK);
+  CHECK(nv_ioctl(file, AS_REGIONS, &r) == NV_OK && r.regions[1].page_size == 0x20000);
+
+  /* The guest's own range, also through Ioctl3. */
+  CHECK(close_file(file) == NV_OK);
+  file = open_device("/dev/nvhost-as-gpu");
+  As_Ex_Args own = {.first = 0x10000, .start = 0x100000, .split = 0x100000, .end = 0x400000};
+  CHECK(nv_ioctl(file, AS_ALLOC_EX, &own) == NV_BAD_PARAMETER); /* start == split */
+  own.split = 0x200800;
+  CHECK(nv_ioctl(file, AS_ALLOC_EX, &own) == NV_BAD_PARAMETER);
+  own.split = 0x400000;
+  CHECK(nv_ioctl(file, AS_ALLOC_EX, &own) == NV_BAD_PARAMETER);
+  own.split = 0x200000;
+  own.end = ((uint64_t)1 << 40) + 0x1000;
+  CHECK(nv_ioctl(file, AS_ALLOC_EX, &own) == NV_BAD_PARAMETER);
+  own.end = 0x400000;
+  CHECK(nv_ioctl(file, AS_ALLOC_EX, &own) == NV_OK);
+  Region regions[2];
+  CHECK(ioctl_ex(12, file, AS_REGIONS, &r, (Buffer){INLINE_GVA, 48}, false) == NV_OK);
+  read_guest(INLINE_GVA, regions, sizeof(regions));
+  CHECK(memcmp(regions, r.regions, sizeof(regions)) == 0);
+  CHECK(regions[0].offset == 0x100000 && regions[0].pages == 0x100);
+  CHECK(regions[1].offset == 0x200000 && regions[1].pages == 0x20);
+  CHECK(ioctl_ex(12, file, AS_REGIONS, &r, (Buffer){UNMAPPED, 48}, false) == NV_INVALID_ADDRESS);
+
+  /* Exactly what was reported can be allocated, then nothing more. */
+  s = (Space_Args){.pages = 0x100, .page_size = 0x1000};
+  CHECK(nv_ioctl(file, AS_ALLOC_SPACE, &s) == NV_OK && s.offset == 0x100000);
+  s = (Space_Args){.pages = 1, .page_size = 0x1000};
+  CHECK(nv_ioctl(file, AS_ALLOC_SPACE, &s) == NV_NO_MEMORY);
+  s = (Space_Args){.pages = 0x21, .page_size = 0x10000};
+  CHECK(nv_ioctl(file, AS_ALLOC_SPACE, &s) == NV_NO_MEMORY);
+  s = (Space_Args){.pages = 0x20, .page_size = 0x10000};
+  CHECK(nv_ioctl(file, AS_ALLOC_SPACE, &s) == NV_OK && s.offset == 0x200000);
+
+  /* Eight address spaces. */
+  for (int i = 0; i < 7; i++) (void)open_device("/dev/nvhost-as-gpu");
+  uint32_t error = 0;
+  CHECK(open_path("/dev/nvhost-as-gpu", 18, &error) == 0 && error == NV_NO_MEMORY);
+}
+
+static void test_as_ranges(void) {
+  restart();
+  const uint32_t nvmap = open_device("/dev/nvmap");
+  const uint32_t file = create_space(0x10000);
+  const uint32_t other = create_space(0x10000);
+  Regions_Args r = {0};
+  CHECK(nv_ioctl(file, AS_REGIONS, &r) == NV_OK);
+  const uint64_t small = r.regions[0].offset;
+  const uint64_t big = r.regions[1].offset;
+
+  /* Reservations. */
+  Space_Args s = {.pages = 0, .page_size = 0x1000};
+  CHECK(nv_ioctl(file, AS_ALLOC_SPACE, &s) == NV_BAD_PARAMETER);
+  s = (Space_Args){.pages = 1, .page_size = 0x20000};
+  CHECK(nv_ioctl(file, AS_ALLOC_SPACE, &s) == NV_BAD_PARAMETER);
+  s = (Space_Args){.pages = 1, .page_size = 0x1000, .offset = 0x3000};
+  CHECK(nv_ioctl(file, AS_ALLOC_SPACE, &s) == NV_BAD_PARAMETER);
+  s = (Space_Args){.pages = 3, .page_size = 0x1000};
+  CHECK(nv_ioctl(file, AS_ALLOC_SPACE, &s) == NV_OK && s.offset == small);
+  s = (Space_Args){.pages = 1, .page_size = 0x1000, .offset = 0x10000};
+  CHECK(nv_ioctl(file, AS_ALLOC_SPACE, &s) == NV_OK && s.offset == small + 0x10000);
+  s = (Space_Args){.pages = 4, .page_size = 0x1000}; /* fits the gap between them */
+  CHECK(nv_ioctl(file, AS_ALLOC_SPACE, &s) == NV_OK && s.offset == small + 0x3000);
+  s = (Space_Args){.pages = 2, .page_size = 0x10000, .flags = 1, .offset = big + 0x40000};
+  CHECK(nv_ioctl(file, AS_ALLOC_SPACE, &s) == NV_OK && s.offset == big + 0x40000);
+  s.offset += 0x10000;
+  CHECK(nv_ioctl(file, AS_ALLOC_SPACE, &s) == NV_NO_MEMORY); /* overlaps */
+  s.offset = big + 0x800;
+  CHECK(nv_ioctl(file, AS_ALLOC_SPACE, &s) == NV_BAD_PARAMETER);
+  s.offset = 0;
+  CHECK(nv_ioctl(file, AS_ALLOC_SPACE, &s) == NV_BAD_PARAMETER);
+  s.offset = 0xFFFFFFFFFFFF0000u;
+  CHECK(nv_ioctl(file, AS_ALLOC_SPACE, &s) == NV_BAD_PARAMETER);
+  s.offset = big + 0x40000; /* free in the other space */
+  CHECK(nv_ioctl(other, AS_ALLOC_SPACE, &s) == NV_OK);
+
+  /* Automatic mappings: by page size, lowest first, around reservations. */
+  const uint32_t object = create_object(nvmap, 0x18000, 0x10000, 0x10);
+  const uint32_t fine = create_object(nvmap, 0x2800, 0x1000, 0);
+  uint64_t a = 0, b = 0, c = 0, d = 0;
+  CHECK(map(file, (Map_Args){.kind = 0xFFFFFFFFu, .handle = object}, &a) == NV_OK && a == big);
+  CHECK(map(file, (Map_Args){.kind = 0xFE, .handle = object, .page_size = 0x10000}, &b) == NV_OK);
+  CHECK(b == big + 0x20000); /* the first is 1.5 big pages long */
+  CHECK(map(file, (Map_Args){.kind = 0, .handle = fine}, &c) == NV_OK);
+  CHECK(c == small + 0x7000); /* after [0, 3) and [3, 7) pages */
+  CHECK(map(file, (Map_Args){.kind = 0, .handle = fine, .offset = 0x100000}, &d) == NV_OK);
+  CHECK((d & 0xFFFFF) == 0 && d > c);
+
+  /* What a mapping records, for Phase 4. */
+  const Nvhost_As_Table *table = &emu.nvdrv->address_spaces;
+  const Nvhost_As_Range *found = nvhost_as_find_mapping(table, 0, a + 0x17FFF);
+  CHECK(found && found->offset == a && found->size == 0x18000 && found->nvmap_handle == object);
+  CHECK(found->memory_kind == 0x10 && found->page_size == 0x10000);
+  CHECK(nvhost_as_find_mapping(table, 0, a + 0x18000) == NULL);
+  CHECK(nvhost_as_find_mapping(table, 1, a) == NULL);
+  CHECK(nvhost_as_find_mapping(table, 0, b)->memory_kind == 0xFE);
+  CHECK(nvhost_as_find_mapping(table, 0, c + 0x2FFF) != NULL); /* rounded to a page */
+  CHECK(nvhost_as_find_mapping(table, 0, small) == NULL);      /* only reserved */
+
+  /* Bad mappings. */
+  uint64_t x = 0;
+  CHECK(map(file, (Map_Args){.handle = 99}, &x) == NV_BAD_PARAMETER);
+  uint32_t bare[2] = {0x1000, 0};
+  CHECK(nv_ioctl(nvmap, NVMAP_CREATE, bare) == NV_OK);
+  CHECK(map(file, (Map_Args){.handle = bare[1]}, &x) == NV_BAD_PARAMETER); /* no memory yet */
+  CHECK(map(file, (Map_Args){.handle = object, .page_size = 0x20000}, &x) == NV_BAD_PARAMETER);
+  CHECK(map(file, (Map_Args){.handle = object, .buffer_offset = 0x800}, &x) == NV_BAD_PARAMETER);
+  CHECK(map(file, (Map_Args){.handle = object, .buffer_offset = 0x18000}, &x) == NV_BAD_PARAMETER);
+  CHECK(map(file, (Map_Args){.handle = object, .buffer_offset = 0x10000, .size = 0x9000}, &x) ==
+        NV_BAD_PARAMETER);
+  CHECK(map(file, (Map_Args){.handle = object, .size = 0xFFFFFFFFFFFFF000u}, &x) ==
+        NV_BAD_PARAMETER);
+
+  /* Fixed mappings live inside a reservation and do not overlap. */
+  const uint64_t hole = big + 0x40000;
+  CHECK(map(file, (Map_Args){.flags = 1, .handle = object, .offset = big + 0x80000}, &x) ==
+        NV_BAD_PARAMETER);
+  CHECK(map(file, (Map_Args){.flags = 1, .handle = object, .offset = hole + 0x10000}, &x) ==
+        NV_BAD_PARAMETER); /* runs out of it */
+  CHECK(map(file, (Map_Args){.flags = 1, .handle = object, .offset = hole + 0x1000}, &x) ==
+        NV_BAD_PARAMETER); /* unaligned */
+  CHECK(map(file, (Map_Args){.flags = 1, .handle = object, .offset = hole + 0x10000,
+                             .buffer_offset = 0x10000}, &x) == NV_OK && x == hole + 0x10000);
+  CHECK(map(file, (Map_Args){.flags = 1, .handle = object, .offset = hole}, &x) ==
+        NV_BAD_PARAMETER); /* overlaps */
+  CHECK(map(file, (Map_Args){.flags = 1, .handle = object, .offset = hole, .size = 0x10000}, &x) ==
+        NV_OK);
+
+  /* MODIFY: the kind of a whole mapping. */
+  const Map_Args modify = {.flags = 0x100, .kind = 0xDB, .page_size = 0x10000, .size = 0x18000,
+                           .offset = a};
+  CHECK(map(file, modify, &x) == NV_OK);
+  CHECK(nvhost_as_find_mapping(table, 0, a)->memory_kind == 0xDB);
+  Map_Args part = modify;
+  part.kind = 0;
+  part.size = 0x10000;
+  CHECK(map(file, part, &x) == NV_NOT_SUPPORTED);
+  part.size = 0x8000;
+  part.buffer_offset = 0x10000;
+  CHECK(map(file, part, &x) == NV_NOT_SUPPORTED);
+  part.size = 0x9000;
+  CHECK(map(file, part, &x) == NV_BAD_PARAMETER);
+  part.offset = big + 0x900000;
+  CHECK(map(file, part, &x) == NV_BAD_PARAMETER);
+  CHECK(nvhost_as_find_mapping(table, 0, a)->memory_kind == 0xDB);
+
+  /* Unmapping needs the start; the hole is used again. */
+  CHECK(unmap(file, a + 0x1000) == NV_BAD_PARAMETER);
+  CHECK(unmap(other, a) == NV_BAD_PARAMETER);
+  CHECK(unmap(file, a) == NV_OK && unmap(file, a) == NV_BAD_PARAMETER);
+  uint64_t legacy[3] = {0, object, 0}; /* MAP_BUFFER: flags, handle, offset */
+  CHECK(nv_ioctl(file, IOWR(0x41, 0x04, 24), legacy) == NV_OK && legacy[2] == a);
+
+  /* References: CREATE, `legacy`, b and the two in the hole. */
+  Free_Args release = {.handle = object};
+  CHECK(nv_ioctl(nvmap, NVMAP_FREE, &release) == NV_OK && release.address == 0);
+  CHECK(unmap(file, a) == NV_OK && unmap(file, b) == NV_OK);
+  uint32_t value = 0;
+  CHECK(nvmap_param(nvmap, object, 1, &value) == NV_OK);
+  /* Freeing the reservation drops both, and with them the object. */
+  CHECK(free_space(file, hole, 1, 0x10000) == NV_BAD_PARAMETER);
+  CHECK(free_space(file, hole + 0x10000, 2, 0x10000) == NV_BAD_PARAMETER);
+  CHECK(free_space(file, hole, 32, 0x1000) == NV_BAD_PARAMETER);
+  CHECK(free_space(file, hole, 2, 0x10000) == NV_OK);
+  CHECK(free_space(file, hole, 2, 0x10000) == NV_BAD_PARAMETER);
+  CHECK(nvmap_param(nvmap, object, 1, &value) == NV_BAD_PARAMETER);
+
+  /* Closing the file drops the rest. */
+  CHECK(nv_ioctl(nvmap, NVMAP_FREE, &(Free_Args){.handle = fine}) == NV_OK);
+  CHECK(nvmap_param(nvmap, fine, 1, &value) == NV_OK);
+  CHECK(close_file(file) == NV_OK);
+  CHECK(nvmap_param(nvmap, fine, 1, &value) == NV_BAD_PARAMETER);
+
+  /* A full table. */
+  const uint32_t last = create_object(nvmap, 0x1000, 0x1000, 0);
+  for (uint32_t i = 1; i < 8192; i++) { /* `other` holds one */
+    Nvhost_As_Range *range = &emu.nvdrv->address_spaces.ranges[i];
+    if (range->kind == NVHOST_AS_RANGE_FREE) {
+      *range = (Nvhost_As_Range){.kind = NVHOST_AS_RANGE_RESERVATION, .address_space = 7, .size = 1};
+    }
+  }
+  if (emu.nvdrv->address_spaces.ranges[0].kind == NVHOST_AS_RANGE_FREE) {
+    CHECK(map(other, (Map_Args){.handle = last}, &x) == NV_OK);
+  }
+  CHECK(map(other, (Map_Args){.handle = last}, &x) == NV_NO_MEMORY);
+  s = (Space_Args){.pages = 1, .page_size = 0x1000};
+  CHECK(nv_ioctl(other, AS_ALLOC_SPACE, &s) == NV_NO_MEMORY);
+}
+
+/* ------------------------------------------------------------------ */
+/* nvhost-gpu.                                                          */
+/* ------------------------------------------------------------------ */
+
+typedef struct Fence {
+  uint32_t id, value;
+} Fence;
+typedef struct Gpfifo_Args {
+  uint32_t entries, jobs, flags;
+  Fence fence;
+  uint32_t reserved[3];
+} Gpfifo_Args;
+typedef struct Submit_Args {
+  uint64_t address;
+  uint32_t entries, flags;
+  Fence fence;
+  uint64_t entry[4];
+} Submit_Args;
+#define GPU_ALLOC_GPFIFO IOWR(0x48, 0x1A, 32)
+#define GPU_ALLOC_OBJ IOWR(0x48, 0x09, 16)
+#define GPU_KICKOFF IOWR(0x48, 0x1B, 24)
+#define SUBMIT_HW 4u           /* hw_format, which libnx always sets */
+#define SUBMIT_COUNT 0x100u    /* fence.value increments */
+
+typedef struct Channel {
+  uint32_t nvmap, ctrl, as, file;
+  uint32_t syncpoint;
+} Channel;
+
+/* nvGpuChannelCreate's order. */
+static Channel create_channel(void) {
+  Channel c;
+  c.nvmap = open_device("/dev/nvmap");
+  c.ctrl = open_device("/dev/nvhost-ctrl");
+  c.as = create_space(0x10000);
+  c.file = open_device("/dev/nvhost-gpu");
+  CHECK(ioctl_u32(c.file, IOW(0x48, 0x01, 4), c.nvmap) == NV_OK);
+  CHECK(ioctl_u32(c.as, IOW(0x41, 0x01, 4), c.file) == NV_OK);
+  Gpfifo_Args gpfifo = {.entries = 0x800, .jobs = 1};
+  CHECK(nv_ioctl(c.file, GPU_ALLOC_GPFIFO, &gpfifo) == NV_OK);
+  c.syncpoint = gpfifo.fence.id;
+  CHECK(c.syncpoint != 0);
+  uint64_t object[2] = {0xB197, 0xFF};
+  CHECK(nv_ioctl(c.file, GPU_ALLOC_OBJ, object) == NV_OK && object[1] == 0);
+  uint64_t notifier[3] = {0, 0, 1};
+  CHECK(nv_ioctl(c.file, IOWR(0x48, 0x0C, 24), notifier) == NV_OK);
+  CHECK(ioctl_u32(c.file, IOW(0x48, 0x0D, 4), 100) == NV_OK);
+  return c;
+}
+
+/* nvGpuChannelKickoff: `entries` GPFIFO entries through Ioctl2. */
+static uint32_t kickoff(const Channel *c, uint32_t entries, uint32_t flags, Fence *fence) {
+  uint64_t list[4] = {0x0000100000000000u, 0, 0, 0};
+  write_guest(INLINE_GVA, list, sizeof(list));
+  Submit_Args args = {.entries = entries, .flags = flags, .fence = *fence};
+  const uint32_t error =
+      ioctl_ex(11, c->file, GPU_KICKOFF, &args, (Buffer){INLINE_GVA, 8u * entries}, false);
+  CHECK(g_ioctl_result == 0);
+  *fence = args.fence;
+  if (error == NV_OK) CHECK(args.flags == 0);
+  return error;
+}
+
+static void test_channel_setup(void) {
+  restart();
+  const uint32_t nvmap = open_device("/dev/nvmap");
+  const uint32_t as = create_space(0x10000);
+  const uint32_t file = open_device("/dev/nvhost-gpu");
+  Gpfifo_Args gpfifo = {.entries = 0x800};
+  uint64_t object[2] = {0xB197, 0};
+  CHECK(nv_ioctl(file, GPU_ALLOC_GPFIFO, &gpfifo) == NV_INVALID_STATE);
+  CHECK(nv_ioctl(file, GPU_ALLOC_OBJ, object) == NV_INVALID_STATE);
+  Submit_Args submit = {0};
+  CHECK(nv_ioctl(file, IOWR(0x48, 0x08, 24), &submit) == NV_INVALID_STATE);
+  CHECK(ioctl_u32(file, IOW(0x48, 0x01, 4), as) == NV_BAD_PARAMETER);
+  CHECK(ioctl_u32(file, IOW(0x48, 0x01, 4), 60) == NV_BAD_PARAMETER);
+  CHECK(ioctl_u32(as, IOW(0x41, 0x01, 4), nvmap) == NV_BAD_PARAMETER);
+  CHECK(ioctl_u32(as, IOW(0x41, 0x01, 4), file) == NV_OK);
+  CHECK(ioctl_u32(as, IOW(0x41, 0x01, 4), file) == NV_INVALID_STATE);
+  gpfifo.entries = 0;
+  CHECK(nv_ioctl(file, GPU_ALLOC_GPFIFO, &gpfifo) == NV_BAD_PARAMETER);
+  gpfifo.entries = 0x800;
+  CHECK(nv_ioctl(file, IOWR(0x48, 0x18, 32), &gpfifo) == NV_OK); /* the older EX */
+  CHECK(gpfifo.fence.id == 1 && gpfifo.fence.value == 0);
+  CHECK(nv_ioctl(file, GPU_ALLOC_GPFIFO, &gpfifo) == NV_ALREADY_ALLOCATED);
+  static const uint32_t classes[] = {0x902D, 0xB197, 0xB1C0, 0xB06F, 0xA140, 0xB0B5};
+  for (int i = 0; i < 6; i++) {
+    object[0] = classes[i];
+    CHECK(nv_ioctl(file, GPU_ALLOC_OBJ, object) == NV_OK);
+  }
+  object[0] = 0xB198;
+  CHECK(nv_ioctl(file, GPU_ALLOC_OBJ, object) == NV_BAD_PARAMETER);
+
+  /* Settings, user data, and no error to report. */
+  CHECK(ioctl_u32(file, IOW(0x48, 0x03, 4), 5000) == NV_OK);
+  CHECK(ioctl_u32(file, IOW(0x48, 0x1D, 4), 10) == NV_OK);
+  uint64_t zcull[2] = {0x1000, 0};
+  CHECK(nv_ioctl(file, IOWR(0x48, 0x0B, 16), zcull) == NV_OK);
+  uint64_t user = 0x1122334455667788u;
+  CHECK(nv_ioctl(file, IOW(0x47, 0x14, 8), &user) == NV_OK);
+  user = 0;
+  CHECK(nv_ioctl(file, IOR(0x47, 0x15, 8), &user) == NV_OK && user == 0x1122334455667788u);
+  uint32_t info[32];
+  memset(info, FILL, sizeof(info));
+  CHECK(nv_ioctl(file, IOR(0x48, 0x16, 128), info) == NV_OK);
+  for (int i = 0; i < 32; i++) CHECK(info[i] == 0);
+  uint64_t notification[2] = {1, 1};
+  CHECK(nv_ioctl(file, IOWR(0x48, 0x17, 16), notification) == NV_OK);
+  CHECK(notification[0] == 0 && notification[1] == 0);
+
+  /* The error notifier exists and stays quiet; the breakpoints do not. */
+  uint32_t event = 0, again = 0;
+  CHECK(query_event(file, 1, &event) == NV_BAD_PARAMETER);
+  CHECK(query_event(file, 2, &event) == NV_BAD_PARAMETER);
+  CHECK(query_event(file, 3, &event) == NV_OK && query_event(file, 3, &again) == NV_OK);
+  CHECK(!signaled(event) && events_in_use() == 1);
+
+  /* The channel keeps its address space; closing it lets go of it all. */
+  const uint32_t mapped = create_object(nvmap, 0x1000, 0x1000, 0);
+  uint64_t offset = 0;
+  CHECK(map(as, (Map_Args){.handle = mapped}, &offset) == NV_OK);
+  CHECK(nv_ioctl(nvmap, NVMAP_FREE, &(Free_Args){.handle = mapped}) == NV_OK);
+  uint32_t value = 0;
+  CHECK(close_file(as) == NV_OK && nvmap_param(nvmap, mapped, 1, &value) == NV_OK);
+  CHECK(close_file(file) == NV_OK && nvmap_param(nvmap, mapped, 1, &value) == NV_BAD_PARAMETER);
+  CHECK(close_handle(event) == 0 && close_handle(again) == 0 && events_in_use() == 0);
+  uint32_t error = 0;
+  for (int i = 0; i < 32; i++) (void)open_device("/dev/nvhost-gpu");
+  CHECK(open_path("/dev/nvhost-gpu", 15, &error) == 0 && error == NV_NO_MEMORY);
+}
+
+static void test_submit(void) {
+  restart();
+  const Channel c = create_channel();
+  /* libnx: the commands increment twice, and say so. */
+  Fence fence = {0, 2};
+  CHECK(kickoff(&c, 1, SUBMIT_HW | SUBMIT_COUNT, &fence) == NV_OK);
+  CHECK(fence.id == c.syncpoint && fence.value == 2);
+  /* Submitted, not finished, until the scheduler's next round. */
+  CHECK(syncpoint(c.ctrl, SYNCPT_READ, c.syncpoint) == 0);
+  CHECK(syncpoint(c.ctrl, SYNCPT_READ_MAX, c.syncpoint) == 2);
+  round_();
+  CHECK(syncpoint(c.ctrl, SYNCPT_READ, c.syncpoint) == 2);
+
+  /* FENCE_GET adds the driver's own; with neither, nothing is counted. */
+  fence = (Fence){0, 77};
+  CHECK(kickoff(&c, 1, 2, &fence) == NV_OK && fence.value == 3);
+  fence = (Fence){0, 4};
+  CHECK(kickoff(&c, 1, 2 | SUBMIT_COUNT, &fence) == NV_OK && fence.value == 8);
+  fence = (Fence){0, 9};
+  CHECK(kickoff(&c, 0, 0, &fence) == NV_OK && fence.id == c.syncpoint && fence.value == 8);
+  round_();
+  CHECK(syncpoint(c.ctrl, SYNCPT_READ, c.syncpoint) == 8);
+
+  /* SUBMIT_GPFIFO, entries behind the argument: the same fence. */
+  Submit_Args submit = {.entries = 2, .flags = SUBMIT_COUNT, .fence = {0, 1}, .entry = {1, 2}};
+  CHECK(nv_ioctl(c.file, IOWR(0x48, 0x08, 24 + 16), &submit) == NV_OK);
+  CHECK(submit.fence.id == c.syncpoint && submit.fence.value == 9 && submit.entry[1] == 2);
+  submit.entries = 3; /* only two were passed */
+  CHECK(nv_ioctl(c.file, IOWR(0x48, 0x08, 24 + 16), &submit) == NV_INVALID_SIZE);
+  submit.entries = 0x801; /* more than the GPFIFO holds */
+  CHECK(ioctl_ex(11, c.file, GPU_KICKOFF, &submit, (Buffer){INLINE_GVA, 0x8000}, false) ==
+        NV_INVALID_SIZE);
+  submit.entries = 2;
+  CHECK(ioctl_ex(11, c.file, GPU_KICKOFF, &submit, (Buffer){INLINE_GVA, 8}, false) ==
+        NV_INVALID_SIZE);
+
+  /* Input fences are checked. */
+  fence = (Fence){c.syncpoint, 1};
+  CHECK(kickoff(&c, 1, 1, &fence) == NV_OK && fence.value == 9);
+  fence = (Fence){192, 1};
+  CHECK(kickoff(&c, 1, 1, &fence) == NV_BAD_PARAMETER);
+  fence = (Fence){c.syncpoint, 1};
+  CHECK(kickoff(&c, 1, 1 | SUBMIT_COUNT, &fence) == NV_BAD_PARAMETER);
+  fence = (Fence){0, 0x7FFFFFFF};
+  CHECK(kickoff(&c, 1, 2 | SUBMIT_COUNT, &fence) == NV_BAD_PARAMETER);
+  CHECK(syncpoint(c.ctrl, SYNCPT_READ_MAX, c.syncpoint) == 9);
+
+  /* The largest step still completes. */
+  fence = (Fence){0, 0x7FFFFFFF};
+  CHECK(kickoff(&c, 1, SUBMIT_COUNT, &fence) == NV_OK && fence.value == 0x80000008u);
+  fence = (Fence){0, 0x7FFFFFFF};
+  CHECK(kickoff(&c, 1, SUBMIT_COUNT, &fence) == NV_OK && fence.value == 7);
+  round_();
+  CHECK(syncpoint(c.ctrl, SYNCPT_READ, c.syncpoint) == 7);
+}
+
+static void test_full_ring_and_late_completions(void) {
+  restart();
+  const Channel c = create_channel();
+  Fence fence;
+  for (uint32_t i = 1; i <= 4096; i++) {
+    fence = (Fence){0, 1};
+    CHECK(kickoff(&c, 1, SUBMIT_COUNT, &fence) == NV_OK && fence.value == i);
+  }
+  fence = (Fence){0, 1};
+  CHECK(kickoff(&c, 1, SUBMIT_COUNT, &fence) == NV_BUSY);
+  CHECK(syncpoint(c.ctrl, SYNCPT_READ_MAX, c.syncpoint) == 4096); /* nothing was submitted */
+  round_(); /* libnx sleeps and tries again */
+  fence = (Fence){0, 1};
+  CHECK(kickoff(&c, 1, SUBMIT_COUNT, &fence) == NV_OK && fence.value == 4097);
+
+  /* Closed with that in flight: its fence is still reached, and the
+   * syncpoint's next owner carries on from there. */
+  CHECK(close_file(c.file) == NV_OK);
+  round_();
+  CHECK(syncpoint(c.ctrl, SYNCPT_READ, c.syncpoint) == 4097);
+  const uint32_t file = open_device("/dev/nvhost-gpu");
+  CHECK(ioctl_u32(c.as, IOW(0x41, 0x01, 4), file) == NV_OK);
+  Gpfifo_Args gpfifo = {.entries = 1};
+  CHECK(nv_ioctl(file, GPU_ALLOC_GPFIFO, &gpfifo) == NV_OK);
+  CHECK(gpfifo.fence.id == c.syncpoint && gpfifo.fence.value == 4097);
+
+  /* A record that names no syncpoint is dropped, the next one is not. */
+  CHECK(completion_push((Completion_Record){.syncpoint_id = 192, .value = 1}));
+  CHECK(completion_push((Completion_Record){.syncpoint_id = 50, .value = 6}));
+  round_();
+  CHECK(syncpoint(c.ctrl, SYNCPT_READ, 50) == 6);
+}
+
+/* ------------------------------------------------------------------ */
+/* The whole path.                                                      */
+/* ------------------------------------------------------------------ */
+
+static void test_two_threads(void) {
+  restart();
+  const Channel c = create_channel();
+  CPU_Register_File *r = regs();
+  r->x[1] = emu.process.entry_point;
+  r->x[2] = 0;
+  r->x[3] = g_scratch + 0x80000;
+  r->x[4] = 40;
+  r->x[5] = 0;
+  CHECK(svc(SVC_CREATE_THREAD) == 0);
+  const uint32_t handle = (uint32_t)r->x[1];
+  uint32_t slot = 0;
+  CHECK(handle_table_get(&emu.hle.handles, handle, KERNEL_OBJECT_THREAD, NULL, &slot));
+  Guest_Thread *worker = thread_pool_get(&emu.threads, slot);
+  r->x[0] = handle;
+  CHECK(svc(SVC_START_THREAD) == 0);
+
+  /* The worker waits for work that is not submitted yet. */
+  g_thread = worker;
+  uint32_t event = 0;
+  Wait_Args w;
+  CHECK(ioctl_u32(c.ctrl, ALLOC_EVENT, 0) == NV_OK);
+  CHECK(query_event(c.ctrl, NEW_EVENT, &event) == NV_OK);
+  CHECK(wait_event(c.ctrl, WAIT_EVENT_EX, &w, c.syncpoint, 1, 1000000, 0) == NV_TIMEOUT);
+  (void)wait_handle(event, 1000000000u);
+  CHECK(worker->run_state == THREAD_WAITING);
+  for (int i = 0; i < 3; i++) round_();
+  CHECK(worker->run_state == THREAD_WAITING);
+
+  /* The main thread submits; the next round wakes the worker. */
+  g_thread = &emu.main_thread;
+  Fence fence = {0, 1};
+  CHECK(kickoff(&c, 1, SUBMIT_COUNT, &fence) == NV_OK && fence.value == 1);
+  CHECK(worker->run_state == THREAD_WAITING);
+  round_();
+  CHECK(worker->run_state == THREAD_RUNNABLE);
+  g_thread = worker;
+  CHECK(regs()->x[0] == 0 && regs()->x[1] == 0);
+  /* Autoclear, as libnx's event does it, then the wait is satisfied. */
+  regs()->x[0] = event;
+  CHECK(svc(SVC_RESET_SIGNAL) == 0 && !signaled(event));
+  CHECK(wait_event(c.ctrl, WAIT_EVENT_EX, &w, c.syncpoint, 1, 1000000, 0) == NV_OK);
+}
+
+/* The only thread submits and waits: the slice must drain the ring before
+ * it skips idle time to the thread's timeout. */
+static void test_idle_program(void) {
+  emu.deterministic_time = true;
+  restart();
+  const Channel c = create_channel();
+  uint32_t event = 0;
+  Wait_Args w;
+  CHECK(ioctl_u32(c.ctrl, ALLOC_EVENT, 0) == NV_OK);
+  CHECK(query_event(c.ctrl, NEW_EVENT, &event) == NV_OK);
+  Fence fence = {0, 1};
+  CHECK(kickoff(&c, 1, SUBMIT_COUNT, &fence) == NV_OK);
+  CHECK(wait_event(c.ctrl, WAIT_EVENT_EX, &w, fence.id, fence.value, -1, 0) == NV_TIMEOUT);
+  const uint64_t before = emu.scheduler.vt;
+  (void)wait_handle(event, 1000000000u);
+  CHECK(g_thread->run_state == THREAD_WAITING);
+  /* The noop backend runs nothing, so look before the thread does more. */
+  nvdrv_drain_completions(emu.nvdrv);
+  CHECK(g_thread->run_state == THREAD_RUNNABLE && regs()->x[0] == 0);
+
+  /* Again, through the driver's entry point. */
+  regs()->x[0] = event;
+  CHECK(svc(SVC_RESET_SIGNAL) == 0);
+  fence = (Fence){0, 1};
+  CHECK(kickoff(&c, 1, SUBMIT_COUNT, &fence) == NV_OK);
+  CHECK(wait_event(c.ctrl, WAIT_EVENT_EX, &w, fence.id, fence.value, -1, 0) == NV_TIMEOUT);
+  (void)wait_handle(event, 1000000000u);
+  (void)emulator_run_slice(&emu, 1, 0);
+  CHECK(g_thread->wait_status == THREAD_WAIT_SIGNALED);
+  CHECK(emu.scheduler.vt - before < 100000000u); /* nowhere near the second it allowed */
+  emu.deterministic_time = false;
+}
+
+static void test_unload(void) {
+  restart();
+  const Channel c = create_channel();
+  Wait_Args w;
+  uint32_t event = 0;
+  CHECK(wait_event(c.ctrl, WAIT_EVENT, &w, c.syncpoint, 5, -1, 0) == NV_TIMEOUT);
+  CHECK(query_event(c.ctrl, w.value, &event) == NV_OK);
+  CHECK(query_event(c.file, 3, &event) == NV_OK);
+  uint64_t offset = 0;
+  const uint32_t object = create_object(c.nvmap, 0x1000, 0x1000, 0);
+  CHECK(map(c.as, (Map_Args){.handle = object}, &offset) == NV_OK);
+  Fence fence = {0, 3};
+  CHECK(kickoff(&c, 1, SUBMIT_COUNT, &fence) == NV_OK);
+  emulator_unload_program(&emu);
+  Completion_Record record;
+  CHECK(!completion_pop(&record));
+
+  /* The next program starts from nothing, not even initialized. */
+  load_program();
+  g_nvdrv = get_service("nvdrv:a");
+  uint32_t error = 0;
+  CHECK(open_path("/dev/nvmap", 10, &error) == 0 && error == NV_NOT_INITIALIZED);
+  restart();
+  const Channel again = create_channel();
+  CHECK(again.nvmap == 1 && again.syncpoint == 1);
+  round_();
+  CHECK(syncpoint(again.ctrl, SYNCPT_READ, 1) == 0 && syncpoint(again.ctrl, SYNCPT_READ_MAX, 1) == 0);
+  CHECK(create_object(again.nvmap, 0x1000, 0x1000, 0) == 1);
+  CHECK(events_in_use() == 0);
+}
+
+int main(void) {
+  CHECK_OK(emulator_create(&emu));
+  test_names_and_initialize();
+  test_files();
+  test_ioctl_plumbing();
+  test_nvmap();
+  test_ctrl_syncpoints();
+  test_ctrl_wait_event_ex();
+  test_ctrl_wait_event();
+  test_query_event_without_handles();
+  test_ctrl_gpu();
+  test_as_setup();
+  test_as_ranges();
+  test_channel_setup();
+  test_submit();
+  test_full_ring_and_late_completions();
+  test_two_threads();
+  test_idle_program();
+  test_unload();
+  emulator_destroy(&emu);
+  printf("[" CHECK_NAME "] ok\n");
+  return 0;
+}

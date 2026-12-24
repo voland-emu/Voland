@@ -31,9 +31,8 @@
  *     (switchbrew), neither of which Voland needs to validate or record
  *     for Phase 1 - the stub reads nothing and returns Success.
  *   - GetServiceHandle (real command id 1) is the one lookup command
- *     Phase 1 implements. For every name no module has registered yet
- *     (i.e. everything, today - no service module exists before Phase
- *     2+), it legitimately returns "service not found", matching real
+ *     Phase 1 implements. For every name no module has registered yet it
+ *     legitimately returns "service not found", matching real
  *     Horizon's honest behaviour for an unavailable service rather than
  *     a lie that unblocks boot further than Phase 1 claims to reach.
  *

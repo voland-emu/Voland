@@ -9,6 +9,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "common/arena.h"
 #include "common/layout.h"
 #include "common/result.h"
 #include "common/vmm.h"
@@ -19,6 +20,7 @@
 #include "hle/kernel/scheduler.h"
 #include "hle/kernel/thread.h"
 #include "hle/loader/byte_source.h"
+#include "hle/services/nvdrv/nvdrv.h"
 #include "hle/services/sm/sm.h"
 
 /* Scratch for one bootstrap: the ExeFS directory plus the largest
@@ -42,9 +44,16 @@ typedef struct Emulator
 
   /* sm:'s host-side registry (sm.h). Outlives any one program load - a
    * service module registers with it once at the point it comes online
-   * (none do yet, Phase 1), not per emulator_load_program() call.
+   * (emulator_create), not per emulator_load_program() call.
    * hle.sm_object is bound to this at emulator_create() time. */
   SM_Context sm;
+
+  /* nvdrv (nvdrv.h), registered with `sm`. Several hundred KiB, so it lives
+   * in an arena made at emulator_create() rather than in this struct, which
+   * callers put on the stack. Reset on unload; its completions are drained
+   * by the scheduler's round handler. */
+  Arena service_arena;
+  Nvdrv_Context *nvdrv;
 
   /* Guest physical pages (§4) and the loaded process (§12). `process`
    * is valid only while `program_loaded` is true. */
