@@ -29,11 +29,14 @@ const CHROMIUM_CI_ARGS = [
 
 /* TEMPORARY: which flags let a CI runner draw to a WebGPU canvas. Removed
  * in the next commit. DEBUG makes the workers print Chromium's stderr. */
-const PROBES: Readonly<Record<string, readonly string[]>> = process.env.CI ? {
-  "probe-swiftshader-only": ["--enable-unsafe-webgpu", "--use-webgpu-adapter=swiftshader"],
-  "probe-angle": ["--enable-unsafe-webgpu", "--use-webgpu-adapter=swiftshader", "--use-angle=swiftshader", "--enable-unsafe-swiftshader"],
-  "probe-no-surface": ["--enable-unsafe-webgpu", "--enable-features=Vulkan", "--use-vulkan=swiftshader", "--use-webgpu-adapter=swiftshader", "--disable-vulkan-surface"],
-  "probe-angle-vulkan": ["--enable-unsafe-webgpu", "--enable-features=Vulkan", "--use-angle=vulkan", "--disable-vulkan-surface", "--ignore-gpu-blocklist"],
+const VULKAN = ["--enable-unsafe-webgpu", "--ignore-gpu-blocklist", "--enable-features=Vulkan"];
+interface Probe { readonly headless: boolean; readonly args: readonly string[] }
+const PROBES: Readonly<Record<string, Probe>> = process.env.CI ? {
+  "probe-xvfb-mesa": { headless: false, args: [...VULKAN, "--use-angle=vulkan"] },
+  "probe-xvfb-mesa-native": { headless: false, args: [...VULKAN, "--use-vulkan=native", "--use-angle=vulkan"] },
+  "probe-xvfb-swiftshader": { headless: false, args: [...VULKAN, "--use-vulkan=swiftshader", "--use-angle=swiftshader", "--use-webgpu-adapter=swiftshader"] },
+  "probe-headless-mesa": { headless: true, args: [...VULKAN, "--use-angle=vulkan"] },
+  "probe-headless-mesa-no-surface": { headless: true, args: [...VULKAN, "--use-angle=vulkan", "--disable-vulkan-surface"] },
 } : {};
 if (process.env.CI) process.env.DEBUG = "pw:browser";
 
@@ -56,11 +59,11 @@ export default defineConfig({
   },
   projects: [
     { name: "chromium", use: { ...devices["Desktop Chrome"], channel: CHROMIUM_CHANNEL, launchOptions: { args: process.env.CI ? CHROMIUM_CI_ARGS : [] } } },
-    ...Object.entries(PROBES).map(([name, args]) => ({
+    ...Object.entries(PROBES).map(([name, { headless, args }]) => ({
       name,
       testMatch: "framebuffer.spec.ts",
       retries: 0,
-      use: { ...devices["Desktop Chrome"], channel: CHROMIUM_CHANNEL, launchOptions: { args: [...args, "--enable-logging=stderr"] } },
+      use: { ...devices["Desktop Chrome"], headless, channel: CHROMIUM_CHANNEL, launchOptions: { args: [...args, "--enable-logging=stderr"] } },
     })),
     { name: "firefox",  use: { ...devices["Desktop Firefox"] } },
     { name: "webkit",   use: { ...devices["Desktop Safari"] } },
