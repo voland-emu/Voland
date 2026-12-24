@@ -862,7 +862,7 @@ Virtual time is one 64-bit cycle count. It backs `CNTVCT_EL0`, the `time:` servi
 
 - **Rounds, not sums** (v3.29). Each round advances virtual time by the quantum, because the cores run in parallel on hardware. Inside a round, a thread reading `CNTVCT_EL0` sees the round's start plus the cycles its own core has run so far, so the cores never disagree by more than one quantum. v3.28 added every thread's consumed budget to one counter, which made guest time run up to 3× fast whenever three threads were busy.
 - **Counter conversion.** Cycles are retired instructions, one each (Bounded execution, above). With `VT_CPU_HZ` = 1 020 000 000 and `VT_COUNTER_HZ` = 19 200 000 (`CNTFRQ_EL0`), counter ticks are `cycles × 8 / 425` and nanoseconds are `cycles × 50 / 51`. These are the reduced fractions, computed from the absolute cycle count, so the results are exact and monotonic and can't overflow in a session. This is "the scheduler's formula" that WASM_JIT.md J7.7 refers to; both backends call one shared C definition.
-- **Open, decided before Phase 2 closes:** the A57 retires more than one instruction per cycle on typical game code, so at one cycle per instruction a title that fits its frame budget on hardware can miss it in virtual time on any host. The knob is the cycles-per-instruction ratio (a faster virtual console), which vsync-locked titles tolerate. Measure it on the first titles that boot.
+- **Open, decided in Phase 4, once titles boot:** the A57 retires more than one instruction per cycle on typical game code, so at one cycle per instruction a title that fits its frame budget on hardware can miss it in virtual time on any host. The knob is the cycles-per-instruction ratio (a faster virtual console), which vsync-locked titles tolerate. Measure it on the first titles that boot.
 - **Idle skipping.** When no virtual core has a runnable thread, virtual time jumps to the earliest pending deadline: a timer, a sleep, a timeout, the next vsync or audio period. With no deadline pending, the scheduler is waiting on the host (a GPU completion, a lifecycle event) and reports idle to the driver (§6). WASM_JIT.md J17 question 6 proposed a `CPU_EXIT_YIELD` that would let a core spinning in WFE count as idle here; v3.47 decided against it for now ("As landed", below).
 - **Pacing.** Virtual time is authoritative; wall-clock time only throttles it. The scheduler never lets virtual time run more than one frame (1/60 s) ahead of wall-clock time since boot or the last resume. When it would, it reports idle until that wall time, and the driver waits (§6). When emulation is slower than real time, virtual time falls behind and the guest sees a slower console: whole frames, never skipped time, and no catch-up burst afterwards. Pausing stops both clocks. Two other browser Switch emulators instead jump virtual time forward to the wall clock when they fall behind, so the game drops frames and keeps its speed ([PRIOR_ART.md](PRIOR_ART.md)). Reviewed in v3.51 and not adopted: slow motion stays the default. A capped jump may be offered as an opt-in setting if players ask for it, never in deterministic mode.
 - **Deterministic mode.** Tests, voland-cli golden runs and interpreter-vs-JIT differentials turn the throttle off and keep idle skipping, so a run's result never depends on host speed (§3).
@@ -2651,6 +2651,7 @@ Build-verified: both the `native-noop` and `web` presets configure, compile, and
 - [ ] **vi: + buffer queue (nvnflinger)** — the present contract; without it Phase 4 has no screen
 - [ ] fsp-srv (RomFS on decrypted input), hid: **shared-memory writer (N independent npads + style bits — enables same-console multiplayer, §20)**, applet, time (virtual-time-backed)
 - [ ] Audio ring + AudioWorkletProcessor output (§14)
+- [ ] Cycles-per-instruction ratio, measured on the first titles that boot (§7)
 
 ### Phase 5 — Playable Core (+ Compatibility Database)
 
@@ -2786,11 +2787,13 @@ The format of this register is "what could go wrong," not "what will go wrong." 
 
 ### Changelog v3.53 → v3.54 (summary)
 
-- **§25 Phase 2 "Basic IPC routing"; the box is ticked.** Details in §12 "The call surface", as landed, with the deviations. Every Phase 2 box is now ticked, but the phase stays open: §7's cycles-per-instruction question is to be decided before it closes.
+- **§25 Phase 2 "Basic IPC routing"; the box is ticked.** Details in §12 "The call surface", as landed, with the deviations.
   - **§12 corrected:** a domain's object table belongs to all the sessions cloned from one another, not to a single session.
   - **Headers:** `ipc.h` gains the descriptor and domain wire constants, the framework's Results, `IPC_Buffer` with its accessors, `IPC_Domain`, and the session clone, convert and close calls. `Service_Interface` gains `pointer_buffer_size`, `retain` and `release`; `IPC_Request.guest_pid` becomes `pid`. `ipc_response_add_move_object` becomes `ipc_response_add_object`. `svc_thread.h` gains `svc_close_handle`, and `process.h` gains `PROCESS_GUEST_PROCESS_ID`.
   - **Result changed:** a malformed message now fails SendSyncRequest with InvalidCombination (`0xE801`), the kernel's own answer, instead of InvalidAddress.
   - **Tests:** `ipc_fixtures.h` gains libnx's Control, domain Close and a domain request with every descriptor kind, traced by hand. `ipc_test` covers the parser's bounds, the response writer, and session and domain lifetimes. `svc_ipc_test` drives a reference-counted test service through SendSyncRequest: control commands, domains and clones, both kinds of buffer, handles, and rollback on every failure path. 59 mutants: all caught but one, a retain on `sm:`'s object, which is not reference-counted.
+- **§25: Phase 2 closes and Phase 3 opens.** Every Phase 2 box is ticked. Real homebrew does not run yet: libnx's startup needs services that §25 places in Phase 4.
+- **§7, §25: the cycles-per-instruction decision moves to Phase 4.** It was due before Phase 2 closed, yet it is to be measured on the first titles that boot, which is Phase 4.
 
 ### Changelog v3.52 → v3.53 (summary)
 

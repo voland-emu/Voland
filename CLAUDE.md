@@ -7,7 +7,7 @@ writing code — section numbers are cited below.
 
 ## Current phase
 
-**Phase 2 — First Instructions.** Task list: DESIGN.md §25. Phases 0 and 1
+**Phase 3 — First Pixels.** Task list: DESIGN.md §25. Phases 0, 1 and 2
 are complete. Do not start work belonging to a later phase, even if it seems
 adjacent.
 <!-- Maintainer updates this line at each phase gate. -->
