@@ -16,7 +16,8 @@ export type MainToCPUMessage =
   | { readonly type: "load"; readonly file: File } // lifecycle: a File handle, never file bytes
   | { readonly type: "pause" }
   | { readonly type: "resume" }
-  | { readonly type: "halt" };
+  | { readonly type: "halt" }
+  | { readonly type: "test-frame" }; // diagnostic, one-shot: the frame itself goes through the §6 slots
 
 export type CPUToMainMessage =
   | { readonly type: "layout"; readonly layout: MemoryLayout }
@@ -40,5 +41,6 @@ export type MainToGPUMessage =
 
 export type GPUToMainMessage =
   | { readonly type: "ready"; readonly adapterName: string | null }
+  | { readonly type: "presenting" } // once: the first frame is on the canvas
   | { readonly type: "log"; readonly level: LogLevel; readonly message: string }
   | { readonly type: "error"; readonly message: string };

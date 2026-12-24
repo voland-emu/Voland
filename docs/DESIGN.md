@@ -245,6 +245,7 @@ voland/
         nso.{h,c}              # NSO executables (LZ4 segments) — uses third_party/lz4
         nro.{h,c}              # homebrew format (Phase 2 goal)
     gpu/
+      framebuffer.{h,c}      # §6 framebuffer slots: publish / consume
       gpu.h  gpu.c
       command_stream.{h,c}   # versioned command records for the GPU ring (§13)
       completion.{h,c}       # GPU→CPU completion ring: syncpoints/fences (§13)
@@ -726,9 +727,10 @@ The v2 design serialized CPU and GPU: CPU emulated a frame, waited for the GPU t
 FRAMEBUFFER_SLOT_BASE:
   +0    publish counter (u32, atomic): count of frames published by CPU
   +4    consume counter (u32, atomic): count of frames consumed by GPU
-  +8    slot metadata ×2 (width, height, format, guest source info)
-  +N    framebuffer slot 0
-  +M    framebuffer slot 1
+  +8    slot metadata ×2, 24 bytes each: width, height, format, reserved (u32),
+        guest address the frame was copied from (u64, diagnostics)
+  +128  framebuffer slot 0: tightly packed RGBA8 rows, room for 1920×1080
+  +128 + 1920·1080·4   framebuffer slot 1
 ```
 
 - CPU finishes frame N → writes into slot `N % 2` → atomic-increments publish counter → `Atomics.notify` → **immediately begins frame N+1**.
@@ -737,6 +739,15 @@ FRAMEBUFFER_SLOT_BASE:
 - The rule is safe because, for the publish value P the GPU read, it reads slot `(P-1) % 2`. The CPU writes that slot again only for frame P+1, which needs `publish - consume < 2`, so consume ≥ P, which the GPU stores only after it has finished reading.
 
 If the GPU falls behind, the newest-slot rule means it presents the latest frame and skips stale ones, which is the correct behavior for an emulator (latency beats completeness).
+
+**As landed (v3.56).**
+
+- **Core:** `core/gpu/framebuffer.{h,c}`. A producer calls `framebuffer_begin()`, which returns NULL while both slots are taken, writes linear RGBA8 pixels, then calls `framebuffer_publish()`. The core wakes the GPU worker itself with `memory.atomic.notify`, so publishing needs no call into JS. The header also has the consumer half, for native frontends and the tests.
+- **GPU worker:** `src/presenter.ts` is the loop and `src/blit-renderer.ts` draws. After each frame the loop waits for the next display refresh. That skips stale frames when the guest outruns the display, and it keeps the worker's event loop running: a loop that never awaits anything pending would starve it.
+- **Scaling:** the canvas takes the frame's size, and CSS (`object-fit: contain`) scales it to the window. The `resize` message is not used by this path.
+- **Shell:** the opaque UI shell covers the canvas, so the GPU worker posts one `presenting` message with its first frame and the shell hides. It returns when the guest stops or halts. An in-game menu comes with the settings UI.
+- **Test frame:** no guest can draw before `vi:` (Phase 4), so `emulator_publish_test_frame_ffi` publishes a diagnostic frame through the real handoff. `e2e/framebuffer.spec.ts` publishes five and checks the colours in a screenshot.
+- **Not yet:** the guest's buffer queue is Phase 4, so nothing holds a frame back; a producer that gets NULL has to keep its frame itself.
 
 This blit-style handoff is the Phase 3 rendering path. From Phase 4 the GPU command ring (§13) carries real rendering; the framebuffer slots remain for the final present of software-composited surfaces.
 
@@ -1662,7 +1673,7 @@ Three gates before renderer C is written (Phase 3 spike; clean fallback = the TS
 
    Either way, the renderer's heap is a line in §4's host budget.
 
-WebGPU-in-worker (transferred OffscreenCanvas, `getContext("webgpu")`, adapter/device, render pass inside a DedicatedWorker) is verified working on current Chromium, Firefox, and Safari 26; the Playwright matrix is meant to assert it per engine as a regression guard (today it runs Chromium only and no test covers WebGPU; §16 browser table), since worker-context capabilities have shifted across Safari point releases before.
+WebGPU-in-worker (transferred OffscreenCanvas, `getContext("webgpu")`, adapter/device, render pass inside a DedicatedWorker) is verified working on current Chromium, Firefox, and Safari 26; the Playwright matrix is meant to assert it per engine as a regression guard (since v3.56 `e2e/framebuffer.spec.ts` draws a frame wherever the engine offers an adapter, which in CI is Chromium with its software adapter; §16 browser table), since worker-context capabilities have shifted across Safari point releases before.
 
 Frame interpolation is removed (see §1.5): the premise that motion vectors could be harvested from the Maxwell engine was false.
 
@@ -2081,7 +2092,7 @@ One table for every browser fact this document relies on.
 | Wasm SIMD128 | §10, §24 | 91 | 89 | 16.4 | — |
 | `Atomics.waitAsync` | §6 | 87 | 145 | 16.4 | — |
 | WebGPU | §13 | 113 | 141 (Windows; Linux and Android rolling out) | 26 | — |
-| WebGPU in a worker (transferred `OffscreenCanvas`) | §6, §13 | current | current | 26 | — (checked by hand, §13) |
+| WebGPU in a worker (transferred `OffscreenCanvas`) | §6, §13 | current | current | 26 | Chromium in CI (software adapter, v3.56); others where an adapter exists |
 | OPFS sync access handles in workers | §15 | 102 | 111 | to verify | — |
 | Web Locks | §16 | 69 | 96 | 15.4 | — |
 | AudioWorklet | §14 | 66 | 76 | 14.1 | — |
@@ -2559,7 +2570,8 @@ if(EMSCRIPTEN)
                             '_emulator_load_program_ffi','_emulator_last_error_ffi',
                             '_emulator_run_slice_ffi','_emulator_slice_timeout_ms_ffi',
                             '_emulator_slice_stop_reason_ffi','_emulator_slice_stop_pc_ffi',
-                            '_emulator_pause_ffi','_emulator_resume_ffi']"
+                            '_emulator_pause_ffi','_emulator_resume_ffi',
+                            '_emulator_publish_test_frame_ffi']"
     "-sEXPORTED_RUNTIME_METHODS=['ccall','cwrap']"
   )
 endif()
@@ -2639,8 +2651,8 @@ Build-verified: both the `native-noop` and `web` presets configure, compile, and
 
 - [ ] Minimal nvdrv stub (nvmap + channel submit) + **syncpoint skeleton over the GPU completion ring**
 - [ ] NVDEC/VIC **syncpoint-signalling stub** (black frames that complete — cutscene titles deadlock without it, §13)
-- [ ] Framebuffer-blit path: double-buffered slots + publish counters (§6)
-- [ ] WebGPU renderer (texture upload + fullscreen quad), `Atomics.waitAsync` consumer
+- [x] Framebuffer-blit path: double-buffered slots + publish counters (§6). *v3.56: `core/gpu/framebuffer.{h,c}` and `bindings/framebuffer.ts` (§6 "As landed").*
+- [x] WebGPU renderer (texture upload + fullscreen quad), `Atomics.waitAsync` consumer. *v3.56: `src/presenter.ts` and `src/blit-renderer.ts` in the GPU worker. It shows the core's diagnostic frame; guest frames need `vi:` (Phase 4).*
 - [ ] Renderer spike against §13's three gates (pointers above 2 GiB, per-call marshalling, two modules in one memory)
 - [ ] **voland-cli headless runner** (Dawn offscreen, golden-image hashing) — the native test harness (§17)
 
@@ -2781,9 +2793,19 @@ The format of this register is "what could go wrong," not "what will go wrong." 
 
 ---
 
-*Document version: 3.54.0*
+*Document version: 3.56.0*
 *Last updated: December 2026*
 *Maintained by: proxy-alt and Null6598*
+
+### Changelog v3.55 → v3.56 (summary)
+
+- **§25 Phase 3 "Framebuffer-blit path" and "WebGPU renderer"; both boxes are ticked.** Details in §6 "Frame handoff", as landed.
+  - **Headers:** new `gpu/framebuffer.h`. `layout_create()` zeroes the framebuffer region's header, so a new layout never starts with a stale frame pending.
+  - **Exports:** `emulator_publish_test_frame_ffi` (§24).
+  - **Messages:** `test-frame` (main to CPU worker, one-shot diagnostic) and `presenting` (GPU worker to main, once). Frames never cross `postMessage`.
+  - **Web:** the `Atomics.waitAsync` helper moved from `cpu.worker.ts` to `src/wait-async.ts`, and both workers use it.
+  - **CI:** Chromium runs with its software WebGPU adapter, so WebGPU in a worker is asserted for the first time.
+  - **Tests:** `framebuffer_test` (byte layout, slot order, backpressure, newest frame, counter wrap, rejected frames, a producer thread), `wasm_entry_test`, `tests/unit/{framebuffer,presenter}.test.ts` and `e2e/framebuffer.spec.ts`.
 
 ### Changelog v3.53 → v3.54 (summary)
 

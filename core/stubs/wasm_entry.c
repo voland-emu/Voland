@@ -12,6 +12,7 @@
 #include "common/layout.h"
 #include "common/log.h"
 #include "emulator.h"
+#include "gpu/framebuffer.h"
 #include "hle/kernel/scheduler.h"
 #include "hle/loader/byte_source.h"
 
@@ -46,6 +47,7 @@ EXPORT uint32_t emulator_slice_stop_reason_ffi(void);
 EXPORT double emulator_slice_stop_pc_ffi(void);
 EXPORT void emulator_pause_ffi(void);
 EXPORT void emulator_resume_ffi(void);
+EXPORT int emulator_publish_test_frame_ffi(void);
 EXPORT uintptr_t layout_get_ffi(void);
 EXPORT int emulator_load_program_ffi(double size, uint32_t aslr_seed);
 EXPORT const char *emulator_last_error_ffi(void);
@@ -290,6 +292,36 @@ EXPORT void emulator_resume_ffi(void)
 {
   if (g_initialised)
     emulator_resume(&g_emulator);
+}
+
+/* Diagnostic: publishes one 1280x720 test frame through the real §6
+ * handoff, so the path to the screen can be checked before any guest can
+ * draw (vi: is Phase 4). Quadrants: red, green / blue, white, which makes a
+ * flipped image or swapped channels visible. Returns 1 if it was
+ * published, 0 if both slots are taken or there is no emulator. */
+#define TEST_FRAME_WIDTH 1280u
+#define TEST_FRAME_HEIGHT 720u
+#define TEST_FRAME_CHANNELS 4u
+
+EXPORT int emulator_publish_test_frame_ffi(void)
+{
+  static const uint8_t quadrants[4][TEST_FRAME_CHANNELS] = {
+      {255, 0, 0, 255}, {0, 255, 0, 255}, {0, 0, 255, 255}, {255, 255, 255, 255}};
+  uint8_t *pixel = framebuffer_begin();
+  if (!pixel)
+    return 0;
+  for (uint32_t y = 0; y < TEST_FRAME_HEIGHT; y++)
+  {
+    for (uint32_t x = 0; x < TEST_FRAME_WIDTH; x++)
+    {
+      const uint32_t quadrant = (y >= TEST_FRAME_HEIGHT / 2 ? 2u : 0u) + (x >= TEST_FRAME_WIDTH / 2 ? 1u : 0u);
+      memcpy(pixel, quadrants[quadrant], TEST_FRAME_CHANNELS);
+      pixel += TEST_FRAME_CHANNELS;
+    }
+  }
+  const Framebuffer_Info info = {
+      .width = TEST_FRAME_WIDTH, .height = TEST_FRAME_HEIGHT, .format = FRAMEBUFFER_FORMAT_RGBA8};
+  return framebuffer_publish(&info).code == RESULT_OK;
 }
 
 #if !defined(__EMSCRIPTEN__) && !defined(VOLAND_WASM_ENTRY_TEST)

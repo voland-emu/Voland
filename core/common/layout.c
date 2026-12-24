@@ -161,6 +161,9 @@ Error layout_create(void) {
    * keeps that read meaningful across a destroy/recreate. */
   memset(control_region, 0, LAYOUT_CONTROL_REGION_SIZE);
 
+  /* No frame pending: publish == consume, and no stale slot metadata (§6). */
+  memset(framebuffer, 0, LAYOUT_FRAMEBUFFER_HEADER_BYTES);
+
   g_storage = storage;
 
   g_layout.guest_ram_base           = (uint64_t)(uintptr_t)g_storage.guest_ram;

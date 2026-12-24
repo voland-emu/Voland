@@ -19,6 +19,11 @@ add_executable(input_region_test input_region_test.c)
 target_link_libraries(input_region_test PRIVATE switch_core Threads::Threads)
 add_test(NAME input_region_test COMMAND input_region_test)
 
+# Framebuffer slots (§6): the stress test runs a producer thread.
+add_executable(framebuffer_test framebuffer_test.c)
+target_link_libraries(framebuffer_test PRIVATE switch_core Threads::Threads)
+add_test(NAME framebuffer_test COMMAND framebuffer_test)
+
 add_executable(vmm_test vmm_test.c)
 target_link_libraries(vmm_test PRIVATE switch_core)
 add_test(NAME vmm_test COMMAND vmm_test)
