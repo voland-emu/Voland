@@ -157,6 +157,8 @@ Error layout_create(void) {
    * word), so zero them here instead of relying on fresh pages being zero. */
   memset(input_region, 0, LAYOUT_INPUT_REGION_SIZE);
   memset(output_region, 0, LAYOUT_OUTPUT_REGION_SIZE);
+  /* The frame counters (§6) start at zero; the pixels need no clearing. */
+  memset(framebuffer, 0, LAYOUT_FRAMEBUFFER_HEADER_BYTES);
   /* The driver's first wait compares against the wake word it read; zero
    * keeps that read meaningful across a destroy/recreate. */
   memset(control_region, 0, LAYOUT_CONTROL_REGION_SIZE);

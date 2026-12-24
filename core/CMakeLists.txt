@@ -29,6 +29,7 @@ set(SWITCH_CORE_SOURCES
   hle/kernel/scheduler.c
   hle/services/sm/sm.c
   hle/services/hid/input_region.c
+  gpu/frame_slots.c
   hle/loader/byte_source.c
   hle/loader/nca_parse.c
   hle/loader/exefs.c
@@ -87,6 +88,7 @@ set(SWITCH_CORE_PUBLIC_HEADERS
   hle/kernel/thread.h
   hle/kernel/scheduler.h
   hle/services/sm/sm.h
+  gpu/frame_slots.h
   hle/loader/byte_source.h
   hle/loader/nca_parse.h
   hle/loader/exefs.h

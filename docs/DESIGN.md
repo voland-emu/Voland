@@ -246,6 +246,7 @@ voland/
         nro.{h,c}              # homebrew format (Phase 2 goal)
     gpu/
       gpu.h  gpu.c
+      frame_slots.{h,c}      # finished frames to the presenter: 2 slots (§6)
       command_stream.{h,c}   # versioned command records for the GPU ring (§13)
       completion.{h,c}       # GPU→CPU completion ring: syncpoints/fences (§13)
       engines/
@@ -289,6 +290,7 @@ voland/
     bindings/
       core.ts                # typed WASM exports
       layout.ts              # linear-memory region offsets (mirrors common/layout.h)
+      frame_slots.ts         # frame consumer (mirrors gpu/frame_slots.h, §6)
       protocol.ts            # worker message protocol types
     workers/
       cpu.worker.ts          # instantiates core module, runs scheduler loop
@@ -726,9 +728,9 @@ The v2 design serialized CPU and GPU: CPU emulated a frame, waited for the GPU t
 FRAMEBUFFER_SLOT_BASE:
   +0    publish counter (u32, atomic): count of frames published by CPU
   +4    consume counter (u32, atomic): count of frames consumed by GPU
-  +8    slot metadata ×2 (width, height, format, guest source info)
-  +N    framebuffer slot 0
-  +M    framebuffer slot 1
+  +8    slot metadata ×2 (width, height, format, reserved; u32 each)
+  +128  framebuffer slot 0 (1920×1080×4 bytes)
+  +128 + 8294400  framebuffer slot 1
 ```
 
 - CPU finishes frame N → writes into slot `N % 2` → atomic-increments publish counter → `Atomics.notify` → **immediately begins frame N+1**.
@@ -739,6 +741,13 @@ FRAMEBUFFER_SLOT_BASE:
 If the GPU falls behind, the newest-slot rule means it presents the latest frame and skips stale ones, which is the correct behavior for an emulator (latency beats completeness).
 
 This blit-style handoff is the Phase 3 rendering path. From Phase 4 the GPU command ring (§13) carries real rendering; the framebuffer slots remain for the final present of software-composited surfaces.
+
+*As landed (v3.55, Phase 3).* `core/gpu/frame_slots.{h,c}` is the producer, plus the consumer `voland-cli` will use; `platform/web/bindings/frame_slots.ts` is the web consumer. No guest service publishes frames before `vi:` (Phase 4), and nothing presents them before the WebGPU renderer (§25).
+
+- **The producer does the pixel work.** A slot holds what the display shows: top row first, rows tightly packed, crop and flip applied, linear, bytes already display-encoded. The producer walks every row to copy it out of guest memory anyway, so consumers upload a slot as is.
+- **RGBA8 is the only format.** The producer converts anything else; a second format would be a new value, not a layout change. The metadata's undefined "guest source info" is dropped, which leaves one reserved word.
+- **The counters outlive programs.** They start at zero with the layout and are not reset by a load, so the consumer keeps its position.
+- **The consumer must never stop consuming.** If it did, both slots would stay full and the guest would wait for a buffer forever. A GPU Worker without a usable device (never acquired, or lost) still acquires and releases frames, and drops them.
 
 ### CPU worker driver: slices, yields, idle (v3.29)
 
@@ -2639,7 +2648,7 @@ Build-verified: both the `native-noop` and `web` presets configure, compile, and
 
 - [ ] Minimal nvdrv stub (nvmap + channel submit) + **syncpoint skeleton over the GPU completion ring**
 - [ ] NVDEC/VIC **syncpoint-signalling stub** (black frames that complete — cutscene titles deadlock without it, §13)
-- [ ] Framebuffer-blit path: double-buffered slots + publish counters (§6)
+- [x] Framebuffer-blit path: double-buffered slots + publish counters (§6). *v3.55: `core/gpu/frame_slots.{h,c}` and its web consumer `bindings/frame_slots.ts`. Nothing is on screen until the renderer below.*
 - [ ] WebGPU renderer (texture upload + fullscreen quad), `Atomics.waitAsync` consumer
 - [ ] Renderer spike against §13's three gates (pointers above 2 GiB, per-call marshalling, two modules in one memory)
 - [ ] **voland-cli headless runner** (Dawn offscreen, golden-image hashing) — the native test harness (§17)
@@ -2781,9 +2790,17 @@ The format of this register is "what could go wrong," not "what will go wrong." 
 
 ---
 
-*Document version: 3.54.0*
+*Document version: 3.55.0*
 *Last updated: December 2026*
 *Maintained by: proxy-alt and Null6598*
+
+### Changelog v3.54 → v3.55 (summary)
+
+- **§25 Phase 3 "Framebuffer-blit path"; the box is ticked.** Details in §6 "Frame handoff", as landed.
+  - **§6 changed:** the slot offsets are fixed, and the undefined "guest source info" metadata is dropped. New rule: the GPU Worker keeps consuming frames even without a usable device.
+  - **Headers:** `core/gpu/frame_slots.h` is new. `layout_create` now zeroes the framebuffer header.
+  - **Web:** `bindings/frame_slots.ts` is new. `tsconfig.json` sets `allowImportingTsExtensions` (and the `noEmit` it requires), because Node's type stripping needs the `.ts` in a runtime import between bindings.
+  - **Tests:** `frame_slots_test` covers the protocol, wire offsets, counter wraparound and a two-thread stress; `frame_slots.test.ts` covers the web consumer against the same offsets.
 
 ### Changelog v3.53 → v3.54 (summary)
 

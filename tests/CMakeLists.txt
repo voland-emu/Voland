@@ -19,6 +19,11 @@ add_executable(input_region_test input_region_test.c)
 target_link_libraries(input_region_test PRIVATE switch_core Threads::Threads)
 add_test(NAME input_region_test COMMAND input_region_test)
 
+# Framebuffer slots (§6): same pthreads-only stress arrangement.
+add_executable(frame_slots_test frame_slots_test.c)
+target_link_libraries(frame_slots_test PRIVATE switch_core Threads::Threads)
+add_test(NAME frame_slots_test COMMAND frame_slots_test)
+
 add_executable(vmm_test vmm_test.c)
 target_link_libraries(vmm_test PRIVATE switch_core)
 add_test(NAME vmm_test COMMAND vmm_test)
