@@ -1,0 +1,171 @@
+/* platform/cli/cli.h: whole commands in process, by their report line,
+ * messages and exit code. No GPU: offscreen_test covers that. */
+#define CHECK_NAME "cli_test"
+#include "check.h"
+
+#include "cli.h"
+#include "cli_programs.h"
+#include "cpu/cpu.h"
+#include "frame_image.h"
+#include "offscreen.h"
+
+#define PROGRAM_PATH "cli_test.nro"
+#define DUMP_PATH "cli_test.ppm"
+#define OUT_PATH "cli_test.out"
+#define ERR_PATH "cli_test.err"
+#define TEXT_BYTES 4096
+#define MAX_ARGS 16
+
+/* The test frame's canonical image, hashed with Python's hashlib. */
+#define GOLDEN "6056b7c29f70ea8661a50700a574faf45bb42d60bb44afe0ec64c90ba681b1e3"
+#define WRONG "0056b7c29f70ea8661a50700a574faf45bb42d60bb44afe0ec64c90ba681b1e3"
+#define TEST_FRAME_LINE "outcome=test-frame frames=1 hash=" GOLDEN "\n"
+
+static char g_out[TEXT_BYTES];
+static char g_err[TEXT_BYTES];
+
+static void read_all(FILE *file, char text[TEXT_BYTES]) {
+  rewind(file);
+  const size_t length = fread(text, 1, TEXT_BYTES - 1, file);
+  text[length] = '\0';
+  CHECK(fclose(file) == 0);
+}
+
+static Cli_Exit run(const char *const *args) {
+  const char *argv[MAX_ARGS] = {"voland-cli"};
+  int argc = 1;
+  while (args[argc - 1]) {
+    CHECK(argc < MAX_ARGS);
+    argv[argc] = args[argc - 1];
+    argc++;
+  }
+  FILE *out = fopen(OUT_PATH, "w+b");
+  FILE *err = fopen(ERR_PATH, "w+b");
+  CHECK(out != NULL && err != NULL);
+  const Cli_Exit code = cli_main(argc, argv, out, err);
+  read_all(out, g_out);
+  read_all(err, g_err);
+  return code;
+}
+#define RUN(...) run((const char *const[]){__VA_ARGS__, NULL})
+
+static void save(const void *data, size_t size) {
+  FILE *file = fopen(PROGRAM_PATH, "wb");
+  CHECK(file != NULL);
+  CHECK(fwrite(data, 1, size, file) == size && fclose(file) == 0);
+}
+
+static void save_program(const uint32_t *code, size_t size) {
+  Fixture_Buffer image;
+  build_program(code, size, &image);
+  save(image.bytes, image.size);
+  fixture_buffer_free(&image);
+}
+#define SAVE_PROGRAM(code) save_program(code, sizeof(code))
+
+static bool file_exists(const char *path) {
+  FILE *file = fopen(path, "rb");
+  if (file) (void)fclose(file);
+  return file != NULL;
+}
+
+static void test_usage(void) {
+  CHECK(RUN("help") == CLI_EXIT_OK && strstr(g_out, "usage:") && g_err[0] == '\0');
+  CHECK(RUN("run") == CLI_EXIT_USAGE && g_out[0] == '\0');
+  CHECK(strstr(g_err, "run needs a file") && strstr(g_err, "usage:"));
+}
+
+static void test_test_frame(void) {
+  CHECK(RUN("test-frame") == CLI_EXIT_OK && strcmp(g_out, TEST_FRAME_LINE) == 0 && g_err[0] == '\0');
+  CHECK(RUN("test-frame", "--expect-hash", GOLDEN) == CLI_EXIT_OK);
+  CHECK(!file_exists(DUMP_PATH));
+
+  /* A mismatch still reports the real hash and writes the dump. */
+  CHECK(RUN("test-frame", "--expect-hash", WRONG, "--dump-frame", DUMP_PATH) == CLI_EXIT_HASH_MISMATCH);
+  CHECK(strcmp(g_out, TEST_FRAME_LINE) == 0 && strstr(g_err, WRONG));
+  FILE *dump = fopen(DUMP_PATH, "rb");
+  CHECK(dump != NULL);
+  char start[16] = "";
+  CHECK(fread(start, 1, 15, dump) == 15 && memcmp(start, "P6\n1280 720\n255", 15) == 0);
+  CHECK(fseek(dump, 0, SEEK_END) == 0 && ftell(dump) == 16 + 1280 * 720 * 3);
+  CHECK(fclose(dump) == 0 && remove(DUMP_PATH) == 0);
+
+  CHECK(RUN("test-frame", "--dump-frame", "no-such-folder/f.ppm") == CLI_EXIT_HOST_ERROR);
+  CHECK(strcmp(g_out, TEST_FRAME_LINE) == 0 && strstr(g_err, "no-such-folder/f.ppm"));
+  if (!offscreen_available()) {
+    CHECK(RUN("test-frame", "--renderer", "webgpu") == CLI_EXIT_NO_GPU);
+    CHECK(g_out[0] == '\0' && strstr(g_err, "native-cli"));
+  }
+}
+
+static void test_refused_files(void) {
+  CHECK(RUN("run", "no-such-file.nro") == CLI_EXIT_LOAD_FAILED);
+  CHECK(g_out[0] == '\0' && strstr(g_err, "no-such-file.nro"));
+  /* High-entropy bytes, as an encrypted dump has: refused, never decoded. */
+  static uint8_t noise[0x4000];
+  uint32_t x = 1;
+  for (size_t i = 0; i < sizeof noise; i++) {
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    noise[i] = (uint8_t)x;
+  }
+  save(noise, sizeof noise);
+  CHECK(RUN("run", PROGRAM_PATH) == CLI_EXIT_LOAD_FAILED && g_out[0] == '\0');
+  CHECK(strstr(g_err, PROGRAM_PATH) && strstr(g_err, "crypt"));
+}
+
+/* The report line starts with `start`. */
+static bool reports(const char *start) {
+  const char *newline = strchr(g_out, '\n');
+  return strncmp(g_out, start, strlen(start)) == 0 && newline && newline[1] == '\0';
+}
+
+static void test_runs(void) {
+  SAVE_PROGRAM(k_program_exit);
+  CHECK(RUN("run", PROGRAM_PATH) == CLI_EXIT_OK);
+  CHECK(reports("outcome=exited frames=0 virtual_ms=") && !strstr(g_out, "hash") && !strstr(g_out, "pc="));
+  CHECK(g_err[0] == '\0');
+  /* It ended without what was asked of it. */
+  CHECK(RUN("run", PROGRAM_PATH, "--frames", "1") == CLI_EXIT_GOAL_MISSED && reports("outcome=exited"));
+  CHECK(RUN("run", PROGRAM_PATH, "--expect-hash", GOLDEN) == CLI_EXIT_GOAL_MISSED);
+  CHECK(RUN("run", PROGRAM_PATH, "--dump-frame", DUMP_PATH) == CLI_EXIT_GOAL_MISSED);
+  CHECK(!file_exists(DUMP_PATH) && strstr(g_err, "showed none"));
+
+  /* Homebrew loads at the start of the code region: 0x8000000. */
+  SAVE_PROGRAM(k_program_break);
+  CHECK(RUN("run", PROGRAM_PATH) == CLI_EXIT_GUEST_STOPPED);
+  CHECK(reports("outcome=stopped frames=0 virtual_ms="));
+  CHECK(strstr(g_out, " reason=breakpoint pc=0x8000084 thread="));
+  /* The guest's stop outranks the missing frame. */
+  CHECK(RUN("run", PROGRAM_PATH, "--expect-hash", GOLDEN) == CLI_EXIT_GUEST_STOPPED);
+  CHECK(RUN("run", PROGRAM_PATH, "--aslr-seed", "81985529216486895") == CLI_EXIT_GUEST_STOPPED);
+  CHECK(!strstr(g_out, "pc=0x8000084"));
+
+  SAVE_PROGRAM(k_program_fault);
+  CHECK(RUN("run", PROGRAM_PATH) == CLI_EXIT_GUEST_STOPPED);
+  CHECK(strstr(g_out, " reason=fault pc=0x8000084 thread="));
+
+  SAVE_PROGRAM(k_program_wait_forever);
+  CHECK(RUN("run", PROGRAM_PATH) == CLI_EXIT_DEADLOCK && reports("outcome=deadlock frames=0 "));
+
+  SAVE_PROGRAM(k_program_loop);
+  CHECK(RUN("run", PROGRAM_PATH, "--max-ms", "25") == CLI_EXIT_TIME_LIMIT);
+  CHECK(strcmp(g_out, "outcome=time-limit frames=0 virtual_ms=25\n") == 0);
+}
+
+int main(void) {
+  test_usage();
+  test_test_frame();
+  test_refused_files();
+  if (strcmp(cpu_get_active_backend()->name, "interpreter") == 0) {
+    test_runs();
+  } else {
+    printf("[" CHECK_NAME "] this backend does not execute; the runs are skipped\n");
+  }
+  (void)remove(PROGRAM_PATH);
+  (void)remove(OUT_PATH);
+  (void)remove(ERR_PATH);
+  printf("[" CHECK_NAME "] ok\n");
+  return 0;
+}

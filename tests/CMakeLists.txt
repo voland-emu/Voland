@@ -50,6 +50,28 @@ foreach(loader_test byte_source_test exefs_test romfs_test npdm_test nca_parse_t
   add_test(NAME ${loader_test} COMMAND ${loader_test})
 endforeach()
 
+# voland-cli (§17): the parts, then whole commands in process.
+foreach(cli_unit_test cli_options_test frame_image_test file_source_test runner_test cli_test)
+  add_executable(${cli_unit_test} ${cli_unit_test}.c)
+  target_link_libraries(${cli_unit_test} PRIVATE voland_cli loader_fixtures)
+  target_compile_definitions(${cli_unit_test} PRIVATE
+    $<$<C_COMPILER_ID:MSVC>:_CRT_SECURE_NO_WARNINGS>)
+  add_test(NAME ${cli_unit_test} COMMAND ${cli_unit_test})
+endforeach()
+
+# The same picture through a real WebGPU adapter. Skipped where there is
+# none; CI's native-cli job checks first that its runner has one.
+if(GPU_BACKEND STREQUAL "webgpu")
+  add_executable(offscreen_test offscreen_test.c)
+  target_link_libraries(offscreen_test PRIVATE voland_cli)
+  add_test(NAME offscreen_test COMMAND offscreen_test)
+  set_tests_properties(offscreen_test PROPERTIES SKIP_RETURN_CODE 77)
+  # The program itself, against the golden hash; 8 is CLI_EXIT_NO_GPU.
+  add_test(NAME voland_cli_webgpu COMMAND voland-cli test-frame --renderer webgpu
+    --expect-hash 6056b7c29f70ea8661a50700a574faf45bb42d60bb44afe0ec64c90ba681b1e3)
+  set_tests_properties(voland_cli_webgpu PROPERTIES SKIP_RETURN_CODE 8)
+endif()
+
 # The §6 driver FFI (core/stubs/wasm_entry.c), compiled natively: the test
 # includes the entry translation unit itself (VOLAND_WASM_ENTRY_TEST).
 add_executable(wasm_entry_test wasm_entry_test.c)

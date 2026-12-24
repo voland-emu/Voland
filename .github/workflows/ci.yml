@@ -81,6 +81,29 @@ jobs:
       - name: Test
         run: ctest --preset native-interpreter
 
+  # voland-cli with offscreen WebGPU (DESIGN.md §17, §24): Dawn over Mesa's
+  # software Vulkan driver, so no GPU is needed. The tests skip without an
+  # adapter, so the golden frame is drawn first: that step fails instead.
+  native-cli:
+    name: native-cli (Linux, software Vulkan)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: seanmiddleditch/gha-setup-ninja@v6
+      - name: Install the software Vulkan driver
+        run: sudo apt-get update && sudo apt-get install -y libvulkan1 mesa-vulkan-drivers
+      - name: Configure
+        run: cmake --preset native-cli
+      - name: Build
+        run: cmake --build --preset native-cli
+      - name: Draw the golden frame
+        run: >-
+          build/native-cli/platform/cli/voland-cli test-frame --renderer webgpu --log info
+          --expect-hash 6056b7c29f70ea8661a50700a574faf45bb42d60bb44afe0ec64c90ba681b1e3
+      - name: Test
+        run: ctest --preset native-cli
+
   web-core:
     name: web (Emscripten)
     runs-on: ubuntu-latest

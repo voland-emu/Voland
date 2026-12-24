@@ -25,6 +25,19 @@
       }
     },
     {
+      "name": "native-cli",
+      "displayName": "Native (interpreter backend, voland-cli with WebGPU)",
+      "description": "Adds offscreen WebGPU to voland-cli (docs/DESIGN.md section 17). Downloads a pinned Dawn release on the first configure and needs a C++ compiler to link it.",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/native-cli",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CPU_BACKEND": "interpreter",
+        "GPU_BACKEND": "webgpu",
+        "CMAKE_MSVC_RUNTIME_LIBRARY": "MultiThreadedDLL"
+      }
+    },
+    {
       "name": "web",
       "displayName": "Web (Emscripten)",
       "description": "WASM build per docs/DESIGN.md §24. Requires $EMSDK to be set - run emsdk_env.{sh,ps1,bat} first.",
@@ -40,6 +53,7 @@
   "buildPresets": [
     { "name": "native-noop", "configurePreset": "native-noop" },
     { "name": "native-interpreter", "configurePreset": "native-interpreter" },
+    { "name": "native-cli", "configurePreset": "native-cli" },
     { "name": "web", "configurePreset": "web" }
   ],
   "testPresets": [
@@ -52,6 +66,12 @@
     {
       "name": "native-interpreter",
       "configurePreset": "native-interpreter",
+      "output": { "outputOnFailure": true },
+      "execution": { "noTestsAction": "error", "stopOnFailure": true }
+    },
+    {
+      "name": "native-cli",
+      "configurePreset": "native-cli",
       "output": { "outputOnFailure": true },
       "execution": { "noTestsAction": "error", "stopOnFailure": true }
     }

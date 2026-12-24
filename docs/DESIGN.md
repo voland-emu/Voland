@@ -320,7 +320,8 @@ voland/
 
   platform/{ios,macos,tvos,visionos}/  # SwiftUI + Metal
   platform/{android,android-tv}/       # Jetpack Compose + Vulkan
-  platform/{windows,linux}/            # voland-cli (no Qt; §17) + Qt GUI
+  platform/cli/                        # voland-cli (no Qt; §17), every native host
+  platform/{windows,linux}/            # Qt GUI over the voland-cli core
                                        # renderer: Dawn/wgpu-native (§13)
 
   companion/                 # self-hostable Node.js server (§20): signalling,
@@ -799,7 +800,7 @@ async function drive(core: Core, control: Int32Array): Promise<void> {
 - **Slice length.** A slice is measured in virtual time, so the driver steers it toward 4 ms of wall time: 1–16 virtual ms, at most doubled or halved per slice, measured only on RUNNING slices.
 - **IDLE includes paced slices that ran.** When the pacer stops a slice partway (§7), the slice reports IDLE with a short timeout even though rounds ran in it; the driver waits and goes on. This is why progress is measured by the heartbeat, not by counting RUNNING slices.
 - **Engines without `Atomics.waitAsync`** (it is ES2024) poll every 4 ms instead: each poll is one cheap IDLE slice, and no guest code runs while paused. The browser e2e runs on all three engines in CI.
-- **Deferred: the native host loop.** There is no native frontend before `voland-cli` (Phase 3); tests call `emulator_run_slice` directly. The host thread and condition variable land with `voland-cli`.
+- **Deferred: the native host loop.** Tests call `emulator_run_slice` directly, and so does `voland-cli` (v3.59, §17): it runs in deterministic mode only, where no host clock is read and nothing outside the loop can wake the guest. The host thread and condition variable land with the first paced native frontend (windowed `run`).
 
 ---
 
@@ -2202,6 +2203,16 @@ One consolidation has defensible arithmetic and is the named Phase 8 revisit opt
 
 The desktop core ships first as a CLI with **zero Qt dependency** — because the test infrastructure requires it, not as a convenience: Phase 3/4 golden-image tests and native differential runs (interpreter vs. Unicorn, and vs. ballistic-x86 if integrated; `wasm_jit` differentials run under Node and headless Chrome, §10) need a headless runner (offscreen render-to-texture via Dawn, hash, exit code). Subcommands: `run` (headless or windowed), `verify-dump` (hash-check decrypted input without booting), `ptc-precompile`, `cache` (inspect/evict), `save-export`/`save-import`. CI links voland-cli, never a GUI toolkit. The Phase 8 Qt app is a frontend over the same core — by then battle-tested by every CI run since Phase 3 — and the CLI doubles as the integration point for launcher frontends (EmulationStation-class).
 
+*As landed (v3.59), the headless runner.* `platform/cli/`: a `voland_cli` library, so tests drive whole commands in process, and a `voland-cli` program. `cli.h` has the report line and exit codes, `options.h` the options.
+
+- **`run <file>`** loads a decrypted NCA or an NRO and calls `emulator_run_slice` one quantum at a time in deterministic mode, until the frame goal, the program's end, a stop, a deadlock or the virtual time limit (`runner.h`). The same file and options give the same result on every host.
+- **`test-frame`** publishes the core's diagnostic frame (§6) and takes it down the same path. No guest can show a frame before `vi:` (Phase 4), so until then this command covers the picture path, and `run --frames` has only synthesized programs in its tests.
+- **Hash:** SHA-256 over the frame as a binary PPM, alpha left out. `--dump-frame` writes those exact bytes, so `sha256sum` on the dump gives the reported hash.
+- **`--renderer webgpu`** draws the frame into a texture and reads it back (`offscreen.h`). The colours must equal the published frame's exactly, on every adapter. This blit belongs to the CLI and is not the start of the Tier 1 renderer, which waits for the Phase 3 renderer spike (§13); that renderer replaces it in Phase 4.
+- **Dawn** is one release of `github.com/google/dawn`, pinned by tag, commit and SHA-256 in `platform/cli/Dawn.cmake`, used unmodified and downloaded only by the `native-cli` preset (§24). The code uses the standard `webgpu.h` and waits only with `wgpuInstanceProcessEvents`, to keep wgpu-native viable; it has not been built against wgpu-native.
+- **No binary linked with Dawn is distributed yet.** Voland's licence is GPL-2.0 without "or later". Dawn is BSD, but it contains Apache-2.0 code (Abseil, SPIRV-Tools), which the FSF considers incompatible with GPLv2 alone. The maintainers settle this before any such binary ships; the native apps above have the same question.
+- **Deviations:** one `platform/cli/` directory for all native hosts, not `platform/{windows,linux}/`; no host thread yet (§6); only `run`, `test-frame` and `help`, the other subcommands wait for the subsystems behind them.
+
 **Xbox is demoted from the committed matrix to exploratory.** Three reasons, each sufficient: Dev-Mode sideloaded apps are memory-capped on older hardware well below Voland's ~4GB working set (must be re-verified against current caps per console generation before any commitment); the WinUI 2 / UWP stack is deprecated; and it competes for effort with platforms that reach more users. Two more make it categorical: JIT is Dev-Mode-only (retail UWP bans dynamic code generation, so distribution is a null set), and even the browser path fails — Edge on Xbox lives under the same memory regime, so the boot-time ~4GB allocation is refused at step one. **The exit condition is platform convergence, not porting effort:** if Microsoft's Windows/Xbox convergence direction ships consoles that run Windows applications, the Windows build works there unmodified and this row resurrects for free. Until then, no Xbox-specific code is written.
 
 ### iOS: no native JIT; the web build is the fast path (v3.29)
@@ -2600,7 +2611,7 @@ Debug Emscripten builds link the core as `MAIN_MODULE=1` with each HLE service a
 ```cmake
 # String choices are cache variables; option() is boolean-only.
 set(CPU_BACKEND   "noop" CACHE STRING "noop|interpreter|wasm_jit|ballistic")  # wasm_jit: web only, Phase 5
-set(GPU_BACKEND   "auto" CACHE STRING "webgpu|vulkan|auto")                   # no metal/d3d12 (§13)
+set(GPU_BACKEND   "auto" CACHE STRING "webgpu|vulkan|auto")                   # no metal/d3d12 (§13); auto: no native renderer yet
 set(AUDIO_BACKEND "auto" CACHE STRING "wasapi|coreaudio|pipewire|none|auto")  # web: none (§14)
 ```
 
@@ -2663,9 +2674,12 @@ Changes from v2: `IMPORTED_MEMORY` (the boot sequence creates the memory), memor
 # Web:      cmake -DCMAKE_TOOLCHAIN_FILE=$EMSDK/.../Emscripten.cmake \
 #                 -DCPU_BACKEND=wasm_jit -DGPU_BACKEND=webgpu ..
 # Desktop:  cmake -DCPU_BACKEND=interpreter -DGPU_BACKEND=auto ..   # or =ballistic once unlocked (§10)
+# CLI:      cmake --preset native-cli   # interpreter, GPU_BACKEND=webgpu: voland-cli with Dawn (§17)
 # Apple:    cmake -G Xcode -DCMAKE_SYSTEM_NAME=iOS ..
 # Android:  cmake -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-26 ..
 ```
+
+Every native preset builds `voland-cli`. Only `native-cli` gives it WebGPU: its first configure downloads the pinned Dawn release, and it needs a C++ compiler, to link Dawn's static library; Voland itself has no C++ source. `FETCHCONTENT_SOURCE_DIR_DAWN_PREBUILT` points it at an unpacked copy instead. The WebGPU tests skip on a machine without an adapter. CI's `native-cli` job runs on Linux with Mesa's software Vulkan driver and fails if there is none.
 
 ---
 
@@ -2719,7 +2733,7 @@ Build-verified: both the `native-noop` and `web` presets configure, compile, and
 - [x] Framebuffer-blit path: double-buffered slots + publish counters (§6). *v3.56: `core/gpu/framebuffer.{h,c}` and `bindings/framebuffer.ts` (§6 "As landed").*
 - [x] WebGPU renderer (texture upload + fullscreen quad), `Atomics.waitAsync` consumer. *v3.56: `src/presenter.ts` and `src/blit-renderer.ts` in the GPU worker. It shows the core's diagnostic frame; guest frames need `vi:` (Phase 4).*
 - [ ] Renderer spike against §13's three gates (pointers above 2 GiB, per-call marshalling, two modules in one memory)
-- [ ] **voland-cli headless runner** (Dawn offscreen, golden-image hashing) — the native test harness (§17)
+- [x] **voland-cli headless runner** (Dawn offscreen, golden-image hashing) — the native test harness (§17). *v3.59: `platform/cli/` (§17, as landed). Its golden image is the core's diagnostic frame; guest frames need `vi:` (Phase 4).*
 
 ### Phase 4 — First Boot
 
@@ -2859,9 +2873,17 @@ The format of this register is "what could go wrong," not "what will go wrong." 
 
 ---
 
-*Document version: 3.58.0*
+*Document version: 3.59.0*
 *Last updated: December 2026*
 *Maintained by: proxy-alt and Null6598*
+
+### Changelog v3.58 → v3.59 (summary)
+
+- **§25 Phase 3 "voland-cli headless runner"; the box is ticked.** Details, deviations and the open licence question in §17, as landed.
+  - **Headers:** new `platform/cli/{cli,options,runner,frame_image,file_source,offscreen}.h`. `gpu/framebuffer.h` gains `framebuffer_publish_test_frame()`, moved out of the web entry point so both frontends show the same frame, and `framebuffer_published_count()`.
+  - **Build (§24):** the `native-cli` preset and CI job, with a pinned Dawn release.
+  - **§6:** the native host loop's thread stays deferred, now to the first paced native frontend.
+  - **Tests:** `cli_options_test`, `frame_image_test`, `file_source_test`, `runner_test` (every outcome, over synthesized NROs), `cli_test` (whole commands) and, with WebGPU, `offscreen_test` and the program against the golden hash.
 
 ### Changelog v3.57 → v3.58 (summary)
 
