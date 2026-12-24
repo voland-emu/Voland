@@ -13,12 +13,18 @@
 
 import type { CPUToMainMessage, GPUToMainMessage, MainToCPUMessage, MainToGPUMessage } from "@bindings/protocol";
 import { CONTROL_VT_MS_WORD, controlRegionView, type MemoryLayout } from "@bindings/layout";
+import { FRAMEBUFFER_CONSUME_WORD, FRAMEBUFFER_PUBLISH_WORD, framebufferWords } from "@bindings/framebuffer";
 import { detectCapabilities, type PlatformCapabilities } from "./capabilities";
 import { STOP_REASON_NAMES, StopReason } from "./driver";
-import { publishBootMilestone, publishDriverEnd, publishDriverHooks, publishLayoutMilestone } from "./e2e-hooks";
-import type { LoadResult } from "./load-error";
+import { publishBootMilestone, publishDriverEnd, publishDriverHooks, publishFrameHooks, publishLayoutMilestone } from "./e2e-hooks";
+import { RESULT_OK, type LoadResult } from "./load-error";
 import { appendLogLine, setStatus } from "./log";
 import { createSharedMemory, TOTAL_MEMORY_PAGES } from "./memory";
+
+/** Shows the canvas instead of the shell, or the shell again (index.html). */
+function setGameVisible(visible: boolean): void {
+  document.body.classList.toggle("presenting", visible);
+}
 
 const WORKER_READY_TIMEOUT_MS = 10_000;
 
@@ -154,6 +160,7 @@ async function boot(): Promise<BootResult | null> {
   let cpuBackend:   string | null = null;
   let adapterLabel: string | null = null;
   let layout:       MemoryLayout | null = null;
+  let hasPresented = false;
   const pendingLoads: Array<(result: LoadResult) => void> = [];
 
   function slotGlyph(slot: Slot): string {
@@ -175,6 +182,14 @@ async function boot(): Promise<BootResult | null> {
           () => Atomics.load(control, CONTROL_VT_MS_WORD) >>> 0,
           () => cpuWorker.postMessage({ type: "halt" } satisfies MainToCPUMessage),
         );
+        const frames = framebufferWords(memory, layout);
+        publishFrameHooks(
+          () => ({
+            published: Atomics.load(frames, FRAMEBUFFER_PUBLISH_WORD) >>> 0,
+            consumed: Atomics.load(frames, FRAMEBUFFER_CONSUME_WORD) >>> 0,
+          }),
+          () => cpuWorker.postMessage({ type: "test-frame" } satisfies MainToCPUMessage),
+        );
         gpuWorker.postMessage(
           { type: "init", canvas: offscreen, memory, layout } satisfies MainToGPUMessage,
           [offscreen],
@@ -188,14 +203,17 @@ async function boot(): Promise<BootResult | null> {
         updateStatus();
         resolve();
       } else if (msg.type === "load-result") {
+        if (msg.code === RESULT_OK && hasPresented) setGameVisible(true);
         pendingLoads.shift()?.({ code: msg.code, message: msg.message });
       } else if (msg.type === "halted") {
         appendLogLine("warn", "cpu halted");
+        setGameVisible(false);
         publishDriverEnd("halted");
       } else if (msg.type === "stopped") {
         const reason = STOP_REASON_NAMES[msg.reason] ?? `unknown(${msg.reason})`;
         const at = msg.pc !== 0 ? ` at pc=0x${msg.pc.toString(16)}` : "";
         appendLogLine(msg.reason === StopReason.AllExited ? "info" : "error", `guest stopped: ${reason}${at}`);
+        setGameVisible(false);
         publishDriverEnd(`stopped:${msg.reason}`);
       }
     }, () => { cpuSlot = "failed"; updateStatus(); resolve(); });
@@ -209,6 +227,9 @@ async function boot(): Promise<BootResult | null> {
         gpuSlot = "ready";
         updateStatus();
         resolve();
+      } else if (msg.type === "presenting") {
+        hasPresented = true;
+        setGameVisible(true);
       }
     }, () => { gpuSlot = "failed"; updateStatus(); resolve(); });
   });

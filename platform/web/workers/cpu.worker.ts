@@ -21,6 +21,7 @@ import { CPU_BACKEND_DISPLAY_NAMES } from "@bindings/core";
 import { CONTROL_WAKE_WORD, controlRegionView, readMemoryLayout } from "@bindings/layout";
 import type { CPUToMainMessage, MainToCPUMessage } from "@bindings/protocol";
 import { startDriver, type Driver, type DriverEnd, type DriverHost, type SliceCore } from "@/driver";
+import { waitForChange } from "@/wait-async";
 
 const self: DedicatedWorkerGlobalScope =
   globalThis as unknown as DedicatedWorkerGlobalScope;
@@ -169,26 +170,6 @@ function yieldToEvents(): Promise<void> {
   });
 }
 
-/* Atomics.waitAsync is ES2024; the lib target is ES2022, so it is typed
- * here. Engines without it fall back to polling every FALLBACK_POLL_MS
- * (each poll is one IDLE slice: no guest code runs). */
-type WaitAsyncResult =
-  | { readonly async: false; readonly value: "not-equal" | "timed-out" }
-  | { readonly async: true; readonly value: Promise<"ok" | "timed-out"> };
-type WaitAsync = (view: Int32Array, index: number, value: number, timeoutMs: number) => WaitAsyncResult;
-const waitAsync: WaitAsync | undefined = (Atomics as unknown as { readonly waitAsync?: WaitAsync }).waitAsync;
-const FALLBACK_POLL_MS = 4;
-
-async function waitForWake(view: Int32Array, observed: number, timeoutMs: number | undefined): Promise<void> {
-  if (waitAsync !== undefined) {
-    const result = waitAsync.call(Atomics, view, CONTROL_WAKE_WORD, observed, timeoutMs ?? Infinity);
-    if (result.async) await result.value;
-    return;
-  }
-  const delay = Math.min(timeoutMs ?? FALLBACK_POLL_MS, FALLBACK_POLL_MS);
-  await new Promise<void>((resolve) => setTimeout(resolve, delay));
-}
-
 function postDriverEnd(end: DriverEnd): void {
   const msg: CPUToMainMessage = end.kind === "stopped"
     ? { type: "stopped", reason: end.reason, pc: end.pc }
@@ -210,7 +191,7 @@ function startDriving(c: SwitchCoreExports, view: Int32Array): void {
     now: () => performance.now(),
     yieldToEvents,
     readWake: () => Atomics.load(view, CONTROL_WAKE_WORD),
-    waitForWake: (observed, timeoutMs) => waitForWake(view, observed, timeoutMs),
+    waitForWake: (observed, timeoutMs) => waitForChange(view, CONTROL_WAKE_WORD, observed, timeoutMs),
   };
   const started = startDriver(sliceCore, host);
   driver = started;
@@ -261,6 +242,13 @@ self.addEventListener("message", (event: MessageEvent<MainToCPUMessage>) => {
     if (msg.type === "pause") core._emulator_pause_ffi();
     else core._emulator_resume_ffi();
     bumpWake();
+    return;
+  }
+
+  if (msg.type === "test-frame") {
+    if (core === null || core._emulator_publish_test_frame_ffi() === 0) {
+      log("warn", "test frame not published: no core, or both framebuffer slots are taken");
+    }
     return;
   }
 

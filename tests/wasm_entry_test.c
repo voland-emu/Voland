@@ -179,8 +179,29 @@ static void test_fault_reports_pc(void) {
   CHECK(emulator_run_slice_ffi(SLICE_MS, 0) == SCHEDULER_SLICE_STOPPED);
 }
 
+/* The diagnostic frame goes through the real handoff (§6), with one colour
+ * per quadrant: red, green / blue, white. */
+static void test_test_frame(void) {
+  CHECK(emulator_publish_test_frame_ffi() == 0); /* no emulator */
+  CHECK(emulator_create_ffi() == 1);
+  CHECK(emulator_publish_test_frame_ffi() == 1);
+  Framebuffer_Info info;
+  const uint8_t *pixels = NULL;
+  uint32_t ticket = 0;
+  CHECK(framebuffer_acquire(&info, &pixels, &ticket));
+  CHECK(info.width == 1280 && info.height == 720 && info.format == FRAMEBUFFER_FORMAT_RGBA8);
+  const uint8_t expected[4][4] = {
+      {255, 0, 0, 255}, {0, 255, 0, 255}, {0, 0, 255, 255}, {255, 255, 255, 255}};
+  const uint32_t corners[4] = {0, 1279, 719 * 1280, 720 * 1280 - 1};
+  for (int i = 0; i < 4; i++) CHECK(memcmp(pixels + 4 * corners[i], expected[i], 4) == 0);
+  CHECK(emulator_publish_test_frame_ffi() == 1);
+  CHECK(emulator_publish_test_frame_ffi() == 0); /* both slots taken */
+  emulator_destroy_ffi();
+}
+
 int main(void) {
   test_abi_values();
+  test_test_frame();
   test_without_emulator();
   test_running_pause_resume();
   test_fault_reports_pc();

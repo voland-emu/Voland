@@ -143,8 +143,11 @@ jobs:
       # 65535-page allocation.
       - name: Install Playwright browsers
         run: pnpm exec playwright install --with-deps chromium firefox webkit
+      # Xvfb (installed by --with-deps above) gives Chromium a display: without
+      # one it cannot present a WebGPU canvas on a runner with no GPU
+      # (playwright.config.ts).
       - name: Boot e2e
-        run: pnpm run e2e
+        run: xvfb-run --auto-servernum pnpm run e2e
       - uses: actions/upload-artifact@v4
         if: failure()
         with:

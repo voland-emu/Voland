@@ -66,7 +66,8 @@
 #define LAYOUT_PAGE_TABLE_L1_SIZE ((uint64_t)8192 * 8)
 
 /* Framebuffer slots: publish/consume counters + slot metadata x2 + two
- * pixel slots sized for up to 1920x1080 RGBA8 (§6). Real GPU output
+ * pixel slots sized for up to 1920x1080 RGBA8 (§6). Field offsets live in
+ * gpu/framebuffer.h; layout_create() zeroes the header. Real GPU output
  * (§13) may re-size this once resolution negotiation exists. */
 #define LAYOUT_FRAMEBUFFER_MAX_WIDTH ((uint64_t)1920)
 #define LAYOUT_FRAMEBUFFER_MAX_HEIGHT ((uint64_t)1080)

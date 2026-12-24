@@ -43,6 +43,10 @@ export interface SwitchCoreExports {
   readonly _emulator_pause_ffi:  () => void;
   readonly _emulator_resume_ffi: () => void;
 
+  /* Diagnostic: publishes one test frame through the §6 slots. 1 if it was
+   * published, 0 if both slots are taken or there is no emulator. */
+  readonly _emulator_publish_test_frame_ffi: () => number;
+
   /* Read by the core's EM_JS voland_source_read (core/stubs/wasm_entry.c):
    * copy `size` bytes at `offset` of the selected file into linear memory
    * at `outPtr` synchronously; return 0 on success, non-zero on failure. */

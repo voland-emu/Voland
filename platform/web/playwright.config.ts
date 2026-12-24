@@ -10,6 +10,31 @@ import { defineConfig, devices } from "@playwright/test";
  * in vite.config.ts - the dev server would work too, but a real build is
  * what actually ships.
  */
+/* Full Chromium in its headless mode, not Playwright's default
+ * chromium_headless_shell: the shell loses the WebGPU device at the first
+ * draw to a canvas ("A valid external Instance reference no longer exists"),
+ * so framebuffer.spec.ts cannot pass there. */
+const CHROMIUM_CHANNEL = "chromium";
+
+/* CI runners have no GPU, so there Chromium draws with its bundled software
+ * Vulkan driver, and framebuffer.spec.ts shows a real frame instead of
+ * skipping. It has to run headed, under Xvfb (ci.yml): headless on such a
+ * machine Chromium has no GPU compositing, and it drops the WebGPU device
+ * at the first canvas it has to present. */
+const CHROMIUM_CI_OPTIONS = {
+  headless: false,
+  launchOptions: {
+    args: [
+      "--enable-unsafe-webgpu",
+      "--ignore-gpu-blocklist",
+      "--enable-features=Vulkan",
+      "--use-vulkan=swiftshader",
+      "--use-angle=swiftshader",
+      "--use-webgpu-adapter=swiftshader",
+    ],
+  },
+};
+
 export default defineConfig({
   testDir: "./e2e",
   timeout: 30_000,
@@ -28,7 +53,7 @@ export default defineConfig({
     timeout: 60_000,
   },
   projects: [
-    { name: "chromium", use: { ...devices["Desktop Chrome"] } },
+    { name: "chromium", use: { ...devices["Desktop Chrome"], channel: CHROMIUM_CHANNEL, ...(process.env.CI ? CHROMIUM_CI_OPTIONS : {}) } },
     { name: "firefox",  use: { ...devices["Desktop Firefox"] } },
     { name: "webkit",   use: { ...devices["Desktop Safari"] } },
   ],

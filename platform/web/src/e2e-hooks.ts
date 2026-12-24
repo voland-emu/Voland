@@ -18,6 +18,10 @@ export interface VolandE2EBootMilestone {
   readonly guestVtMs?: () => number;
   /** Sends the CPU worker a lifecycle "halt", as a UI would. */
   readonly haltCpu?: () => void;
+  /** §6 framebuffer slots: the counters, read from shared memory. */
+  readonly frameCounters?: () => { readonly published: number; readonly consumed: number };
+  /** Asks the core for one diagnostic frame. */
+  readonly publishTestFrame?: () => void;
   /** How the driver last ended: "halted", or "stopped:<reason>". */
   readonly driverEnd?: string;
 }
@@ -45,6 +49,15 @@ export function publishDriverHooks(guestVtMs: () => number, haltCpu: () => void)
   const boot = window.__VOLAND_E2E__;
   if (!boot) return;
   window.__VOLAND_E2E__ = { ...boot, guestVtMs, haltCpu };
+}
+
+export function publishFrameHooks(
+  frameCounters: () => { readonly published: number; readonly consumed: number },
+  publishTestFrame: () => void,
+): void {
+  const boot = window.__VOLAND_E2E__;
+  if (!boot) return;
+  window.__VOLAND_E2E__ = { ...boot, frameCounters, publishTestFrame };
 }
 
 export function publishDriverEnd(driverEnd: string): void {
