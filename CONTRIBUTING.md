@@ -13,11 +13,10 @@ needs (hard rules, review tripwires), and applies to human contributors too.
 
 ## Current phase
 
-**Phase 0 — Skeleton.** The task list is `docs/DESIGN.md` §25. Don't start
+**Phase 3 — First Pixels.** The task list is `docs/DESIGN.md` §25. Don't start
 work that belongs to a later phase just because it seems adjacent — e.g. the
-softmmu (`core/common/vmm.c`, §5) and the guest thread scheduler (§7) are
-Phase 1/2 deliverables, not something to bolt on early because a Phase 0
-header happens to reference them.
+GPU command ring (§13) and the `vi:` service (§12) are Phase 4 deliverables,
+not something to bolt on early because the Phase 3 renderer will need them.
 
 ## Before you write any code
 

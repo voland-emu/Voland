@@ -1,13 +1,13 @@
 # CLAUDE.md
 
 Voland: Nintendo Switch emulator, web-first (WASM/WebGPU), C11 core, thin
-platform layers. The authoritative design is `docs/DESIGN.md` (v3.53.0).
+platform layers. The authoritative design is `docs/DESIGN.md` (v3.54.0).
 Read §1 before any task. Read the section governing your task before
 writing code — section numbers are cited below.
 
 ## Current phase
 
-**Phase 2 — First Instructions.** Task list: DESIGN.md §25. Phases 0 and 1
+**Phase 3 — First Pixels.** Task list: DESIGN.md §25. Phases 0, 1 and 2
 are complete. Do not start work belonging to a later phase, even if it seems
 adjacent.
 <!-- Maintainer updates this line at each phase gate. -->

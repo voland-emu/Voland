@@ -42,13 +42,8 @@
  * page and error-code module table (module 21 = SM) rather than recalled
  * from memory - read-only reference per CLAUDE.md rule 2's existing
  * carve-out for platform ABI/protocol docs, not another emulator's
- * source. One gap: switchbrew's page did not itself spell out
- * description=7 as "service not registered" for module 21; that pairing
- * is inferred from an independent reimplementation's named constant for
- * the same module, which documents the Result's MEANING, not its code -
- * reimplementing from observed behaviour (rule 2), not copying. Flagging
- * this one inference for a maintainer double-check before sm.c ships,
- * same as every other verify-before-commit note in this codebase. */
+ * source. switchbrew's page does not spell out description=7 as
+ * "service not registered" for module 21; Atmosphère's sm results do. */
 #ifndef SWITCH_HLE_SERVICES_SM_SM_H
 #define SWITCH_HLE_SERVICES_SM_SM_H
 
@@ -76,9 +71,7 @@
 #define SM_CMD_GET_SERVICE ((uint32_t)1)
 
 /* Module 21 = SM (switchbrew error-code module table, verified);
- * description 7 = "service not registered" (inferred from an
- * independent reimplementation's named constant for the same module -
- * see header comment's one flagged gap). */
+ * description 7 = "service not registered" (see header comment). */
 #define SM_RESULT_NOT_FOUND HLE_MAKE_RESULT(21, 7)
 
 typedef struct SM_Registration {

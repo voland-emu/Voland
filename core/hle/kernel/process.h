@@ -89,6 +89,10 @@
 /* Handle encoding (linear_id << 15) | index; first entry, first id. */
 #define PROCESS_MAIN_THREAD_HANDLE ((uint32_t)0x8000)
 
+/* The process id the guest sees: the first one Horizon gives a process that
+ * is not part of the boot image (ids 1..0x50). Never 0. */
+#define PROCESS_GUEST_PROCESS_ID ((uint64_t)0x51)
+
 /* One guard page below the main-thread stack. */
 #define PROCESS_STACK_GUARD_PAGES ((uint64_t)1)
 

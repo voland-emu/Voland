@@ -4,6 +4,8 @@
  */
 #include "hle/services/sm/sm.h"
 
+#include "common/assert.h"
+
 #include <string.h>
 
 static HLE_Service_Result sm_cmd_register_client(Service_Object *self, const IPC_Request *req,
@@ -13,9 +15,9 @@ static HLE_Service_Result sm_cmd_register_client(Service_Object *self, const IPC
   (void)res;
   /* Explicit stub (§12 "explicit stub allowlist"): every libnx-linked
    * title calls this once right after ConnectToNamedPort("sm:"), before
-   * its first GetServiceHandle - see sm.h. The request's PID descriptor
+   * its first GetServiceHandle - see sm.h. The request's pid
    * and reserved u64 are read by nothing here; Voland has no per-client
-   * state to attach them to in Phase 1. */
+   * state to attach them to. */
   return HLE_RESULT_SUCCESS;
 }
 
@@ -40,12 +42,9 @@ static HLE_Service_Result sm_cmd_get_service(Service_Object *self, const IPC_Req
         .interface = sm->registrations[i].interface,
         .instance = sm->registrations[i].instance,
     };
-    if (!ipc_response_add_move_object(res, object)) {
-      /* IPC_MAX_OUT_OBJECTS is 1 and this is the only object this
-       * handler ever adds - unreachable from any guest input, defensive
-       * only. */
-      return HLE_RESULT_NOT_IMPLEMENTED;
-    }
+    ipc_object_retain(object);
+    const bool added = ipc_response_add_object(res, object);
+    SWITCH_ASSERT_ALWAYS(added, "sm: GetServiceHandle's only object did not fit");
     return HLE_RESULT_SUCCESS;
   }
   return SM_RESULT_NOT_FOUND;

@@ -1,14 +1,14 @@
 /**
  * IPC SVCs: ConnectToNamedPort, SendSyncRequest - the thin
  * layer over ipc.h's protocol/dispatch machinery, the same relationship
- * svc_memory.h has to vmm.h. Phase 1, §25 checkbox "Minimal IPC + sm:
- * stub"; §12 priority list item 3.
+ * svc_memory.h has to vmm.h. §12 priority list item 3; §25 Phase 1
+ * "Minimal IPC + sm: stub" and Phase 2 "Basic IPC routing".
  *
  * Scope. Exactly these two SVCs, plus CloseHandle on a session handle,
  * which since v3.49 lives in svc_thread.h with the other handle kinds. SendSyncRequestWithUserBuffer (0x22)
  * and SendAsyncRequestWithUserBuffer (0x23) stay HLE_RESULT_NOT_IMPLEMENTED
  * in hle.c's dispatch table - they exist so a reply can land in a buffer
- * other than the caller's TLS block, which nothing in Phase 1 needs.
+ * other than the caller's TLS block, which nothing needs yet.
  * ReplyAndReceive (0x43) likewise: it is the SERVER side of a session
  * (used by a process that itself registered a service and now waits for
  * requests on it) - Voland has no second guest process playing that
@@ -53,13 +53,32 @@
  *
  * Session results: a full session table is HLE_RESULT_OUT_OF_SESSIONS and
  * a full handle table HLE_RESULT_OUT_OF_HANDLES, both for
- * ConnectToNamedPort and for a response's out objects. If a
+ * ConnectToNamedPort and for a response's out objects; a clone command
+ * answers them as its CMIF Result. If a
  * response cannot be delivered (table exhausted part-way, or the write
- * back to TLS faults), every session that response opened is closed
- * again before the SVC returns. A Close message (libnx's serviceClose)
+ * back to TLS faults), every session, domain object and handle it would
+ * have handed over is closed again before the SVC returns. A Close message (libnx's serviceClose)
  * marks the session's server end closed and writes no response; later
  * requests on it return HLE_RESULT_CONNECTION_CLOSED, and CloseHandle
  * still releases the handle.
+ *
+ * Routing (v3.54). A Request goes to the session's object, or, once the
+ * session is a domain, to the object its domain header names. A Control
+ * message goes to the session itself: ConvertCurrentObjectToDomain,
+ * CopyFromCurrentDomain, CloneCurrentObject(Ex) and
+ * QueryPointerBufferSize. What a server would answer comes back as the
+ * CMIF Result of a successful SVC; what the kernel would refuse fails the
+ * SVC: a malformed message (HLE_RESULT_INVALID_COMBINATION), a copy handle
+ * that is not open (HLE_RESULT_INVALID_HANDLE), an unsupported one
+ * (HLE_RESULT_NOT_IMPLEMENTED). Deviations, all more lenient than Horizon:
+ *   - An unknown command, domain object or domain message type is answered
+ *     with a Result and the session lives on; Horizon's servers close the
+ *     session.
+ *   - Buffers are checked when a handler touches them, which fails the
+ *     command; the kernel checks them all before the server runs, and
+ *     fails the SVC.
+ * The pid a request sends is the process's own (PROCESS_GUEST_PROCESS_ID),
+ * never the guest's bytes.
  *
  * Session storage: HLE_Context::sessions (ipc.h's IPC_Session_Table) holds
  * the sessions; each is named by a KERNEL_OBJECT_SESSION entry in
