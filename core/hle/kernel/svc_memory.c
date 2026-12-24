@@ -39,8 +39,8 @@ static bool borrow_overlaps_src(const Process *process, uint64_t base, uint64_t 
 
 /* NOTE ON PARTIAL FIDELITY (see svc_memory.h's top comment for the full
  * reasoning): Horizon's real MemoryType has ~30 values; the ones missing
- * here all describe kernel objects (transfer memory, IPC buffers, module
- * code, ...) that no SVC implemented before Phase 5+ can create, so no
+ * here all describe kernel objects (mapped transfer memory, IPC buffers,
+ * module code, ...) that no SVC implemented before Phase 5+ can create, so no
  * Phase 1 title can construct a gva that would need one of them - this
  * is a closure argument over what is reachable right now, not a shortcut
  * with a known-broken case. The heap/stack split below is the one place
@@ -178,7 +178,8 @@ void hle_svc_set_heap_size(HLE_Context *context, CPU_State *cpu_state) {
   } else if (requested < process->heap_size) {
     const uint64_t shrink_base = heap->base + requested;
     const uint64_t shrink_bytes = process->heap_size - requested;
-    if (borrow_overlaps_src(process, shrink_base, shrink_bytes)) {
+    if (borrow_overlaps_src(process, shrink_base, shrink_bytes) ||
+        transfer_memory_pool_find(&context->transfer_memory, shrink_base, shrink_bytes)) {
       regs->x[0] = HLE_RESULT_INVALID_MEMORY_STATE;
       return;
     }
@@ -211,6 +212,13 @@ void hle_svc_map_memory(HLE_Context *context, CPU_State *cpu_state) {
   }
   if (process->heap_borrow_count >= PROCESS_MAX_HEAP_BORROWS) {
     regs->x[0] = HLE_RESULT_OUT_OF_MEMORY;
+    return;
+  }
+
+  /* Transfer memory may still be readable, so its permission alone would
+   * not refuse it below. */
+  if (transfer_memory_pool_find(&context->transfer_memory, src, size)) {
+    regs->x[0] = HLE_RESULT_INVALID_MEMORY_STATE;
     return;
   }
 
@@ -290,6 +298,31 @@ void hle_svc_unmap_memory(HLE_Context *context, CPU_State *cpu_state) {
   regs->x[0] = HLE_RESULT_SUCCESS;
 }
 
+/* Narrows `info`, the run of equal permissions around `gva`, so that it
+ * does not cross the edge of a transfer memory source (svc_memory.h).
+ * Returns the attribute bits of the run. */
+static uint32_t split_at_transfer_memory(const Transfer_Memory_Pool *pool, uint64_t gva,
+                                         VMM_Region_Info *info) {
+  const Transfer_Memory *holder = transfer_memory_pool_find(pool, gva, 1);
+  if (holder) {
+    info->base_gva = holder->base;
+    info->size = holder->size;
+    return HLE_MEMATTR_LOCKED;
+  }
+  uint64_t start = info->base_gva;
+  uint64_t end = info->base_gva + info->size;
+  for (uint32_t slot = 0; slot < TRANSFER_MEMORY_POOL_CAPACITY; slot++) {
+    const Transfer_Memory *memory = transfer_memory_pool_get(pool, slot);
+    if (!memory) continue;
+    const uint64_t memory_end = memory->base + memory->size;
+    if (memory_end <= gva && memory_end > start) start = memory_end;
+    if (memory->base > gva && memory->base < end) end = memory->base;
+  }
+  info->base_gva = start;
+  info->size = end - start;
+  return 0;
+}
+
 void hle_svc_query_memory(HLE_Context *context, CPU_State *cpu_state) {
   CPU_Register_File *regs = context->cpu_backend->get_register_file(cpu_state);
   Process *process = context->process;
@@ -310,11 +343,12 @@ void hle_svc_query_memory(HLE_Context *context, CPU_State *cpu_state) {
     return;
   }
 
+  const uint32_t attr = split_at_transfer_memory(&context->transfer_memory, query_addr, &info);
   const HLE_Memory_Info out = {
       .addr = info.base_gva,
       .size = info.size,
       .type = classify_type(process, query_addr, info.is_mapped),
-      .attr = 0, /* MemAttr_IsBorrowed not modeled - see the note above classify_type() */
+      .attr = attr, /* 0 for a MapMemory source: not modeled, see svc_memory.h */
       .perm = info.perms,
       .ipc_refcount = 0,
       .device_refcount = 0,
@@ -328,4 +362,82 @@ void hle_svc_query_memory(HLE_Context *context, CPU_State *cpu_state) {
 
   regs->x[0] = HLE_RESULT_SUCCESS;
   regs->x[1] = 0; /* pageinfo: reserved, always 0 on real hardware too */
+}
+
+/* The permissions a guest may keep on its own transfer memory. */
+static bool transfer_memory_perm_valid(uint32_t perm) {
+  return perm == VMM_PERM_NONE || perm == VMM_PERM_R || perm == VMM_PERM_RW;
+}
+
+/* True if [base, base + size) may become transfer memory (svc_memory.h,
+ * "Eligible"). */
+static bool transfer_memory_source_eligible(const HLE_Context *context, uint64_t base,
+                                            uint64_t size) {
+  const Process *process = context->process;
+  const Address_Region committed_heap = {process->address_space.heap.base, process->heap_size};
+  bool transferable = address_region_contains(&committed_heap, base, size);
+  for (uint32_t i = 0; i < process->module_count && !transferable; i++) {
+    transferable = address_region_contains(&process->modules[i].data, base, size);
+  }
+  if (!transferable) return false;
+
+  VMM_Region_Info info;
+  const Error err = vmm_query(context->vmm, base, &info);
+  return error_is_ok(err) && info.is_mapped && info.perms == VMM_PERM_RW &&
+         vmm_run_covers(&info, base, size) &&
+         !transfer_memory_pool_find(&context->transfer_memory, base, size);
+}
+
+/* Validates, then creates; the Result, and on success *out_handle. */
+static uint32_t create_transfer_memory(HLE_Context *context, uint64_t base, uint64_t size,
+                                       uint32_t perm, uint32_t *out_handle) {
+  if ((base & VMM_PAGE_OFFSET_MASK) != 0) return HLE_RESULT_INVALID_POINTER;
+  if (size == 0 || (size & VMM_PAGE_OFFSET_MASK) != 0) return HLE_RESULT_INVALID_SIZE;
+  if (base + size <= base) return HLE_RESULT_INVALID_MEMORY_STATE;
+  if (!transfer_memory_perm_valid(perm)) return HLE_RESULT_INVALID_NEW_MEMORY_PERMISSION;
+
+  /* The kernel counts the object against the limit before it looks at the
+   * range, so a full pool is reported first. */
+  const bool eligible = transfer_memory_source_eligible(context, base, size);
+  const uint32_t slot = transfer_memory_pool_create(&context->transfer_memory, base, size);
+  if (slot == TRANSFER_MEMORY_NO_SLOT) return HLE_RESULT_LIMIT_REACHED;
+
+  uint32_t result = eligible ? HLE_RESULT_SUCCESS : HLE_RESULT_INVALID_MEMORY_STATE;
+  if (eligible) {
+    const Error added = handle_table_add(&context->handles, KERNEL_OBJECT_TRANSFER_MEMORY, slot,
+                                         out_handle);
+    if (!error_is_ok(added)) result = HLE_RESULT_OUT_OF_HANDLES;
+  }
+  if (result != HLE_RESULT_SUCCESS) {
+    const bool freed = transfer_memory_pool_free(&context->transfer_memory, slot);
+    SWITCH_ASSERT_ALWAYS(freed, "CreateTransferMemory: rollback of a slot just taken failed");
+    return result;
+  }
+
+  const Error err = vmm_reprotect(context->vmm, base, size, perm);
+  SWITCH_ASSERT_ALWAYS(error_is_ok(err), "CreateTransferMemory: reprotect of a checked range failed");
+  return HLE_RESULT_SUCCESS;
+}
+
+void hle_svc_create_transfer_memory(HLE_Context *context, CPU_State *cpu_state) {
+  CPU_Register_File *regs = context->cpu_backend->get_register_file(cpu_state);
+  uint32_t handle = HANDLE_INVALID;
+  const uint32_t result = create_transfer_memory(context, regs->x[1], regs->x[2],
+                                                 (uint32_t)regs->x[3], &handle);
+  regs->x[0] = result;
+  if (result == HLE_RESULT_SUCCESS) regs->x[1] = handle;
+}
+
+bool svc_release_transfer_memory(HLE_Context *context, uint32_t slot) {
+  const Transfer_Memory *memory = transfer_memory_pool_get(&context->transfer_memory, slot);
+  if (!memory) return false;
+  const Error err = vmm_reprotect(context->vmm, memory->base, memory->size, VMM_PERM_RW);
+  SWITCH_ASSERT_ALWAYS(error_is_ok(err), "transfer memory: its source range was unmapped");
+  return transfer_memory_pool_free(&context->transfer_memory, slot);
+}
+
+void svc_release_all_transfer_memory(HLE_Context *context) {
+  for (uint32_t slot = 0; slot < TRANSFER_MEMORY_POOL_CAPACITY; slot++) {
+    svc_release_transfer_memory(context, slot);
+  }
 }

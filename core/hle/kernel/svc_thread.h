@@ -26,6 +26,8 @@
  *   0x0F SetThreadCoreMask  in: W0 handle, W1 core (s32), X2 mask  out: W0
  *   0x10 GetCurrentProcessorNumber                   out: W0 core
  *   0x16 CloseHandle    in:  W0 handle               out: W0
+ *                            Any kind. Closing transfer memory gives its
+ *                            source range back (svc_memory.h).
  *   0x25 GetThreadId    in:  W1 handle               out: W0, X1 id
  *
  * Handles: every handle argument above may be the pseudo-handle

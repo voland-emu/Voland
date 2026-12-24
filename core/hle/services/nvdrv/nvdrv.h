@@ -30,10 +30,10 @@
  * Commands not implemented: MapSharedMem, GetStatus, DumpStatus,
  * InitializeDevtools.
  *
- * NOT REACHABLE FROM LIBNX YET: nvInitialize first calls
- * CreateTransferMemory (0x15), which does not exist. Initialize accepts any
- * open handle in the transfer memory's place and never touches the memory,
- * which on Horizon is the driver's own heap.
+ * Initialize takes the transfer memory that nvInitialize creates (svc_memory.h),
+ * on Horizon the driver's own heap. It checks only that the handle is open,
+ * keeps no reference and never touches the memory; the handle stays the
+ * guest's to close.
  */
 #ifndef SWITCH_HLE_SERVICES_NVDRV_NVDRV_H
 #define SWITCH_HLE_SERVICES_NVDRV_NVDRV_H

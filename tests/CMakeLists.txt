@@ -158,6 +158,14 @@ add_executable(event_test event_test.c)
 target_link_libraries(event_test PRIVATE switch_core)
 add_test(NAME event_test COMMAND event_test)
 
+# CreateTransferMemory (svc_memory.h) and its pool (transfer_memory.h).
+add_executable(svc_transfer_memory_test svc_transfer_memory_test.c)
+target_link_libraries(svc_transfer_memory_test PRIVATE switch_core loader_fixtures)
+add_test(NAME svc_transfer_memory_test COMMAND svc_transfer_memory_test)
+add_executable(transfer_memory_test transfer_memory_test.c)
+target_link_libraries(transfer_memory_test PRIVATE switch_core)
+add_test(NAME transfer_memory_test COMMAND transfer_memory_test)
+
 #
 # core/hle/kernel/handle_table (§12): the per-process handle table.
 #

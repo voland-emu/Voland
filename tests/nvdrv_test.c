@@ -20,7 +20,9 @@
 
 #include <string.h>
 
+#define SVC_SET_HEAP_SIZE 0x01u
 #define SVC_CREATE_THREAD 0x08u
+#define SVC_CREATE_TRANSFER_MEMORY 0x15u
 #define SVC_START_THREAD 0x09u
 #define SVC_CLOSE_HANDLE 0x16u
 #define SVC_RESET_SIGNAL 0x17u
@@ -242,8 +244,17 @@ static uint32_t new_event_handle(void) {
   return (uint32_t)regs()->x[2];
 }
 
-/* nvInitialize's third command. Any handle stands in for the transfer
- * memory (nvdrv.h). */
+/* As nvInitialize makes it: heap memory the guest gives up (Perm_None). */
+static uint32_t new_transfer_memory(void) {
+  regs()->x[1] = 0x200000;
+  CHECK(svc(SVC_SET_HEAP_SIZE) == 0);
+  regs()->x[2] = 0x200000; /* x1 is the heap's address */
+  regs()->x[3] = 0;
+  CHECK(svc(SVC_CREATE_TRANSFER_MEMORY) == 0);
+  return (uint32_t)regs()->x[1];
+}
+
+/* nvInitialize's third command. */
 static uint32_t initialize(uint32_t transfer_memory) {
   const uint32_t size = 0x800000;
   const Message m = {.command = 3, .data = &size, .data_size = 4, .handle_count = 2,
@@ -345,9 +356,9 @@ static void restart(void) {
   emulator_unload_program(&emu);
   load_program();
   g_nvdrv = get_service("nvdrv");
-  const uint32_t handle = new_event_handle();
+  const uint32_t handle = new_transfer_memory();
   CHECK(initialize(handle) == NV_OK);
-  CHECK(close_handle(handle) == 0);
+  CHECK(close_handle(handle) == 0); /* still the guest's to close */
   CHECK(events_in_use() == 0);
 }
 
@@ -380,8 +391,7 @@ static void test_names_and_initialize(void) {
   CHECK(command(&no_handles, NULL, 0, &view) == CMIF_INVALID_REQUEST);
 
   /* The four names share one state. */
-  const uint32_t event = new_event_handle();
-  CHECK(initialize(event) == NV_OK);
+  CHECK(initialize(new_event_handle()) == NV_OK); /* only checked to be open */
   g_nvdrv = sessions[3];
   CHECK(open_device("/dev/nvmap") == 1);
   g_nvdrv = sessions[1];

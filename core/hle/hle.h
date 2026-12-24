@@ -32,6 +32,7 @@
 #include "hle/kernel/ipc.h"
 #include "hle/kernel/page_allocator.h"
 #include "hle/kernel/process.h"
+#include "hle/kernel/transfer_memory.h"
 
 /* Switch OS result codes (subset relevant to Phase 0). Horizon Result
  * encoding: (description << 9) | module. Module 1 is the kernel - these
@@ -76,6 +77,8 @@
 #define HLE_RESULT_INVALID_USER_BUFFER 0xE601u /* KernelError_InvalidUserBuffer=115, Horizon's InvalidPointer */
 /* Added for GetInfo (svc_info.h); same libnx result.h source. */
 #define HLE_RESULT_INVALID_ENUM_VALUE 0xF001u  /* KernelError_InvalidEnumValue=120 */
+/* Added for CreateTransferMemory (svc_memory.h); same libnx result.h source. */
+#define HLE_RESULT_INVALID_NEW_MEMORY_PERMISSION 0xD801u /* KernelError_InvalidMemoryPermissions=108 */
 
 #define HLE_MAKE_RESULT(module, description) \
   ((uint32_t)(((description) << 9) | ((module) & 0x1FF)))
@@ -101,6 +104,9 @@ typedef struct HLE_Context
   /* Kernel events (event.h, v3.50); named from `handles`. Per-process,
    * like `handles`. */
   Event_Pool events;
+  /* Transfer memory objects (transfer_memory.h); named from `handles`.
+   * Per-process, like `handles`. */
+  Transfer_Memory_Pool transfer_memory;
   /* The order equal-priority mutex and condvar waiters are woken in
    * (svc_sync.c); per-process. */
   uint64_t next_sync_seq;
@@ -128,9 +134,13 @@ void hle_context_init(HLE_Context *context, const CPU_Backend *backend,
                       VMM_Context *vmm, Process *process, Page_Allocator *pages);
 
 /* Drops every per-process HLE object held here (the handle table, the
- * session storage and the events; the owner resets the thread pool
- * itself).
- * Called on program unload; the next program starts with no handles. */
+ * session storage, the events and the transfer memory; the owner resets
+ * the thread pool itself).
+ * Called on program unload; the next program starts with no handles.
+ *
+ * Releasing transfer memory gives its source ranges their permission back,
+ * so this runs while the process is still mapped: before
+ * process_teardown(), which can only free heap pages it can read. */
 void hle_reset_process_state(HLE_Context *context);
 
 /* CPU_SVC_Handler-compatible entry point. `swi` is the SVC instruction's
