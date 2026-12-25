@@ -64,6 +64,7 @@ static void load(const uint32_t *code, size_t size, bool deterministic, Painter 
   if (painter) {
     g_emu.scheduler.config.round_handler = paint;
     g_emu.scheduler.config.round_userdata = painter;
+    g_emu.scheduler.config.deadline_handler = NULL; /* it shares the userdata */
   }
 }
 #define LOAD(code, painter) load(code, sizeof(code), true, painter)

@@ -69,16 +69,21 @@ Error emulator_create(Emulator* out) {
   out->hle.sm_object = sm_make_service_object(&out->sm);
 
   /* 7. Services with state of their own (nvdrv.h), registered with sm. */
-  if (arena_create(&out->service_arena, sizeof(Nvdrv_Context))) {
+  if (arena_create(&out->service_arena,
+                   sizeof(Nvdrv_Context) + sizeof(VI_Context) + _Alignof(VI_Context))) {
     out->nvdrv = ARENA_ALLOC(&out->service_arena, Nvdrv_Context);
+    out->vi = ARENA_ALLOC(&out->service_arena, VI_Context);
   }
-  if (!out->nvdrv) {
+  if (!out->nvdrv || !out->vi) {
     emulator_destroy(out);
     return ERR(RESULT_OUT_OF_MEMORY, "emulator_create: service arena");
   }
   nvdrv_init(out->nvdrv, &out->hle);
   const Error nvdrv_err = nvdrv_register(out->nvdrv, &out->sm);
   SWITCH_ASSERT_ALWAYS(error_is_ok(nvdrv_err), "nvdrv did not register with an empty sm");
+  vi_init(out->vi, &out->hle, out->nvdrv);
+  const Error vi_err = vi_register(out->vi, &out->sm);
+  SWITCH_ASSERT_ALWAYS(error_is_ok(vi_err), "vi did not register with a nearly empty sm");
 
   log_info("[emulator] created (backend=%s %s)",
            out->cpu_backend->name,
@@ -111,10 +116,17 @@ static uint64_t program_core_mask(const NPDM* npdm) {
   return mask;
 }
 
-/* Scheduler_Round_Handler (§13): finished GPU work reaches the guest. */
-static void drain_completions(Scheduler* sched, void* userdata) {
-  (void)sched;
-  nvdrv_drain_completions((Nvdrv_Context*)userdata);
+/* Scheduler_Round_Handler (§13): finished GPU work reaches the guest, then
+ * the vsync, which may be waiting for that work. */
+static void run_devices(Scheduler* sched, void* userdata) {
+  Emulator* emulator = userdata;
+  nvdrv_drain_completions(emulator->nvdrv);
+  vi_update(emulator->vi, scheduler_now(sched));
+}
+
+/* Scheduler_Deadline_Handler: idle time is not skipped past a vsync. */
+static uint64_t next_device_deadline(const Scheduler* sched, void* userdata) {
+  return vi_next_deadline(((const Emulator*)userdata)->vi, scheduler_now(sched));
 }
 
 /* §7: a scheduler for the program's cores, with the main thread (the
@@ -128,8 +140,9 @@ static Error start_main_thread(Emulator* emulator) {
       .deterministic = emulator->deterministic_time,
       .wake_handler = hle_on_thread_wake, /* writes blocked SVCs' results */
       .wake_userdata = &emulator->hle,
-      .round_handler = drain_completions,
-      .round_userdata = emulator->nvdrv,
+      .round_handler = run_devices,
+      .round_userdata = emulator,
+      .deadline_handler = next_device_deadline,
   };
   Error err = scheduler_init(&emulator->scheduler, &config);
   if (!error_is_ok(err)) return err;
@@ -167,8 +180,8 @@ static Error start_main_thread(Emulator* emulator) {
 
 /* Every per-process thread object and handle goes: the scheduler first
  * (it points into the pool), then the pool (its threads' TLS blocks and
- * CPU states), then nvdrv's state, then the handle table and the events
- * nvdrv held. */
+ * CPU states), then vi's state, which refers to nvdrv's, then nvdrv's, then
+ * the handle table and the events they held. */
 static void reset_threads(Emulator* emulator) {
   scheduler_reset(&emulator->scheduler);
   const Thread_Env env = {
@@ -178,6 +191,7 @@ static void reset_threads(Emulator* emulator) {
       .hle = &emulator->hle,
   };
   thread_pool_reset(&emulator->threads, &env);
+  vi_reset(emulator->vi);
   nvdrv_reset(emulator->nvdrv);
   hle_reset_process_state(&emulator->hle);
   memset(&emulator->main_thread, 0, sizeof(emulator->main_thread));

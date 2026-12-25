@@ -4,7 +4,7 @@ A Nintendo Switch emulator targeting the web as a primary platform, with native 
 
 Play Switch games in your browser. No installation. No setup beyond providing your own keys and games.
 
-> **Status:** Early development: **Phase 4 (First Boot)** of [DESIGN.md §25](docs/DESIGN.md#25-development-phases); Phases 0 to 3 (loading, memory, the CPU interpreter, threads and IPC, the first pixels) are complete. A test frame from the core reaches the screen through WebGPU, a stub of the GPU driver service (`nvdrv`) accepts drawing and video work without producing a picture, and the headless `voland-cli` runs programs natively and checks drawn frames by hash. Next is `vi:`, the service programs show their pictures through; the other services libnx opens at startup and GPU drawing are also missing, so no real homebrew runs yet. The web JIT (`wasm_jit`, [WASM_JIT.md](docs/WASM_JIT.md)) lands in Phase 5.
+> **Status:** Early development: **Phase 4 (First Boot)** of [DESIGN.md §25](docs/DESIGN.md#25-development-phases); Phases 0 to 3 (loading, memory, the CPU interpreter, threads and IPC, the first pixels) are complete. The display service (`vi:`) has landed: a program that draws in software can put its picture on the screen, so far proven with a test program, not real homebrew, while the GPU driver service (`nvdrv`) is still a stub that draws nothing. Next are the other services libnx opens at startup, which real homebrew needs to run, and then GPU drawing. The web JIT (`wasm_jit`, [WASM_JIT.md](docs/WASM_JIT.md)) lands in Phase 5.
 
 ---
 
