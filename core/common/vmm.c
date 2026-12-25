@@ -637,3 +637,25 @@ Error vmm_guest_to_host(VMM_Context *ctx, uint64_t gva, uint64_t size, uint32_t 
   *host_ptr = first;
   return OK;
 }
+
+Error vmm_guest_to_physical(VMM_Context *ctx, uint64_t gva, uint64_t size,
+                            uint32_t required_perms, uint64_t *out_pa, uint64_t *out_size) {
+  if (!ctx || !out_pa || !out_size || size == 0) {
+    return ERR(RESULT_INVALID_ARGUMENT, "vmm_guest_to_physical: NULL or empty argument");
+  }
+  if (required_perms == 0 || (required_perms & ~(uint32_t)VMM_PERM_ALL) != 0) {
+    return ERR(RESULT_INVALID_ARGUMENT, "vmm_guest_to_physical: required_perms must be a non-empty subset of VMM_PERM_ALL");
+  }
+  VMM_Fault fault;
+  const uint8_t *first = vmm_translate_inline(ctx->l1, gva, required_perms, &fault);
+  if (!first) return record_fault(ctx, &fault);
+  uint64_t contiguous = VMM_PAGE_SIZE - (gva & VMM_PAGE_OFFSET_MASK);
+  while (contiguous < size &&
+         vmm_translate_inline(ctx->l1, gva + contiguous, required_perms, &fault) ==
+             first + contiguous) {
+    contiguous += VMM_PAGE_SIZE;
+  }
+  *out_pa = (uint64_t)(uintptr_t)first - ctx->guest_ram_base;
+  *out_size = contiguous < size ? contiguous : size;
+  return OK;
+}

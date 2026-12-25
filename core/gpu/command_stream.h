@@ -1,0 +1,183 @@
+/**
+ * GPU command ring: the CPU -> GPU direction. See docs/DESIGN.md section 13
+ * and docs/GPU_COMMAND_STREAM.md, which this header must match. Any change
+ * to a record or to the ring's header bumps GPU_COMMAND_STREAM_VERSION and
+ * updates that document.
+ *
+ * An SPSC ring of variable-size records in the layout's GPU ring region.
+ *
+ *   producer  the CPU worker (decoder.h, and nvhost_host1x.c for video):
+ *             gpu_ring_reserve(), fill the record in, gpu_ring_commit()
+ *   consumer  executor.h, on the CPU worker for now; the renderer in the GPU
+ *             worker once it lands. gpu_ring_peek(), carry it out,
+ *             gpu_ring_consume(). It is also the completion ring's only
+ *             producer, whatever thread it is on.
+ *
+ * Records are carried out in order, and a record's effects on guest memory
+ * are visible before the next record's. So a semaphore or syncpoint record
+ * needs no "wait for idle": being behind the work is enough.
+ *
+ * Records name guest memory by guest physical range, never by pointer or
+ * GPU address, and hold no host state. A consumer checks every range and
+ * size against guest RAM again before it touches memory.
+ *
+ * Records are 8-byte aligned and never wrap: where one would not fit before
+ * the end of the ring, a PAD record fills the rest. Both indices count bytes
+ * and wrap at 2^32; the data area is a power of two.
+ */
+#ifndef SWITCH_GPU_COMMAND_STREAM_H
+#define SWITCH_GPU_COMMAND_STREAM_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "common/layout.h"
+#include "gpu/memory/gmmu.h"
+
+#define GPU_COMMAND_STREAM_VERSION 1u
+
+/* Region offsets, in bytes from Memory_Layout.gpu_ring_base. */
+#define GPU_RING_WRITE_INDEX_OFFSET 0u /* u32; the producer's */
+#define GPU_RING_READ_INDEX_OFFSET 4u  /* u32; the consumer's */
+#define GPU_RING_VERSION_OFFSET 8u     /* u32; written by gpu_ring_reset */
+#define GPU_RING_RECORDS_OFFSET ((uint32_t)LAYOUT_GPU_RING_HEADER_BYTES)
+#define GPU_RING_CAPACITY_BYTES (4u * 1024u * 1024u)
+#define GPU_COMMAND_ALIGNMENT 8u
+/* The largest record. Enough for a surface whose 4096 ranges are all apart,
+ * and small next to the ring, so padding cannot starve it. */
+#define GPU_COMMAND_MAX_BYTES (256u * 1024u)
+#define GPU_COMMAND_MAX_RANGES 4096u
+#define GPU_COMMAND_MAX_INLINE_BYTES 4096u
+
+typedef enum Gpu_Command_Type {
+  GPU_COMMAND_PAD = 0,
+  GPU_COMMAND_SYNCPOINT = 1,
+  GPU_COMMAND_SEMAPHORE = 2,
+  GPU_COMMAND_WRITE = 3,
+  GPU_COMMAND_COPY = 4,
+  GPU_COMMAND_CLEAR_COLOR = 5,
+} Gpu_Command_Type;
+
+typedef struct Gpu_Command_Header {
+  uint32_t type; /* Gpu_Command_Type */
+  uint32_t size; /* bytes, this header included; a multiple of GPU_COMMAND_ALIGNMENT */
+} Gpu_Command_Header;
+
+/* The syncpoint has reached at least `value`: becomes a completion record. */
+typedef struct Gpu_Command_Syncpoint {
+  Gpu_Command_Header header;
+  uint32_t syncpoint_id;
+  uint32_t value;
+} Gpu_Command_Syncpoint;
+
+/* Four bytes, or sixteen: payload, 0, then the timestamp. The range is
+ * contiguous (a semaphore is aligned to its size). */
+typedef struct Gpu_Command_Semaphore {
+  Gpu_Command_Header header;
+  uint64_t guest_pa;
+  uint64_t timestamp; /* taken when decoded, in GET_GPU_TIME's unit */
+  uint32_t payload;
+  uint32_t with_timestamp; /* 0 or 1 */
+} Gpu_Command_Semaphore;
+
+typedef enum Gpu_Surface_Layout {
+  GPU_SURFACE_PITCH = 0,
+  GPU_SURFACE_BLOCK_LINEAR = 1,
+} Gpu_Surface_Layout;
+
+/* A two-dimensional surface: rows of bytes. Its memory is the concatenation
+ * of its ranges, which follow the record (`first_range` counts from the
+ * record's first). */
+typedef struct Gpu_Surface {
+  uint32_t layout; /* Gpu_Surface_Layout */
+  uint32_t first_range;
+  uint32_t range_count;
+  /* PITCH: bytes from one row to the next; negative goes up. BLOCK_LINEAR:
+   * the width in bytes, a multiple of the GOB's. */
+  int32_t pitch;
+  uint32_t row_zero;          /* PITCH: where row 0 starts in the memory */
+  uint32_t rows;              /* BLOCK_LINEAR: the height */
+  uint32_t block_height_log2; /* BLOCK_LINEAR */
+  uint32_t reserved;
+} Gpu_Surface;
+
+/* In bytes across and rows down, so formats do not matter. */
+typedef struct Gpu_Rect {
+  uint32_t x_bytes;
+  uint32_t y;
+  uint32_t width_bytes;
+  uint32_t rows;
+} Gpu_Rect;
+
+/* Data carried in the record: inline uploads and constant buffer updates.
+ * Then: Gpu_Range[destination.range_count], then rect.width_bytes *
+ * rect.rows bytes, rows packed. */
+typedef struct Gpu_Command_Write {
+  Gpu_Command_Header header;
+  Gpu_Surface destination;
+  Gpu_Rect rect;
+} Gpu_Command_Write;
+
+/* The DMA copy engine. Then: Gpu_Range[source.range_count +
+ * destination.range_count]. If the two overlap the result is undefined, but
+ * nothing outside the destination changes. */
+typedef struct Gpu_Command_Copy {
+  Gpu_Command_Header header;
+  Gpu_Surface source;
+  Gpu_Surface destination;
+  uint32_t source_x_bytes, source_y;
+  Gpu_Rect destination_rect;
+} Gpu_Command_Copy;
+
+#define GPU_CLEAR_RED (1u << 0)
+#define GPU_CLEAR_GREEN (1u << 1)
+#define GPU_CLEAR_BLUE (1u << 2)
+#define GPU_CLEAR_ALPHA (1u << 3)
+
+/* One layer of one color target. Then: Gpu_Range[target.range_count]. */
+typedef struct Gpu_Command_Clear_Color {
+  Gpu_Command_Header header;
+  Gpu_Surface target;
+  uint32_t format; /* the 3D engine's color target format number */
+  uint32_t channels; /* GPU_CLEAR_* */
+  uint32_t value[4]; /* red to alpha; float or integer bits, as the format says */
+  uint32_t x, y, width, height; /* pixels; inside the target */
+} Gpu_Command_Clear_Color;
+
+_Static_assert(sizeof(Gpu_Command_Header) == 8 && sizeof(Gpu_Command_Syncpoint) == 16 &&
+                   sizeof(Gpu_Command_Semaphore) == 32 && sizeof(Gpu_Surface) == 32 &&
+                   sizeof(Gpu_Command_Write) == 56 && sizeof(Gpu_Command_Copy) == 96 &&
+                   sizeof(Gpu_Command_Clear_Color) == 80 && sizeof(Gpu_Range) == 16,
+               "record layouts are shared with the GPU worker's module");
+_Static_assert((GPU_RING_CAPACITY_BYTES & (GPU_RING_CAPACITY_BYTES - 1u)) == 0,
+               "the capacity must be a power of two");
+_Static_assert(LAYOUT_GPU_RING_HEADER_BYTES + (uint64_t)GPU_RING_CAPACITY_BYTES <=
+                   LAYOUT_GPU_RING_SIZE,
+               "the ring must fit its layout region");
+_Static_assert(sizeof(Gpu_Command_Copy) +
+                       2u * GPU_COMMAND_MAX_RANGES * (uint64_t)sizeof(Gpu_Range) <=
+                   GPU_COMMAND_MAX_BYTES,
+               "the largest copy must fit a record");
+
+/* Empties the ring and stamps the version. Only while no consumer runs. */
+void gpu_ring_reset(void);
+
+/* Producer. Room for a record of `bytes` (rounded up to the alignment), its
+ * header filled in and the rest zeroed; NULL if there is not enough, or no
+ * layout is live. One record at a time; the consumer does not see it until
+ * gpu_ring_commit(). Reserving again without committing starts over. */
+void *gpu_ring_reserve(Gpu_Command_Type type, uint32_t bytes);
+/* Whether `count` reservations of `bytes` each would all succeed. A true
+ * answer stays true until then: only the consumer frees space. */
+bool gpu_ring_has_room(uint32_t count, uint32_t bytes);
+/* Publishes the reserved record and, on web, wakes whoever waits on the
+ * write index. */
+void gpu_ring_commit(void);
+
+/* Consumer. The oldest record, PADs skipped; NULL if there is none. A ring
+ * with another version, or a header with an impossible size, is logged and
+ * reads as empty for good: the two sides disagree. */
+const Gpu_Command_Header *gpu_ring_peek(void);
+void gpu_ring_consume(void);
+
+#endif /* SWITCH_GPU_COMMAND_STREAM_H */

@@ -90,11 +90,11 @@
 #define LAYOUT_AUDIO_RING_SIZE \
   (LAYOUT_AUDIO_RING_HEADER_BYTES + LAYOUT_AUDIO_RING_CAPACITY_FRAMES * LAYOUT_AUDIO_RING_CHANNELS * sizeof(float))
 
-/* GPU command ring and GPU->CPU completion ring (§13). Sized generously
- * as a placeholder; the real command format lands in docs/GPU_COMMAND_STREAM.md
- * (Phase 4). The completion ring's fields are in gpu/completion.h;
- * layout_create() zeroes its header. */
-#define LAYOUT_GPU_RING_SIZE ((uint64_t)4 * 1024 * 1024)
+/* GPU command ring (gpu/command_stream.h, docs/GPU_COMMAND_STREAM.md) and
+ * GPU->CPU completion ring (gpu/completion.h) (§13). layout_create() zeroes
+ * both headers. */
+#define LAYOUT_GPU_RING_HEADER_BYTES ((uint64_t)64) /* indices, version */
+#define LAYOUT_GPU_RING_SIZE (LAYOUT_GPU_RING_HEADER_BYTES + (uint64_t)4 * 1024 * 1024)
 #define LAYOUT_GPU_COMPLETION_RING_SIZE ((uint64_t)64 * 1024)
 #define LAYOUT_GPU_COMPLETION_RING_HEADER_BYTES ((uint64_t)64) /* write index + read index */
 

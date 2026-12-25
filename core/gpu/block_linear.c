@@ -39,3 +39,13 @@ void block_linear_untile_gob(const uint8_t gob[BLOCK_LINEAR_GOB_BYTES],
     }
   }
 }
+
+void block_linear_tile_gob(const uint8_t rows[BLOCK_LINEAR_GOB_BYTES],
+                           uint8_t out[BLOCK_LINEAR_GOB_BYTES]) {
+  for (uint32_t row = 0; row < BLOCK_LINEAR_GOB_ROWS; row++) {
+    for (uint32_t column = 0; column < PIECES_PER_ROW; column++) {
+      memcpy(out + piece_index(column, row) * PIECE_BYTES, rows, PIECE_BYTES);
+      rows += PIECE_BYTES;
+    }
+  }
+}

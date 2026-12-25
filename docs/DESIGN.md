@@ -187,8 +187,8 @@ voland/
     DESIGN.md                # this file
     DUMP.md                  # separate-tools guide (keys + decryption happen there, never in Voland)
     WASM_JIT.md              # wasm_jit specification: ARM64→WASM translator (§10–11)
+    GPU_COMMAND_STREAM.md    # versioned CPU→GPU worker command format (§13)
     # planned, written when their subsystem lands:
-    GPU_COMMAND_STREAM.md    # versioned CPU→GPU worker command format (Phase 4, §13)
     SAVE_FORMAT.md           # save data and save states (§15)
     TRACE_FORMAT.md          # trace buffer events (§23)
     CONSENT_FLOWS.md         # normative consent-flow state machines (§17)
@@ -263,12 +263,14 @@ voland/
       framebuffer.{h,c}      # §6 framebuffer slots: publish / consume
       block_linear.{h,c}     # GOB and block offsets, untiling
       gpu.h  gpu.c
-      command_stream.{h,c}   # versioned command records for the GPU ring (§13)
+      command_stream.{h,c}   # versioned command records for the GPU ring, and the ring (§13)
+      push_buffer.{h,c}      # GPFIFO entries and method headers
+      macro.{h,c}            # the 3D engine's macro processor
       completion.{h,c}       # GPU→CPU completion ring: syncpoints/fences (§13)
       engines/
         engine_2d.c  engine_3d.c  engine_compute.c
       memory/
-        gmmu.{h,c}           # GPU memory management unit
+        gmmu.{h,c}           # GPU memory management unit: GPU address → guest physical ranges
       shader/
         decompiler.{h,c}     # Maxwell SASS/NVN microcode → IR
         backends/
@@ -294,7 +296,7 @@ voland/
                              # out (§12, §26)
     common/
       arena.{h,c}            # arena allocator, no malloc in hot paths
-      ring_buffer.{h,c}      # SPSC ring buffer (audio ring, GPU command ring)
+      ring_buffer.{h,c}      # SPSC ring buffer (audio ring)
       log.{h,c}              # structured logging to trace buffer
       assert.h
       result.h               # Result/Error types (§3)
@@ -656,6 +658,8 @@ void  vmm_borrow_scope_end(VMM_Context* ctx);
 ```
 
 `vmm_guest_to_host` additionally requires the backing pages to be host-contiguous across the whole extent — a single pointer cannot span scattered physical pages — and returns `RESULT_NOT_CONTIGUOUS` otherwise, so callers can fall back to `vmm_read_block`/`vmm_write_block` programmatically. Translation faults from the checked API return `RESULT_MEMORY_FAULT`, with the detailed `VMM_Fault` (kind, required perms, faulting GVA) retained in `vmm_last_fault()` for HLE to map onto a Horizon result. A PTE with a nonzero host offset and zero permission bits is a mapped-but-inaccessible page (guard/reserved), distinct from unmapped (`PTE == 0`); `vmm_query` reports it as mapped with `VMM_PERM_NONE`. L2 tables come from a vmm-owned 32MB arena (`VMM_L2_TABLE_CAPACITY` = 256 tables = 16GB of mappable VA) and are recycled through a freelist when their last page is unmapped; exhaustion is `RESULT_OUT_OF_MEMORY` with no partial mutation — every `vmm_map/unmap/reprotect` validates its whole range before touching a table.
+
+`vmm_guest_to_physical` (v3.69) answers where a guest range is in guest *physical* memory, one contiguous run per call. The GPU command decoder needs it, because command records name memory by physical range (§13).
 
 The interpreter calls `vmm_read*/write*`. HLE services call `vmm_*` directly — **HLE never routes memory access through the CPU backend**; the backend's job is instruction execution, not address translation. The JIT emits the inline fast path against the same tables.
 
@@ -1666,6 +1670,12 @@ flowchart LR
 ```
 
 Command records reference guest memory (vertex/index/uniform data, textures) by guest physical ranges resolved by the CPU-side decoder; the GPU Worker reads them through its guest-RAM view. Record format is versioned so the two workers can never silently disagree.
+
+*As landed (v3.69), the parts of the decoder that stand alone. Nothing uses them yet: the decoder that connects them to `nvhost-gpu` is next, and submissions still complete unread.*
+- **`core/gpu/command_stream.{h,c}`**: the ring and version 1 of its records, for syncpoints, semaphores, inline writes, copies and color clears ([GPU_COMMAND_STREAM.md](GPU_COMMAND_STREAM.md)). Records vary in size, so this is its own ring, not `common/ring_buffer`. The region has a 64-byte header in front of its 4 MiB (§4), so that the capacity stays a power of two.
+- **`core/gpu/memory/gmmu.{h,c}`**: a GPU address to guest physical ranges, through the mapping table and then the softmmu. *Deviation:* the table is one sorted list of mappings (8192, over all address spaces), not page tables. A lookup happens per segment or surface, not per access, and page tables would cost memory for every 4 KiB page.
+- **`core/gpu/push_buffer.{h,c}`**: GPFIFO entries, and pushbuffer words to method writes. Looking at a word and accepting it are separate steps, so a method that cannot be carried out yet is offered again.
+- **`core/gpu/macro.{h,c}`**: an interpreter for the 3D engine's macros. It can stop at any instruction, for a parameter or a write that was refused, and go on later without repeating a write. A macro is stopped after 2^20 instructions.
 
 **The reverse path: completions and syncpoints.** The command ring is CPU→GPU; fences need GPU→CPU. Games synchronise on **syncpoints** — u32 counters incremented on GPU work completion, waited on through nvhost-ctrl events. A small **GPU completion ring** (same SPSC discipline, opposite direction, in the §4 layout) carries `(syncpoint_id, value)` records from the GPU Worker back; the CPU Worker drains it at scheduler-tick cadence and signals the corresponding kernel wait objects. Each push also bumps the CPU Worker's wake word, so an idle CPU Worker wakes at once (§6). The vsync event games wait on is the same mechanism driven by the frame pacer.
 
@@ -2963,9 +2973,15 @@ The format of this register is "what could go wrong," not "what will go wrong." 
 
 ---
 
-*Document version: 3.67.0*
+*Document version: 3.69.0*
 *Last updated: December 2026*
 *Maintained by: proxy-alt and Null6598*
+
+### Changelog v3.68 → v3.69 (summary)
+
+- **§13: the GPU command ring, address translation, pushbuffer parser and macro processor.** Tested apart; no program's work reaches them yet, so the §25 box stays open. Two deviations, both in §13: the GPU's mappings are a sorted list instead of page tables, and the command ring does not use `common/ring_buffer`.
+- **§4:** the GPU command ring region grows by a 64-byte header.
+- **§5:** `vmm_guest_to_physical`.
 
 ### Changelog v3.66 → v3.67 (summary)
 

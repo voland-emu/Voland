@@ -29,6 +29,18 @@ add_executable(completion_test completion_test.c)
 target_link_libraries(completion_test PRIVATE switch_core Threads::Threads)
 add_test(NAME completion_test COMMAND completion_test)
 
+# GPU command ring (§13): the stress test runs a producer thread.
+add_executable(command_stream_test command_stream_test.c)
+target_link_libraries(command_stream_test PRIVATE switch_core Threads::Threads)
+add_test(NAME command_stream_test COMMAND command_stream_test)
+
+# The pieces of the GPU command decoder (§13) that stand alone.
+foreach(gpu_test gmmu_test push_buffer_test macro_test)
+  add_executable(${gpu_test} ${gpu_test}.c)
+  target_link_libraries(${gpu_test} PRIVATE switch_core)
+  add_test(NAME ${gpu_test} COMMAND ${gpu_test})
+endforeach()
+
 add_executable(vmm_test vmm_test.c)
 target_link_libraries(vmm_test PRIVATE switch_core)
 add_test(NAME vmm_test COMMAND vmm_test)
