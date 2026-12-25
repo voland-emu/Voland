@@ -222,8 +222,10 @@ voland/
                              # TLS, main-thread entry ABI
         tls.{h,c}            # per-process TLS page allocator: 0x200-byte blocks
                              # (IPC command buffer first), pages mapped via vmm
-        svc_memory.{h,c}     # SetHeapSize/MapMemory/UnmapMemory/QueryMemory
-                             # SVCs: thin layer over vmm (§12)
+        svc_memory.{h,c}     # SetHeapSize/MapMemory/UnmapMemory/QueryMemory,
+                             # transfer and shared memory SVCs: thin layer
+                             # over vmm (§12)
+        shared_memory.{h,c}  # pages services own and the guest maps (§4)
         svc_info.{h,c}       # GetInfo: answers from the bootstrap's own state
         scheduler.{h,c}      # guest thread scheduler (§7)
         thread.{h,c}         # guest thread objects: CPU_State + TLS block,
@@ -235,7 +237,8 @@ voland/
         svc_ipc.{h,c}        # ConnectToNamedPort, SendSyncRequest, CloseHandle
       services/
         sm/ fsp/ audio/ hid/ nfc/ network/ time/ applet/
-        account/ friends/ ssl/
+        account/ friends/ ssl/ set/ apm/
+        service_handles.{h,c}  # events and shared memory services hand out
         nvdrv/
           nvdrv.{h,c}          # the service: files, ioctl dispatch, completion drain
           nv_device.h          # driver errors, ioctl encoding, device interface
@@ -451,7 +454,7 @@ This is forced, not chosen. Emscripten-compiled C can only dereference addresses
 
 ### Consequences
 
-- **The guest gets the application pool, not the whole console** (v3.29). Horizon splits the console's 4 GB: the application pool, 3285 MiB in the retail 4 GB arrangement, and the applet and system pools, about 811 MiB, for the OS, its services and the applets. Voland's HLE *is* that OS. So guest physical RAM is the application pool plus a small **HLE carve-out** for guest pages that system services own on hardware and map into the title: `pl:u`'s shared fonts (about 17 MiB) and the `hid:`, `time:` and applet shared memory. The title's own memory (heap, code, stacks, TLS, transfer and code memory) draws from the application pool, and HLE-owned shared memory from the carve-out; `page_allocator` gains that split with the first HLE-owned shared memory (`hid:`, Phase 4). `GetInfo`'s total-memory queries report the application pool, on every platform (§3).
+- **The guest gets the application pool, not the whole console** (v3.29). Horizon splits the console's 4 GB: the application pool, 3285 MiB in the retail 4 GB arrangement, and the applet and system pools, about 811 MiB, for the OS, its services and the applets. Voland's HLE *is* that OS. So guest physical RAM is the application pool plus a small **HLE carve-out** for guest pages that system services own on hardware and map into the title: `pl:u`'s shared fonts (about 17 MiB) and the `hid:`, `time:` and applet shared memory. The title's own memory (heap, code, stacks, TLS, transfer and code memory) draws from the application pool, and HLE-owned shared memory from the carve-out; the last 32 MiB of guest RAM are for the latter (v3.65), with their own page allocator, so neither side can take the other's pages; that leaves the title 16 MiB of slack beyond the pool. `GetInfo`'s total-memory queries report the application pool, on every platform (§3).
 - **wasm32, not memory64** (v3.29). Guest RAM and the host budget below fit in 4 GiB, so the core is a wasm32 module:
   - On 64-bit hosts, engines implement wasm32 bounds checks with guard regions, so they cost nothing. The softmmu makes three linear-memory accesses per guest access (two table loads and the data, §5), so this compounds.
   - Safari can run Voland, as can every engine with threads and SIMD (§16 browser table). Through v3.54 this section said Safari had not shipped memory64; that is wrong for Safari 27.2, where a shared `i64` memory constructs (found by hand in November 2026 with no feature flags set, §16). The choice stands, because the budget fits in 4 GiB. What changes is the Switch 2 path below.
@@ -475,11 +478,11 @@ This is forced, not chosen. Emscripten-compiled C can only dereference addresses
 - **Nothing ends at 2^32.** The memory is 65535 pages, not 65536: a region ending exactly at 2^32 has an end pointer that wraps to 0 in a 32-bit `size_t`.
 - **Native builds use the same pool sizes** (§3) and reserve guest RAM without committing it: `MEM_RESERVE` on Windows, committing pages as `page_allocator` hands them out, and `MAP_NORESERVE` on Linux and Android (macOS ignores the flag; anonymous pages there commit on first touch anyway). Committing the whole region at boot charges all of it against the Windows commit limit before a page is touched. The commit goes through `layout_guest_ram_commit()` (`layout.h`), which `page_allocator_allocate` calls for every run it hands out; on every platform but Windows it only validates the range. Nothing is decommitted before `layout_destroy()`, so a freed page keeps its previous owner's bytes when it is handed out again. A page reads as zero after its first commit only, and whoever maps reused pages zeroes them where the guest expects zeroed memory: svcSetHeapSize zeroes the recycled pages it maps and leaves never-used ones alone (v3.53, next item).
 - **Guest pages are never touched eagerly** (a rule since v3.55; the mechanism landed in v3.53). On iOS, allocation is not what kills a tab; residency is. The 4 GiB allocation succeeded every time, and the tab died only once about 2 GiB of it had been written (§16 browser table, §28). So the core does not write large runs of guest pages the guest hasn't asked to have written.
-  - **What landed.** Pages never handed out are already zero: the browser zeroes the whole memory when it is created, and a native reservation commits zero pages. `layout_guest_ram_fresh_base()` marks where they start, `page_allocator_allocate_tracked` reports how much of a run lies below that mark, and svcSetHeapSize clears only that part (§12 "Process bootstrap"). Any later code that needs a large zeroed run does the same.
+  - **What landed.** Pages never handed out are already zero: the browser zeroes the whole memory when it is created, and a native reservation commits zero pages. `layout_guest_ram_fresh_base()` marks where they start, one mark for the title's part of guest RAM and one for the shared part (v3.65: with a single mark, one used page at the top would make the whole heap look recycled), `page_allocator_allocate_tracked` reports how much of a run lies below that mark, and svcSetHeapSize clears only that part (§12 "Process bootstrap"). Any later code that needs a large zeroed run does the same.
   - **What still zeroes everything.** The bootstrap's .bss, stack and TLS zeroing. Those runs are small beside the heap, so they are left as they are until a measurement says otherwise.
   - **Known gap.** A second title in the same WebAssembly instance reuses the same heap memory, so its heap is cleared and becomes resident. On iOS, loading a second title should therefore start from a fresh page.
   - **Reuse first is now a requirement.** The allocator already serves freed runs before advancing the bump cursor (first fit over the freelist), which keeps the set of touched pages close to the guest's peak. That order becomes a rule, not an implementation detail.
-  - **Resident-size data** (recording is not implemented). `layout_guest_ram_fresh_base()` only ever rises, so it is an upper bound on resident guest RAM. The page allocator's `used_bytes` is not: it shrinks when the last run is freed. The trace buffer should record the bound per title and the compatibility database (§25 Phase 5) report it, so that a title's fit in an iOS tab can be read from data instead of tried. It is not `GetInfo`'s used memory, which is what the kernel charges (§12).
+  - **Resident-size data** (recording is not implemented). Each part's `layout_guest_ram_fresh_base()` only ever rises, so the two together are an upper bound on resident guest RAM. The page allocator's `used_bytes` is not: it shrinks when the last run is freed. The trace buffer should record the bound per title and the compatibility database (§25 Phase 5) report it, so that a title's fit in an iOS tab can be read from data instead of tried. It is not `GetInfo`'s used memory, which is what the kernel charges (§12).
   - **Not measured.** Whether writing zeros costs as much as writing data on iOS is unknown. iOS compresses memory and zero pages compress well, so the saving may be smaller than the page count suggests (§16).
 - **The budget is a compile-time check** (v3.31). `layout.h` mirrors the memory size as `LAYOUT_LINEAR_MEMORY_PAGES` (65535), and `layout.c` static-asserts that guest RAM, the fixed regions and the vmm L2 arena leave at least the table's ≈709 MiB for "everything else". A change to a fixed size that eats into the host budget fails the build, and this table is updated in the same PR. On Emscripten guest RAM is carved from the arena with one spare page so its base can be rounded up to a VMM page: malloc aligns to 16 bytes, and PTEs keep permissions in the low 12 bits of the host offset (§5).
 
@@ -1442,6 +1445,8 @@ Dozens of services × dozens of commands makes this the prime candidate for the 
 
 *As landed (v3.57), transfer memory.* CreateTransferMemory (0x15) is in `svc_memory.{h,c}`, whose header has the register ABI, the kernel's order of checks and which ranges qualify; `transfer_memory.{h,c}` is a fixed 32-slot pool in `HLE_Context.transfer_memory`, Horizon's limit for an application. The source range (heap, or a module's `.data`/`.bss`) takes the requested permission and is locked: SetHeapSize cannot shrink across it, MapMemory cannot use it as a source, and QueryMemory reports exactly that range with attribute bit 0 set. Closing the handle makes it RW again, and so does unloading the program, before the process is torn down. *Deviation:* Horizon keeps the range locked until the last reference goes, including one a service took over IPC; Voland's services hold none, so the range is free as soon as the guest closes its handle. Before a service reads or writes such memory, the object must count that service's reference. MapTransferMemory and UnmapTransferMemory (0x51/0x52) are the receiving process's half and stay unimplemented.
 
+*As landed (v3.65), shared memory.* MapSharedMemory (0x13) and UnmapSharedMemory (0x14) are in `svc_memory.{h,c}`, whose header has the register ABI and the order of checks; `shared_memory.{h,c}` is a fixed pool of 8 objects and 16 mappings. A service creates an object (`service_handles.h`) from the shared part of guest RAM (§4), zeroed, writes it through `vmm_physical_to_host`, and hands out handles. The guest maps the whole object, with the one permission the object allows, anywhere in the ASLR region outside the heap and alias regions. QueryMemory reports the exact mapping as type Shared. *Deviations:* an object lives until the program is unloaded, since its service holds it, so closing the last handle frees nothing. A program may have 16 mappings at once; a further one is OutOfMemory. CreateSharedMemory (0x50) is for system programs and stays unimplemented. Because the guest may map into the TLS region, the TLS allocator steps over pages that are taken.
+
 *As landed (v3.60), ExitProcess.* ExitProcess (0x07) is in `svc_thread.{h,c}`. It takes no arguments and does not return. Every thread ends, including blocked and never-started ones: no blocked SVC completes, and no register, mutex word or condition-variable key is written. All threads are dead before their exit objects are signaled, so a thread joining another is not woken. The scheduler then stops with `SCHEDULER_STOP_ALL_EXITED` (§7), the same stop as when the last thread calls ExitThread. Handles, the objects they name and guest memory stay until `emulator_unload_program`, which releases them in the order it always has; no guest code is left to see the difference, and a host can still read the program's memory. libnx's exit path calls this SVC when it was entered with a NULL context pointer (X0), which is how Voland enters an NRO. *Not confirmed by libnx or switchbrew:* both say only that the process exits, so the teardown order is Voland's own.
 
 ### Process bootstrap — what "load a game" actually does
@@ -1450,7 +1455,7 @@ Dozens of services × dozens of commands makes this the prime candidate for the 
 2. `npdm` supplies address-space type, main-thread priority/core/stack size, and the kernel capability list.
 3. Map NSOs at an ASLR'd base inside the 39-bit space; carve heap/alias/stack regions per the Horizon layout; vmm answers the `GetInfo` region queries from this same layout — one source of truth — and its total-memory queries report the application pool (§4).
 
-   *GetInfo as landed (v3.52).* `svc_info.{h,c}` answers 0x29 from the `Address_Space`, `Process` and `Thread_Pool` themselves; the register ABI and the kernel's order of checks are in its header. Used memory is what the kernel charges: code, committed heap, the main thread's stack and the npdm's system resource. It is not the page allocator's high-water mark. TLS pages are not charged; the carve-out's 48 MiB of slack (§4) covers them, so total minus used can really be allocated, which libnx relies on when it sizes its heap. *Deviations:* RandomEntropy is expanded from the load call's `aslr_seed`, because the core never reads a host RNG (§3), so it is fixed until the platform passes a real seed; SystemResourceSizeUsed is 0; FreeThreadCount counts free `Thread_Pool` slots. ResourceLimit, IdleTickCount, ThreadTickCount, UserExceptionContextAddress, IsSvcPermitted, IoRegionHint and TransferMemoryHint are logged and answered `NOT_IMPLEMENTED`. *Heap clearing (v3.53):* without an hbloader environment, libnx asks for almost the whole pool as heap (3280 MiB). SetHeapSize therefore clears only recycled pages. `layout_guest_ram_fresh_base()` marks where guest RAM has never been committed and still reads as zero, and `page_allocator_allocate_tracked` reports how much of a run lies below it. Recreating the emulator in the same WebAssembly instance reuses the same heap memory, so there the mark starts past the reused part.
+   *GetInfo as landed (v3.52).* `svc_info.{h,c}` answers 0x29 from the `Address_Space`, `Process` and `Thread_Pool` themselves; the register ABI and the kernel's order of checks are in its header. Used memory is what the kernel charges: code, committed heap, the main thread's stack and the npdm's system resource. It is not the page allocator's high-water mark. TLS pages are not charged; the carve-out's 16 MiB of slack (§4) covers them, so total minus used can really be allocated, which libnx relies on when it sizes its heap. *Deviations:* RandomEntropy is expanded from the load call's `aslr_seed`, because the core never reads a host RNG (§3), so it is fixed until the platform passes a real seed; SystemResourceSizeUsed is 0; FreeThreadCount counts free `Thread_Pool` slots. ResourceLimit, IdleTickCount, ThreadTickCount, UserExceptionContextAddress, IsSvcPermitted, IoRegionHint and TransferMemoryHint are logged and answered `NOT_IMPLEMENTED`. *Heap clearing (v3.53):* without an hbloader environment, libnx asks for almost the whole pool as heap (3280 MiB). SetHeapSize therefore clears only recycled pages. `layout_guest_ram_fresh_base()` marks where guest RAM has never been committed and still reads as zero, and `page_allocator_allocate_tracked` reports how much of a run lies below it. Recreating the emulator in the same WebAssembly instance reuses the same heap memory, so there the mark starts past the reused part.
 4. Allocate the main thread: TLS block, stack, and the Horizon entry ABI — **X0 = 0, X1 = main thread handle**, PC = rtld entry. From here the scheduler runs it like any other guest thread.
 
 ### hid: is a shared-memory service
@@ -1602,9 +1607,20 @@ Games will not boot past the first frame without these, in order:
    - `SetLayerScalingMode` is accepted and ignored: a frame is always scaled to fit. `AdjustRefcount` checks the binder id only. `OpenLayer` does not check the applet resource user id, since there is one process.
    - `SetPreallocatedBuffer` and `CancelBuffer` have empty replies, so a refused one is only logged.
 8. **`appletOE` / `appletAE`** — lifecycle
+
+   *As landed (v3.65).* `appletOE` with its proxy, `ICommonStateGetter`, `ISelfController`, `IWindowController` and `IApplicationFunctions` (`services/applet/`), plus the two services libnx opens before it: `set:sys` (`services/set/`), which answers the firmware version only, and `apm` (`services/apm/`). `appletAE` is for library and system applets and is not registered. A program is one application, in focus from the start, handheld, at 1280x720. It finds one `FocusStateChanged` message waiting, and the message event is signaled exactly while a message is queued. `CreateManagedDisplayLayer` gives it a layer of item 7. `Exit` ends every thread, as ExitProcess does; libnx sends it for an application and then sleeps. `applet_request_exit` queues an exit request for the host; nothing calls it yet. Deviations:
+   - The firmware version is a constant, 18.1.0, for every program, with a synthesized hash and title. libnx picks its commands by it, so it may only change together with the services that see the difference (`set_sys.h` lists them).
+   - `apm` remembers a configuration per mode and does nothing with it: virtual time has one speed. The mode is always Normal until the docked toggle of the stub upgrade map.
+   - Notification switches, screenshots, idle detection, auto sleep and CPU boost are accepted without effect.
+   - The audio, display, library applet and debug interfaces open, but every command on them is NotImplemented, logged.
 9. **`hid:`** — shared-memory writer + npad activation (see "hid: is a shared-memory service" above)
 10. **`audio:`** — IAudioDevice, IAudioRenderer
 11. **`time:`** — IStaticService (backed by virtual time, §7)
+
+    *As landed (v3.65).* `services/time/`: `time:u` with its clocks, `ITimeZoneService` and the shared memory libnx reads the time from since 6.0. The steady clock counts virtual seconds since the program was loaded. The user, network and local clocks are that plus one offset. The core reads no host clock (§3), so the platform passes the wall clock in: the web's CPU worker does after every load and resume, because virtual time stands still while paused. Without it the clocks start at 2020-01-01, which keeps the CLI and the tests repeatable. Deviations:
+    - The only time zone is UTC. Commands that load or take a zone rule are NotImplemented until zone data is shipped and parsed.
+    - A program may not set a clock (0x274). The meaning of that code fits, but the console's own answer from `time:u` is not confirmed.
+    - `time:a`, `time:s`, `time:r` and `time:su` are for system programs and are not registered.
 
 ### Loader subsystem note
 
@@ -2799,7 +2815,7 @@ Build-verified: both the `native-noop` and `web` presets configure, compile, and
 - [ ] Minimal shader path (stall-on-compile, no cache yet)
 - [ ] Black output from the NVDEC/VIC stub: read the command buffers far enough to find the output surface (§13; zeroed NV12 shows as green)
 - [x] **vi: + buffer queue (nvnflinger)** — the present contract; without it Phase 4 has no screen. *v3.64: §12 item 7 and §13, as landed. Frames are copied by the CPU; composition of several layers is not done.*
-- [ ] fsp-srv (RomFS on decrypted input), hid: **shared-memory writer (N independent npads + style bits — enables same-console multiplayer, §20)**, applet, time (virtual-time-backed)
+- [ ] fsp-srv (RomFS on decrypted input), hid: **shared-memory writer (N independent npads + style bits — enables same-console multiplayer, §20)**, applet, time (virtual-time-backed). *v3.65: applet and time have landed, with the `set:sys` and `apm` commands and the shared memory SVCs libnx needs (§12 items 8 and 11, as landed). fsp-srv and hid are still to do.*
 - [ ] Audio ring + AudioWorkletProcessor output (§14)
 - [ ] Cycles-per-instruction ratio, measured on the first titles that boot (§7)
 
@@ -2932,9 +2948,17 @@ The format of this register is "what could go wrong," not "what will go wrong." 
 
 ---
 
-*Document version: 3.64.0*
+*Document version: 3.65.0*
 *Last updated: December 2026*
 *Maintained by: proxy-alt and Null6598*
+
+### Changelog v3.64 → v3.65 (summary)
+
+- **§25 Phase 4, half of the startup services box:** `set:sys`, `apm`, `appletOE` and `time:u`, which libnx opens before `main`, and MapSharedMemory and UnmapSharedMemory (0x13, 0x14). The box stays open until `hid` and `fsp-srv` land. Details and deviations in §12 items 8 and 11 and "Handle table", as landed. Tested with synthesized requests, not yet with a real libnx program.
+  - **§4:** guest RAM is split between the title and services, each part with its own page allocator and fresh mark.
+  - **Headers:** new `shared_memory.h`, `service_handles.h`, `set_sys.h`, `apm.h`, `applet.h` and `time_service.h`. `vmm.h` gains `vmm_physical_to_host`; `layout_guest_ram_fresh_base` takes an address; `page_allocator_init_title` and `page_allocator_init_shared` replace `page_allocator_init_guest_ram`; `tls.h` gains `next_gva`; `emulator.h` gains the services' state and `emulator_set_wall_clock`.
+  - **Web:** `emulator_set_wall_clock_ffi`, called by the CPU worker after a load and a resume.
+  - **Tests:** new `shared_memory_test`, `set_sys_test`, `apm_test`, `applet_test` and `time_test`; additions to `layout_test`, `page_allocator_test`, `vmm_test`, `tls_test`, `vi_test` and `wasm_entry_test`.
 
 ### Changelog v3.63 → v3.64 (summary)
 

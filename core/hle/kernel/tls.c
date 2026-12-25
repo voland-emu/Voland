@@ -67,15 +67,23 @@ static Error map_new_page(TLS_Allocator *allocator) {
   if (allocator->page_count >= TLS_MAX_PAGES) {
     return ERR(RESULT_OUT_OF_MEMORY, "tls_allocate: TLS_MAX_PAGES reached");
   }
-  const uint64_t gva = allocator->region.base + (uint64_t)allocator->page_count * VMM_PAGE_SIZE;
-  if (!address_region_contains(&allocator->region, gva, VMM_PAGE_SIZE)) {
-    return ERR(RESULT_OUT_OF_MEMORY, "tls_allocate: tls_io region full");
+  uint64_t gva = allocator->next_gva;
+  VMM_Region_Info info;
+  for (;;) {
+    if (!address_region_contains(&allocator->region, gva, VMM_PAGE_SIZE)) {
+      return ERR(RESULT_OUT_OF_MEMORY, "tls_allocate: tls_io region full");
+    }
+    const Error queried = vmm_query(allocator->vmm, gva, &info);
+    if (!error_is_ok(queried)) return queried;
+    if (!info.is_mapped) break;
+    gva = info.base_gva + info.size; /* past the guest's own mapping */
   }
   uint64_t pa = 0;
   Error err = page_allocator_allocate(allocator->pages, 1, &pa);
   if (!error_is_ok(err)) return err;
   err = vmm_map(allocator->vmm, gva, pa, VMM_PAGE_SIZE, VMM_PERM_RW);
   if (!error_is_ok(err)) return err;
+  allocator->next_gva = gva + VMM_PAGE_SIZE;
   allocator->mapped[allocator->page_count].gva = gva;
   allocator->mapped[allocator->page_count].used_mask = 0;
   allocator->page_count++;
@@ -95,6 +103,7 @@ Error tls_allocator_init(TLS_Allocator *out, VMM_Context *vmm, Page_Allocator *p
   out->vmm = vmm;
   out->pages = pages;
   out->region = region;
+  out->next_gva = region.base;
   return OK;
 }
 

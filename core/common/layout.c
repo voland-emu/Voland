@@ -81,18 +81,28 @@ typedef struct Layout_Storage {
   Arena arena;      /* backs every region except guest RAM on native;
                       * backs guest RAM too on Emscripten (see above) */
   void* guest_ram;
-  uint64_t fresh_base; /* layout_guest_ram_fresh_base() */
+  uint64_t title_fresh_base; /* layout_guest_ram_fresh_base(), per part */
+  uint64_t shared_fresh_base;
 } Layout_Storage;
 
 static Memory_Layout   g_layout;
 static Layout_Storage  g_storage;
 static int             g_layout_live = 0;
 
+/* [begin, end) of guest RAM no longer reads as zero for certain. */
+static void raise_fresh_bases(Layout_Storage* storage, uint64_t begin, uint64_t end) {
+  const uint64_t split = LAYOUT_GUEST_RAM_SHARED_BASE_PA;
+  const uint64_t title_end = end < split ? end : split;
+  if (begin < split && title_end > storage->title_fresh_base) storage->title_fresh_base = title_end;
+  if (end > split && end > storage->shared_fresh_base) storage->shared_fresh_base = end;
+}
+
 Error layout_create(void) {
   if (g_layout_live) return OK;
 
   Layout_Storage storage;
   memset(&storage, 0, sizeof(storage));
+  storage.shared_fresh_base = LAYOUT_GUEST_RAM_SHARED_BASE_PA;
 
 #if defined(__EMSCRIPTEN__)
   /* The heap only grows (Emscripten's malloc never lowers the break), so
@@ -124,7 +134,7 @@ Error layout_create(void) {
       const uint64_t reused =
           ((uint64_t)(heap_end - (uintptr_t)storage.guest_ram) + VMM_PAGE_OFFSET_MASK) &
           ~VMM_PAGE_OFFSET_MASK;
-      storage.fresh_base = reused < LAYOUT_GUEST_RAM_SIZE ? reused : LAYOUT_GUEST_RAM_SIZE;
+      raise_fresh_bases(&storage, 0, reused < LAYOUT_GUEST_RAM_SIZE ? reused : LAYOUT_GUEST_RAM_SIZE);
     }
   }
 #else
@@ -233,10 +243,12 @@ Error layout_guest_ram_commit(uint64_t guest_pa, uint64_t size) {
     return ERR(RESULT_OUT_OF_MEMORY, "layout_guest_ram_commit: VirtualAlloc(MEM_COMMIT) failed");
   }
 #endif
-  if (guest_pa + size > g_storage.fresh_base) g_storage.fresh_base = guest_pa + size;
+  raise_fresh_bases(&g_storage, guest_pa, guest_pa + size);
   return OK;
 }
 
-uint64_t layout_guest_ram_fresh_base(void) {
-  return g_layout_live ? g_storage.fresh_base : 0;
+uint64_t layout_guest_ram_fresh_base(uint64_t guest_pa) {
+  if (!g_layout_live) return 0;
+  return guest_pa < LAYOUT_GUEST_RAM_SHARED_BASE_PA ? g_storage.title_fresh_base
+                                                    : g_storage.shared_fresh_base;
 }

@@ -33,13 +33,33 @@ int main(void) {
   Page_Allocator pages;
 
   /* Needs a live layout: guest RAM bounds come from it. */
-  CHECK_CODE(page_allocator_init_guest_ram(&pages), RESULT_INVALID_ARGUMENT);
+  CHECK_CODE(page_allocator_init_title(&pages), RESULT_INVALID_ARGUMENT);
+  CHECK_CODE(page_allocator_init_shared(&pages), RESULT_INVALID_ARGUMENT);
   CHECK_OK(layout_create());
   const uint64_t ram = layout_get()->guest_ram_size;
 
-  CHECK_OK(page_allocator_init_guest_ram(&pages));
-  CHECK(pages.base_pa == 0 && pages.size_bytes == ram && pages.used_bytes == 0);
-  CHECK(page_allocator_free_bytes(&pages) == ram);
+  /* The two parts meet and cover guest RAM; the title's still holds the whole
+   * application pool. */
+  const uint64_t split = LAYOUT_GUEST_RAM_SHARED_BASE_PA;
+  Page_Allocator shared;
+  CHECK_OK(page_allocator_init_title(&pages));
+  CHECK_OK(page_allocator_init_shared(&shared));
+  CHECK(pages.base_pa == 0 && pages.size_bytes == split && pages.used_bytes == 0);
+  CHECK(shared.base_pa == split && split + shared.size_bytes == ram && shared.used_bytes == 0);
+  CHECK(page_allocator_free_bytes(&pages) > LAYOUT_GUEST_RAM_HLE_CARVEOUT_BASE_PA);
+
+  /* A used shared page does not make the title's pages look recycled, so the
+   * heap still grows without clearing; nor the other way round. */
+  uint64_t part_pa = 0;
+  uint64_t part_recycled = UINT64_MAX;
+  CHECK_OK(page_allocator_allocate_tracked(&shared, 2, &part_pa, &part_recycled));
+  CHECK(part_pa == split && part_recycled == 0);
+  CHECK_OK(page_allocator_allocate_tracked(&pages, 512, &part_pa, &part_recycled));
+  CHECK(part_pa == 0 && part_recycled == 0);
+  CHECK_OK(page_allocator_allocate_tracked(&shared, 1, &part_pa, &part_recycled));
+  CHECK(part_pa == split + 2 * VMM_PAGE_SIZE && part_recycled == 0);
+  CHECK_CODE(page_allocator_allocate(&shared, LAYOUT_GUEST_RAM_SHARED_SIZE / VMM_PAGE_SIZE, &part_pa),
+             RESULT_OUT_OF_MEMORY); /* never the title's */
 
   /* Init validation. */
   CHECK_CODE(page_allocator_init(NULL, 0, VMM_PAGE_SIZE), RESULT_INVALID_ARGUMENT);
@@ -146,7 +166,7 @@ int main(void) {
 
   /* --- Tracked allocation: how much of a run may hold old bytes. Pages
    * past everything handed out so far are fresh. --- */
-  const uint64_t fresh = layout_guest_ram_fresh_base();
+  const uint64_t fresh = layout_guest_ram_fresh_base(0);
   Page_Allocator tracked;
   uint64_t tracked_pa = 0;
   uint64_t recycled = UINT64_MAX;

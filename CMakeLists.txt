@@ -101,7 +101,7 @@ if(EMSCRIPTEN)
                             '_emulator_load_program_ffi','_emulator_last_error_ffi',
                             '_emulator_run_slice_ffi','_emulator_slice_timeout_ms_ffi',
                             '_emulator_slice_stop_reason_ffi','_emulator_slice_stop_pc_ffi',
-                            '_emulator_pause_ffi','_emulator_resume_ffi',
+                            '_emulator_pause_ffi','_emulator_resume_ffi','_emulator_set_wall_clock_ffi',
                             '_emulator_publish_test_frame_ffi']"
     "-sEXPORTED_RUNTIME_METHODS=['ccall','cwrap']"
   )

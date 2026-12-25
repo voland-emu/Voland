@@ -232,9 +232,9 @@ static uint32_t layer_event(const Layer *layer) {
   return event;
 }
 
-static Client new_client(Surface surface, uint32_t buffers) {
-  Client c = {.surface = surface};
-  CHECK(create_stray_layer(DISPLAY, &c.layer) == 0);
+/* Connects to an open layer and gives it buffers. */
+static Client fill_layer(Layer layer, Surface surface, uint32_t buffers) {
+  Client c = {.layer = layer, .surface = surface};
   c.layer.event = layer_event(&c.layer);
   CHECK(bq_connect(&c.layer, 2, NULL) == NO_ERROR);
   uint64_t gva = g_heap;
@@ -249,6 +249,12 @@ static Client new_client(Surface surface, uint32_t buffers) {
     CHECK(references(c.objects[i]) == 2);
   }
   return c;
+}
+
+static Client new_client(Surface surface, uint32_t buffers) {
+  Layer layer;
+  CHECK(create_stray_layer(DISPLAY, &layer) == 0);
+  return fill_layer(layer, surface, buffers);
 }
 
 static const Bq_Input k_input = {.swap_interval = 1};
@@ -717,6 +723,27 @@ static uint32_t open_layer(const char *display, uint64_t id, Layer *out) {
   return result;
 }
 
+/* What an application does: its layer comes from the applet service
+ * (ISelfController CreateManagedDisplayLayer), its pictures go to vi. */
+static void test_applet_layer(void) {
+  restart();
+  const uint32_t applet = get_service("appletOE");
+  uint32_t proxy = 0, self = 0;
+  CHECK(get_session(applet, 0, NULL, 0, &proxy) == 0 && get_session(proxy, 1, NULL, 0, &self) == 0);
+  uint64_t id = 0;
+  const Message create = {.command = 40};
+  Fixture_Libnx_Response view;
+  CHECK(vi_command(self, &create, &id, 2, &view) == 0);
+  Layer layer;
+  CHECK(open_layer("Default", id, &layer) == 0);
+  const Client c = fill_layer(layer, k_small, 2);
+  (void)show(&c, 7, &k_input);
+  const uint32_t before = published();
+  vsync();
+  CHECK(published() == before + 1);
+  expect_frame(&c.surface, 7);
+}
+
 static void test_layers(void) {
   restart();
   /* A managed layer. */
@@ -915,6 +942,7 @@ int main(void) {
   test_waits();
   test_bad_frames();
   test_references();
+  test_applet_layer();
   test_layers();
   test_refusals();
   test_transact_forms();

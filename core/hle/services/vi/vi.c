@@ -5,7 +5,7 @@
 #include "common/assert.h"
 #include "common/log.h"
 #include "hle/kernel/scheduler.h"
-#include "hle/kernel/svc_sync.h"
+#include "hle/services/service_handles.h"
 #include "hle/services/vi/parcel.h"
 #include "hle/services/vi/present.h"
 
@@ -23,35 +23,6 @@ typedef struct Native_Window {
 _Static_assert(sizeof(Native_Window) == 40, "the native window is wire format");
 #define NATIVE_WINDOW_KIND 2u
 #define NATIVE_WINDOW_DRIVER "dispdrv"
-
-/* ------------------------------------------------------------------ */
-/* Kernel events.                                                      */
-/* ------------------------------------------------------------------ */
-
-/* An event whose writable half vi holds; EVENT_NO_SLOT if none is left. */
-static uint32_t event_create(HLE_Context *hle) {
-  svc_sync_sweep_events(hle);
-  const uint32_t slot = event_pool_create(&hle->events);
-  if (slot != EVENT_NO_SLOT) (void)event_pool_release_half(&hle->events, slot, true);
-  return slot;
-}
-
-static void event_destroy(HLE_Context *hle, uint32_t slot) {
-  (void)event_pool_release_half(&hle->events, slot, false);
-  svc_sync_sweep_events(hle);
-}
-
-/* Adds a new readable handle on the event to the response. */
-static HLE_Service_Result respond_event(HLE_Context *hle, uint32_t slot, IPC_Response *res) {
-  uint32_t handle = HANDLE_INVALID;
-  if (!error_is_ok(handle_table_add(&hle->handles, KERNEL_OBJECT_READABLE_EVENT, slot, &handle))) {
-    return HLE_RESULT_OUT_OF_HANDLES;
-  }
-  const bool opened =
-      event_pool_add_readable(&hle->events, slot) && ipc_response_add_copy_handle(res, handle);
-  SWITCH_ASSERT_ALWAYS(opened, "vi: an event it does not hold");
-  return HLE_RESULT_SUCCESS;
-}
 
 /* ------------------------------------------------------------------ */
 /* Layers.                                                             */
@@ -75,7 +46,7 @@ static VI_Layer *layer_create(VI_Context *vi, VI_Layer_Kind kind) {
   for (uint32_t i = 0; i < VI_MAX_LAYERS; i++) {
     VI_Layer *layer = &vi->layers[i];
     if (layer->kind != VI_LAYER_NONE) continue;
-    const uint32_t event = event_create(vi->hle);
+    const uint32_t event = service_event_create(vi->hle);
     if (event == EVENT_NO_SLOT) return NULL;
     memset(layer, 0, sizeof(*layer));
     layer->kind = kind;
@@ -94,9 +65,9 @@ static VI_Layer *layer_create(VI_Context *vi, VI_Layer_Kind kind) {
  * the queue. */
 static void update_event(VI_Context *vi, VI_Layer *layer) {
   if (buffer_queue_can_dequeue(&layer->queue)) {
-    (void)hle_event_signal(vi->hle, layer->event);
+    service_event_signal(vi->hle, layer->event);
   } else {
-    (void)hle_event_clear(vi->hle, layer->event);
+    service_event_clear(vi->hle, layer->event);
   }
 }
 
@@ -118,7 +89,7 @@ static void layer_empty(VI_Context *vi, VI_Layer *layer) {
 
 static void layer_destroy(VI_Context *vi, VI_Layer *layer) {
   layer_empty(vi, layer);
-  event_destroy(vi->hle, layer->event);
+  service_event_destroy(vi->hle, layer->event);
   memset(layer, 0, sizeof(*layer));
 }
 
@@ -213,7 +184,7 @@ void vi_update(VI_Context *vi, uint64_t now) {
   const uint64_t count = now / VI_VSYNC_CYCLES;
   if (count <= vi->vsync_count) return;
   vi->vsync_count = count;
-  if (vi->vsync_event != EVENT_NO_SLOT) (void)hle_event_signal(vi->hle, vi->vsync_event);
+  service_event_signal(vi->hle, vi->vsync_event);
   const VI_Layer *visible = visible_layer(vi);
   for (uint32_t i = 0; i < VI_MAX_LAYERS; i++) {
     layer_vsync(vi, &vi->layers[i], &vi->layers[i] == visible);
@@ -221,11 +192,7 @@ void vi_update(VI_Context *vi, uint64_t now) {
 }
 
 uint64_t vi_next_deadline(const VI_Context *vi, uint64_t now) {
-  bool needed = false;
-  if (vi->vsync_event != EVENT_NO_SLOT) {
-    const Kernel_Event *event = event_pool_get(&vi->hle->events, vi->vsync_event);
-    needed = event && event->readable_open;
-  }
+  bool needed = service_event_is_held(vi->hle, vi->vsync_event);
   for (uint32_t i = 0; i < VI_MAX_LAYERS; i++) needed |= vi->layers[i].queue.fifo_count > 0;
   return needed ? (now / VI_VSYNC_CYCLES + 1u) * VI_VSYNC_CYCLES : SCHEDULER_NO_DEADLINE;
 }
@@ -333,9 +300,7 @@ static HLE_Service_Result cmd_get_vsync_event(Service_Object *self, const IPC_Re
   VI_Context *vi = self->instance;
   const HLE_Service_Result result = check_display(req);
   if (result != HLE_RESULT_SUCCESS) return result;
-  if (vi->vsync_event == EVENT_NO_SLOT) vi->vsync_event = event_create(vi->hle);
-  if (vi->vsync_event == EVENT_NO_SLOT) return VI_RESULT_OPERATION_FAILED;
-  return respond_event(vi->hle, vi->vsync_event, res);
+  return service_event_respond(vi->hle, &vi->vsync_event, res);
 }
 
 /* Writes the layer's native window to the request's buffer. */
@@ -633,8 +598,8 @@ static HLE_Service_Result cmd_get_native_handle(Service_Object *self, const IPC_
   VI_Context *vi = self->instance;
   int32_t in[2]; /* binder id, an unknown constant */
   if (!read_arguments(req, in, sizeof in)) return IPC_RESULT_INVALID_CMIF_REQUEST;
-  const VI_Layer *layer = open_layer_by_binder(vi, in[0]);
-  return layer ? respond_event(vi->hle, layer->event, res) : VI_RESULT_OPERATION_FAILED;
+  VI_Layer *layer = open_layer_by_binder(vi, in[0]);
+  return layer ? service_event_respond(vi->hle, &layer->event, res) : VI_RESULT_OPERATION_FAILED;
 }
 
 /* ------------------------------------------------------------------ */

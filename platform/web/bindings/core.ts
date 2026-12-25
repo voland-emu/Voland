@@ -42,6 +42,9 @@ export interface SwitchCoreExports {
   readonly _emulator_slice_stop_pc_ffi:     () => number; /* a double: exact below 2^53 */
   readonly _emulator_pause_ffi:  () => void;
   readonly _emulator_resume_ffi: () => void;
+  /* The guest's clocks: POSIX seconds, Date.now() / 1000. After every load
+   * and resume; ignored with no program loaded. */
+  readonly _emulator_set_wall_clock_ffi: (posixSeconds: number) => void;
 
   /* Diagnostic: publishes one test frame through the §6 slots. 1 if it was
    * published, 0 if both slots are taken or there is no emulator. */

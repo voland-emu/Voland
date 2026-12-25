@@ -347,6 +347,8 @@ bool svc_close_handle(HLE_Context *context, uint32_t handle) {
     SWITCH_ASSERT_ALWAYS(released, "CloseHandle: a transfer memory handle named a free slot");
     break;
   }
+  case KERNEL_OBJECT_SHARED_MEMORY:
+    break; /* lives until unload, as do its mappings (shared_memory.h) */
   default:
     SWITCH_ASSERT_ALWAYS(false, "CloseHandle: a handle of no known kind");
     break;

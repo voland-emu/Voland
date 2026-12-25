@@ -50,8 +50,10 @@ static bool borrow_overlaps_src(const Process *process, uint64_t base, uint64_t 
  * "mapped" if perms were VMM_PERM_NONE for some other reason (they are
  * not, today, but the borrow table is the honest source of truth rather
  * than perms as a proxy for it). */
-static uint32_t classify_type(const Process *process, uint64_t gva, bool is_mapped) {
+static uint32_t classify_type(const HLE_Context *context, uint64_t gva, bool is_mapped) {
   if (!is_mapped) return HLE_MEMTYPE_UNMAPPED;
+  if (shared_memory_pool_find_mapping(&context->shared_memory, gva)) return HLE_MEMTYPE_SHARED;
+  const Process *process = context->process;
   const Address_Space *as = &process->address_space;
   if (address_region_contains(&as->code, gva, 1)) return HLE_MEMTYPE_CODE_STATIC;
   if (address_region_contains(&as->heap, gva, 1)) {
@@ -298,6 +300,25 @@ void hle_svc_unmap_memory(HLE_Context *context, CPU_State *cpu_state) {
   regs->x[0] = HLE_RESULT_SUCCESS;
 }
 
+/* The same for shared memory mappings, which may touch memory of another
+ * type with the same permission. */
+static void split_at_shared_memory(const Shared_Memory_Pool *pool, uint64_t gva,
+                                   VMM_Region_Info *info) {
+  uint64_t start = info->base_gva;
+  uint64_t end = info->base_gva + info->size;
+  for (uint32_t i = 0; i < SHARED_MEMORY_MAX_MAPPINGS; i++) {
+    const Shared_Memory *memory = shared_memory_pool_get(pool, pool->mappings[i].slot);
+    if (!memory) continue;
+    const uint64_t edges[2] = {pool->mappings[i].gva, pool->mappings[i].gva + memory->size};
+    for (uint32_t e = 0; e < 2; e++) {
+      if (edges[e] <= gva && edges[e] > start) start = edges[e];
+      if (edges[e] > gva && edges[e] < end) end = edges[e];
+    }
+  }
+  info->base_gva = start;
+  info->size = end - start;
+}
+
 /* Narrows `info`, the run of equal permissions around `gva`, so that it
  * does not cross the edge of a transfer memory source (svc_memory.h).
  * Returns the attribute bits of the run. */
@@ -325,7 +346,6 @@ static uint32_t split_at_transfer_memory(const Transfer_Memory_Pool *pool, uint6
 
 void hle_svc_query_memory(HLE_Context *context, CPU_State *cpu_state) {
   CPU_Register_File *regs = context->cpu_backend->get_register_file(cpu_state);
-  Process *process = context->process;
   VMM_Context *vmm = context->vmm;
 
   /* Verified ABI (svc_memory.h): X0 is the GUEST address to write the
@@ -344,10 +364,11 @@ void hle_svc_query_memory(HLE_Context *context, CPU_State *cpu_state) {
   }
 
   const uint32_t attr = split_at_transfer_memory(&context->transfer_memory, query_addr, &info);
+  if (info.is_mapped) split_at_shared_memory(&context->shared_memory, query_addr, &info);
   const HLE_Memory_Info out = {
       .addr = info.base_gva,
       .size = info.size,
-      .type = classify_type(process, query_addr, info.is_mapped),
+      .type = classify_type(context, query_addr, info.is_mapped),
       .attr = attr, /* 0 for a MapMemory source: not modeled, see svc_memory.h */
       .perm = info.perms,
       .ipc_refcount = 0,
@@ -440,4 +461,91 @@ void svc_release_all_transfer_memory(HLE_Context *context) {
   for (uint32_t slot = 0; slot < TRANSFER_MEMORY_POOL_CAPACITY; slot++) {
     svc_release_transfer_memory(context, slot);
   }
+}
+
+/* ------------------------------------------------------------------ */
+/* Shared memory.                                                      */
+/* ------------------------------------------------------------------ */
+
+/* The checks both SVCs share, in the kernel's order (svc_memory.h). `perm`
+ * is NULL for Unmap, which has none. */
+static uint32_t check_shared_memory_call(const HLE_Context *context, uint32_t handle, uint64_t gva,
+                                         uint64_t size, const uint32_t *perm, uint32_t *out_slot) {
+  if ((gva & VMM_PAGE_OFFSET_MASK) != 0) return HLE_RESULT_INVALID_POINTER;
+  if (size == 0 || (size & VMM_PAGE_OFFSET_MASK) != 0) return HLE_RESULT_INVALID_SIZE;
+  if (gva + size <= gva) return HLE_RESULT_INVALID_MEMORY_STATE;
+  if (perm && *perm != VMM_PERM_R && *perm != VMM_PERM_RW) {
+    return HLE_RESULT_INVALID_NEW_MEMORY_PERMISSION;
+  }
+  if (!handle_table_get(&context->handles, handle, KERNEL_OBJECT_SHARED_MEMORY, NULL, out_slot)) {
+    return HLE_RESULT_INVALID_HANDLE;
+  }
+  const Address_Space *as = &context->process->address_space;
+  if (!address_region_contains(&as->aslr, gva, size) ||
+      ranges_overlap(gva, size, as->alias.base, as->alias.size) ||
+      ranges_overlap(gva, size, as->heap.base, as->heap.size)) {
+    return HLE_RESULT_INVALID_MEMORY_RANGE;
+  }
+  const Shared_Memory *memory = shared_memory_pool_get(&context->shared_memory, *out_slot);
+  SWITCH_ASSERT_ALWAYS(memory != NULL, "a shared memory handle named a free slot");
+  if (size != memory->size) return HLE_RESULT_INVALID_SIZE;
+  if (perm && *perm != memory->guest_perm) return HLE_RESULT_INVALID_NEW_MEMORY_PERMISSION;
+  return HLE_RESULT_SUCCESS;
+}
+
+static uint32_t map_shared_memory(HLE_Context *context, uint32_t handle, uint64_t gva,
+                                  uint64_t size, uint32_t perm) {
+  uint32_t slot = SHARED_MEMORY_NO_SLOT;
+  const uint32_t checked = check_shared_memory_call(context, handle, gva, size, &perm, &slot);
+  if (checked != HLE_RESULT_SUCCESS) return checked;
+  VMM_Region_Info info;
+  const Error queried = vmm_query(context->vmm, gva, &info);
+  if (!error_is_ok(queried) || info.is_mapped || !vmm_run_covers(&info, gva, size)) {
+    return HLE_RESULT_INVALID_MEMORY_STATE;
+  }
+  if (!shared_memory_pool_add_mapping(&context->shared_memory, slot, gva)) {
+    return HLE_RESULT_OUT_OF_MEMORY;
+  }
+  const Shared_Memory *memory = shared_memory_pool_get(&context->shared_memory, slot);
+  const Error mapped = vmm_map(context->vmm, gva, memory->pa, size, perm);
+  if (!error_is_ok(mapped)) {
+    (void)shared_memory_pool_remove_mapping(&context->shared_memory, slot, gva);
+    return HLE_RESULT_OUT_OF_MEMORY;
+  }
+  return HLE_RESULT_SUCCESS;
+}
+
+static uint32_t unmap_shared_memory(HLE_Context *context, uint32_t handle, uint64_t gva,
+                                    uint64_t size) {
+  uint32_t slot = SHARED_MEMORY_NO_SLOT;
+  const uint32_t checked = check_shared_memory_call(context, handle, gva, size, NULL, &slot);
+  if (checked != HLE_RESULT_SUCCESS) return checked;
+  if (!shared_memory_pool_remove_mapping(&context->shared_memory, slot, gva)) {
+    return HLE_RESULT_INVALID_MEMORY_STATE;
+  }
+  const Error err = vmm_unmap(context->vmm, gva, size);
+  SWITCH_ASSERT_ALWAYS(error_is_ok(err), "UnmapSharedMemory: a recorded mapping was gone");
+  return HLE_RESULT_SUCCESS;
+}
+
+void hle_svc_map_shared_memory(HLE_Context *context, CPU_State *cpu_state) {
+  CPU_Register_File *regs = context->cpu_backend->get_register_file(cpu_state);
+  regs->x[0] = map_shared_memory(context, (uint32_t)regs->x[0], regs->x[1], regs->x[2],
+                                 (uint32_t)regs->x[3]);
+}
+
+void hle_svc_unmap_shared_memory(HLE_Context *context, CPU_State *cpu_state) {
+  CPU_Register_File *regs = context->cpu_backend->get_register_file(cpu_state);
+  regs->x[0] = unmap_shared_memory(context, (uint32_t)regs->x[0], regs->x[1], regs->x[2]);
+}
+
+void svc_release_all_shared_memory(HLE_Context *context) {
+  const Shared_Memory_Pool *pool = &context->shared_memory;
+  for (uint32_t i = 0; i < SHARED_MEMORY_MAX_MAPPINGS; i++) {
+    const Shared_Memory *memory = shared_memory_pool_get(pool, pool->mappings[i].slot);
+    if (!memory) continue;
+    const Error err = vmm_unmap(context->vmm, pool->mappings[i].gva, memory->size);
+    SWITCH_ASSERT_ALWAYS(error_is_ok(err), "shared memory: a recorded mapping was gone");
+  }
+  shared_memory_pool_init(&context->shared_memory);
 }

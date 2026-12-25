@@ -252,6 +252,16 @@ Error vmm_write_block(VMM_Context *ctx, uint64_t gva, const void *src, uint64_t 
 Error vmm_guest_to_host(VMM_Context *ctx, uint64_t gva, uint64_t size,
                         uint32_t required_perms, void **host_ptr);
 
+/* The host bytes of guest PHYSICAL [guest_pa, guest_pa + size), for the
+ * service that owns those pages (shared_memory.h): it writes them whatever
+ * the guest has mapped there and with whatever permission. Not a borrow:
+ * guest RAM never moves, so the pointer is good for as long as the caller
+ * owns the pages. Never for a guest address: those go through the checked
+ * calls above. RESULT_INVALID_ARGUMENT for NULL, size 0 or a range outside
+ * guest RAM. */
+Error vmm_physical_to_host(VMM_Context *ctx, uint64_t guest_pa, uint64_t size,
+                           uint8_t **host_ptr);
+
 /* Brackets the region in which vmm_guest_to_host() borrows are live: the
  * HLE dispatcher wraps every handler, loaders wrap their section-copy
  * pass. Not nestable. Release builds compile these to no-ops; debug
