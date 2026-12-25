@@ -13,10 +13,10 @@ needs (hard rules, review tripwires), and applies to human contributors too.
 
 ## Current phase
 
-**Phase 3 — First Pixels.** The task list is `docs/DESIGN.md` §25. Don't start
+**Phase 4 — First Boot.** The task list is `docs/DESIGN.md` §25. Don't start
 work that belongs to a later phase just because it seems adjacent — e.g. the
-GPU command ring (§13) and the `vi:` service (§12) are Phase 4 deliverables,
-not something to bolt on early because the Phase 3 renderer will need them.
+WASM JIT (§10) and its block cache (§11) are Phase 5 deliverables, not
+something to bolt on early because the first titles run slowly without them.
 
 ## Before you write any code
 
