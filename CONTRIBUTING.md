@@ -69,7 +69,9 @@ cmake --preset web
 cmake --build --preset web
 ```
 
-`CPU_BACKEND` defaults to `noop` in both presets. The no-op backend
+The `web` preset uses the interpreter, so the page runs guest code; so do
+`native-interpreter` and `native-cli`. `native-noop`, and a build without a
+preset, use the `noop` backend. It
 maintains full register state and honors the exit-reason contract (§9)
 without executing any ARM instructions, which is why the entire frontend,
 HLE scaffolding, and worker architecture can be built and tested well

@@ -4,8 +4,8 @@
  * a time through src/driver.ts (§6): started by a successful load, ended
  * by halt or by the core stopping. Lifecycle messages run between slices.
  *
- * Instantiation contract: `emcmake cmake --build` (CPU_BACKEND=noop by
- * default, §24) emits `switch_core.js` + `switch_core.wasm` as an
+ * Instantiation contract: `cmake --build --preset web` (the interpreter
+ * backend, §24) emits `switch_core.js` + `switch_core.wasm` as an
  * EXPORT_ES6 module. The build pipeline is expected to place (copy or
  * symlink) that output at `platform/web/public/core/switch_core.js` so
  * Vite serves it as a static asset; that copy step is CI plumbing, not

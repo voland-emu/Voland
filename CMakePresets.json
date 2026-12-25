@@ -40,13 +40,13 @@
     {
       "name": "web",
       "displayName": "Web (Emscripten)",
-      "description": "WASM build per docs/DESIGN.md §24. Requires $EMSDK to be set - run emsdk_env.{sh,ps1,bat} first.",
+      "description": "WASM build per docs/DESIGN.md §24, with the interpreter backend: the page runs guest code. Requires $EMSDK to be set - run emsdk_env.{sh,ps1,bat} first.",
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/build/web",
       "toolchainFile": "$env{EMSDK}/upstream/emscripten/cmake/Modules/Platform/Emscripten.cmake",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
-        "CPU_BACKEND": "noop"
+        "CPU_BACKEND": "interpreter"
       }
     }
   ],

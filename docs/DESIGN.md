@@ -2766,6 +2766,8 @@ Changes from v2: `IMPORTED_MEMORY` (the boot sequence creates the memory), memor
 # Android:  cmake -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-26 ..
 ```
 
+The `web` preset sets `CPU_BACKEND=interpreter` (v3.67) until `wasm_jit` lands, so the page runs guest code and CI's browser tests execute a program. The CMake default stays `noop`, which `native-noop` uses. In Chromium on an Apple Silicon Mac the interpreter ran a busy loop at about 6% of real time, some 60 million instructions a second.
+
 Every native preset builds `voland-cli`. Only `native-cli` gives it WebGPU: its first configure downloads the pinned Dawn release, and it needs a C++ compiler, to link Dawn's static library; Voland itself has no C++ source. `FETCHCONTENT_SOURCE_DIR_DAWN_PREBUILT` points it at an unpacked copy instead. The WebGPU tests skip on a machine without an adapter. CI's `native-cli` job runs on Linux with Mesa's software Vulkan driver and fails if there is none.
 
 ---
@@ -2961,9 +2963,13 @@ The format of this register is "what could go wrong," not "what will go wrong." 
 
 ---
 
-*Document version: 3.66.0*
+*Document version: 3.67.0*
 *Last updated: December 2026*
 *Maintained by: proxy-alt and Null6598*
+
+### Changelog v3.66 → v3.67 (summary)
+
+- **§24: the `web` preset builds the interpreter instead of the noop backend.** Until now the page loaded programs without executing them. `e2e/romfs.spec.ts` no longer skips in CI, and fails on a core that runs no guest code. `e2e/driver.spec.ts` waits for less virtual time, since the interpreter is slower than real time. The vector, FP, crypto, `interpreter_test` and `scheduler_test` suites were run once as WebAssembly under Node, and passed; CI runs them natively only.
 
 ### Changelog v3.65 → v3.66 (summary)
 

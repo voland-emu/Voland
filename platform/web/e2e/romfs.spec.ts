@@ -150,8 +150,8 @@ for (const { name, expected, end } of [
     const input = page.getByTestId("load-input");
     await input.waitFor({ state: "attached", timeout: 30_000 });
     const backend = page.locator("dt", { hasText: "CPU backend" }).locator("+ dd");
-    const executes = !(await backend.innerText()).startsWith("noop");
-    test.skip(!executes, "this core was built with the noop CPU backend, which runs no guest code");
+    // Not a skip: with the noop backend the page would run nothing (§24).
+    await expect(backend, "the web core must be built with a CPU backend that runs guest code").toHaveText(/^interpreter /);
     await page.waitForFunction(() => window.__VOLAND_E2E__?.guestVtMs !== undefined, undefined, { timeout: 15_000 });
     await input.setInputFiles({ name: "romfs.nro", mimeType: "application/octet-stream", buffer: romfsNro(expected) });
     await expect.poll(() => page.evaluate(() => window.__VOLAND_E2E__?.driverEnd), { timeout: 15_000 }).toBe(end);
