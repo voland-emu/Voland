@@ -242,6 +242,7 @@ voland/
           syncpoint.{h,c}      # the counters (§13)
           nvmap.{h,c}  nvhost_ctrl.{h,c}  nvhost_ctrl_gpu.{h,c}
           nvhost_as_gpu.{h,c}  nvhost_gpu.{h,c}   # one per /dev node
+          nvhost_host1x.{h,c}  # both video nodes: nvdec and vic (stub, §13)
       loader/
         ## PRE-DECRYPTED input only. See §1.6. No NCA decryption code.
         byte_source.{h,c}      # read-callback + slice abstraction every parser
@@ -1584,6 +1585,7 @@ Games will not boot past the first frame without these, in order:
    - `/dev/nvhost-ctrl-gpu`: the Tegra X1's constants, and a GPU clock on virtual time.
    - `/dev/nvhost-as-gpu`: reservations and mappings, recorded but not translated; Phase 4's `gmmu` builds on them.
    - `/dev/nvhost-gpu`: channels. A submission completes at once (§13).
+   - `/dev/nvhost-nvdec` and `/dev/nvhost-vic` (v3.62): one implementation for both. A submission completes at once and nothing is decoded (§13 "Video decode").
 
    *Deviations:* SYNCPT_WAIT and SYNCPT_WAITEX block on hardware; a handler may not (§7), so an unreached fence is an immediate Timeout, logged. Changing the kind of part of a mapping is NotSupported. Mapped memory is not marked DeviceShared. Default GPU address ranges are Voland's own, and the guest reads them through GET_VA_REGIONS. The two references disagree on ALLOC_AS_EX's field order, so whichever field holds a valid page size is taken. *Transfer memory:* Initialize checks only that the handle `nvInitialize` passes is open. It keeps no reference and never touches the memory, so closing the handle unlocks the range (§12 "Handle table"). Not yet tried with a real libnx program.
 7. **`vi:` + buffer queue (nvnflinger)** — the present path. Games render via nvdrv but *present* via the vi display service and `IHOSBinderDriver`: an Android-style BufferQueue spoken in parcels (dequeue/queue buffer, vsync event). Without this there are no pixels — it is a Phase 3/4 deliverable, omitted entirely from earlier revisions of this doc (§13)
@@ -1634,7 +1636,17 @@ Command records reference guest memory (vertex/index/uniform data, textures) by 
 
 ### Video decode: NVDEC/VIC
 
-The Switch's NVDEC (`/dev/nvhost-nvdec`) decodes H.264/VP8/VP9 cutscene bitstreams; VIC (`/dev/nvhost-vic`) converts/scales the output. **Games wait on syncpoints for decode completion — a stub that signals its syncpoints (black output) is mandatory from Phase 4 or cutscene-bearing titles deadlock.** Real decode rides existing infrastructure:
+The Switch's NVDEC (`/dev/nvhost-nvdec`) decodes H.264/VP8/VP9 cutscene bitstreams; VIC (`/dev/nvhost-vic`) converts/scales the output. **Games wait on syncpoints for decode completion — a stub that signals its syncpoints is mandatory from Phase 4 or cutscene-bearing titles deadlock.**
+
+*As landed (v3.62, a stub: nothing is decoded).* `services/nvdrv/nvhost_host1x.{h,c}` serves both nodes. SUBMIT checks the whole request, then completes its syncpoints through the completion ring, so the guest sees them at the next scheduler round. Each engine has one syncpoint, kept from its first Open until unload. MAP_CMD_BUFFER gives nvmap objects 32-bit device addresses, the same for both engines, counted per engine and dropped when the engine's last file closes. The command buffers are not read, which has these consequences:
+
+- **Deviation: the output is untouched, not black** as this section first asked. Finding the output surface takes the command-buffer parsing that real decode needs, and no guest frame is shown before Phase 4. Zeroed NV12 displays as green, so painting it black is a Phase 4 task (§25).
+- Decode status structures stay unwritten. All zero means "no error" to the one client checked (an FFmpeg port for the Switch); no commercial title has been checked.
+- From Phase 4 the GPU worker is the completion ring's only producer, so these completions then travel through the command ring (item 2 below).
+
+GET_SYNCPOINT returns the syncpoint's id. switchbrew describes a value, but libnx's clients use the answer as an id. The device addresses and the clock rate reported before the guest sets one are Voland's own. `/dev/nvhost-nvjpg`, `-msenc` and `-tsec` do not exist yet.
+
+Real decode rides existing infrastructure:
 
 1. **Bitstream reconstruction (platform-independent C, `core/gpu/video/nvdec_bitstream.{h,c}`).** NVDEC submissions are raw slices + decomposed picture-parameter structs, not a container stream. Synthesize SPS/PPS NALs (H.264 AnnexB) / rebuild the VP9 uncompressed frame header from the parameter structs. yuzu's codec code is the behavioral reference.
 2. **Transport reuse.** Decode requests are GPU-command-ring records (bitstream guest range, output surface, syncpoint ID); completions return on the GPU completion ring like any fence.
@@ -2757,7 +2769,7 @@ Build-verified: both the `native-noop` and `web` presets configure, compile, and
 ### Phase 3 — First Pixels
 
 - [x] Minimal nvdrv stub (nvmap + channel submit) + **syncpoint skeleton over the GPU completion ring**. *v3.58: `core/hle/services/nvdrv/` (§12 item 6, as landed) and `core/gpu/completion.{h,c}` (§13, as landed), with the address-space and GPU-property nodes that libnx opens on the way to a channel. Nothing is drawn, and no real libnx program has been tried against it.*
-- [ ] NVDEC/VIC **syncpoint-signalling stub** (black frames that complete — cutscene titles deadlock without it, §13)
+- [x] NVDEC/VIC **syncpoint-signalling stub** (cutscene titles deadlock without it, §13). *v3.62: `nvhost_host1x.{h,c}` (§13, as landed). Submissions complete; black output moved to Phase 4. Not tried with a real program.*
 - [x] Framebuffer-blit path: double-buffered slots + publish counters (§6). *v3.56: `core/gpu/framebuffer.{h,c}` and `bindings/framebuffer.ts` (§6 "As landed").*
 - [x] WebGPU renderer (texture upload + fullscreen quad), `Atomics.waitAsync` consumer. *v3.56: `src/presenter.ts` and `src/blit-renderer.ts` in the GPU worker. It shows the core's diagnostic frame; guest frames need `vi:` (Phase 4).*
 - [x] Renderer spike against §13's three gates (pointers above 2 GiB, per-call marshalling, two modules in one memory). *v3.61: go, checked in Chromium, Firefox and WebKit. Firefox needs one binding replaced and makes state filtering a requirement. The renderer is a separate module in a fixed range below the core (§13, spike result).*
@@ -2767,6 +2779,7 @@ Build-verified: both the `native-noop` and `web` presets configure, compile, and
 
 - [ ] **GPU command ring** (§13): versioned records, CPU-side decode, GPU-side drain
 - [ ] Minimal shader path (stall-on-compile, no cache yet)
+- [ ] Black output from the NVDEC/VIC stub: read the command buffers far enough to find the output surface (§13; zeroed NV12 shows as green)
 - [ ] **vi: + buffer queue (nvnflinger)** — the present contract; without it Phase 4 has no screen
 - [ ] fsp-srv (RomFS on decrypted input), hid: **shared-memory writer (N independent npads + style bits — enables same-console multiplayer, §20)**, applet, time (virtual-time-backed)
 - [ ] Audio ring + AudioWorkletProcessor output (§14)
@@ -2901,9 +2914,16 @@ The format of this register is "what could go wrong," not "what will go wrong." 
 
 ---
 
-*Document version: 3.61.0*
+*Document version: 3.62.0*
 *Last updated: December 2026*
 *Maintained by: proxy-alt and Null6598*
+
+### Changelog v3.61 → v3.62 (summary)
+
+- **§25 Phase 3 "NVDEC/VIC stub"; the box is ticked, the last one in Phase 3.** Details in §13 "Video decode", as landed.
+  - **Headers:** new `nvhost_host1x.h`; `nvdrv.h` gains its state; `completion_has_space()` takes a record count, so a submission with several syncpoints is pushed whole or refused.
+  - **Deviation stated:** output surfaces are left untouched instead of black. Painting them is a new Phase 4 box.
+  - **Tests:** seven new cases in `nvdrv_test`; `completion_test` covers the record count.
 
 ### Changelog v3.60 → v3.61 (summary)
 

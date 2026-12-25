@@ -433,7 +433,7 @@ static void test_names_and_initialize(void) {
 static void test_files(void) {
   restart();
   uint32_t error = 0;
-  CHECK(open_path("/dev/nvhost-nvdec", 17, &error) == 0 && error == NV_NO_DEVICE);
+  CHECK(open_path("/dev/nvhost-nvjpg", 17, &error) == 0 && error == NV_NO_DEVICE);
   CHECK(open_path("/dev/nvma", 9, &error) == 0 && error == NV_NO_DEVICE);
   char longest[65];
   memset(longest, 'x', sizeof(longest));
@@ -1355,6 +1355,421 @@ static void test_full_ring_and_late_completions(void) {
 }
 
 /* ------------------------------------------------------------------ */
+/* nvhost-nvdec and nvhost-vic.                                         */
+/* ------------------------------------------------------------------ */
+
+#define NVDEC "/dev/nvhost-nvdec"
+#define VIC "/dev/nvhost-vic"
+#define HOST1X_GET_SYNCPT IOWR(0x00, 0x02, 8)
+#define HOST1X_SET_NVMAP IOW(0x48, 0x01, 4)
+#define HOST1X_MAP 0x09u
+#define HOST1X_UNMAP 0x0Au
+#define FIRST_ADDRESS 0x10000000u /* Voland's own */
+
+/* libnx's nvioctlChannel_Submit: counts, then five packed lists. */
+typedef struct Video_Submit {
+  uint32_t buffers, relocs, increments, fences;
+  uint32_t buffer[2][3];    /* handle, offset, words */
+  uint32_t increment[3][5]; /* syncpoint, count, waitbase, next, prev */
+} Video_Submit;
+
+/* `slack` is added to the size the lists need. */
+static uint32_t video_submit_nr(uint32_t file, uint32_t nr, const Video_Submit *s, int32_t slack,
+                                uint32_t *thresholds) {
+  uint32_t words[128];
+  memset(words, FILL, sizeof(words));
+  uint32_t n = 0;
+  words[n++] = s->buffers;
+  words[n++] = s->relocs;
+  words[n++] = s->increments;
+  words[n++] = s->fences;
+  for (uint32_t i = 0; i < s->buffers && i < 2; i++, n += 3) memcpy(words + n, s->buffer[i], 12);
+  n += 5u * (s->relocs < 4 ? s->relocs : 0); /* relocations and shifts: junk */
+  for (uint32_t i = 0; i < s->increments && i < 3; i++, n += 5) {
+    memcpy(words + n, s->increment[i], 20);
+  }
+  const uint32_t fences_at = n;
+  n += s->fences < 4 ? s->fences : 0;
+  uint32_t before[128];
+  memcpy(before, words, sizeof(before));
+  const uint32_t error =
+      nv_ioctl(file, IOWR(0x00, nr, (uint32_t)((int32_t)(n * 4u) + slack)), words);
+  CHECK(memcmp(words, before, fences_at * 4u) == 0); /* only thresholds are written */
+  if (error != NV_OK) CHECK(memcmp(words, before, sizeof(before)) == 0);
+  CHECK(memcmp(words + n, before + n, sizeof(before) - n * 4u) == 0);
+  if (thresholds) memcpy(thresholds, words + fences_at, 4u * (s->fences < 4 ? s->fences : 0));
+  return error;
+}
+
+static uint32_t video_submit(uint32_t file, const Video_Submit *s, uint32_t *thresholds) {
+  return video_submit_nr(file, 0x01, s, 0, thresholds);
+}
+
+/* What a frame looks like: one command buffer, one increment, one fence. */
+static Video_Submit frame_submit(uint32_t handle, uint32_t id) {
+  return (Video_Submit){.buffers = 1, .increments = 1, .fences = 1, .buffer = {{handle, 0x100, 64}},
+                        .increment = {{id, 1, ~0u, ~0u, ~0u}}};
+}
+
+/* nvChannelCreate, then GetSyncpt(0) as clients do. */
+static uint32_t open_video(const char *path, uint32_t nvmap, uint32_t *out_syncpoint) {
+  const uint32_t file = open_device(path);
+  CHECK(ioctl_u32(file, HOST1X_SET_NVMAP, nvmap) == NV_OK);
+  uint32_t args[2] = {0, FILL};
+  CHECK(nv_ioctl(file, HOST1X_GET_SYNCPT, args) == NV_OK && args[0] == 0);
+  CHECK(args[1] != 0 && args[1] < 192);
+  *out_syncpoint = args[1];
+  return file;
+}
+
+/* MapCommandBuffer / UnmapCommandBuffer over `count` handles. */
+static uint32_t video_map_nr(uint32_t file, uint32_t nr, uint32_t count, const uint32_t *handles,
+                             uint32_t *addresses) {
+  uint32_t words[3 + 2 * 4] = {count, 0, 0};
+  for (uint32_t i = 0; i < count; i++) words[3 + 2 * i] = handles[i];
+  const uint32_t error = nv_ioctl(file, IOWR(0x00, nr, 12 + 8 * count), words);
+  for (uint32_t i = 0; i < count; i++) {
+    CHECK(words[3 + 2 * i] == handles[i]);
+    if (addresses) addresses[i] = words[4 + 2 * i];
+  }
+  return error;
+}
+
+static uint32_t video_map(uint32_t file, uint32_t handle, uint32_t *address) {
+  return video_map_nr(file, HOST1X_MAP, 1, &handle, address);
+}
+static uint32_t video_unmap(uint32_t file, uint32_t handle) {
+  return video_map_nr(file, HOST1X_UNMAP, 1, &handle, NULL);
+}
+
+static void test_video_open(void) {
+  restart();
+  const uint32_t nvmap = open_device("/dev/nvmap");
+  uint32_t nvdec_id = 0, vic_id = 0, id = 0, error = 0;
+  const uint32_t nvdec = open_video(NVDEC, nvmap, &nvdec_id);
+  const uint32_t vic = open_video(VIC, nvmap, &vic_id);
+  CHECK(nvdec_id != vic_id);
+  const uint32_t second = open_video(NVDEC, nvmap, &id);
+  CHECK(second != nvdec && id == nvdec_id);
+  uint32_t args[2] = {1, 0}; /* there is only one */
+  CHECK(nv_ioctl(vic, HOST1X_GET_SYNCPT, args) == NV_BAD_PARAMETER);
+  CHECK(ioctl_u32(vic, HOST1X_SET_NVMAP, vic) == NV_BAD_PARAMETER);
+  CHECK(ioctl_u32(vic, HOST1X_SET_NVMAP, 60) == NV_BAD_PARAMETER);
+  uint32_t event = 0;
+  CHECK(query_event(nvdec, 0, &event) == NV_BAD_PARAMETER);
+  /* Kept over a close, and not handed to anyone else. */
+  CHECK(close_file(nvdec) == NV_OK && close_file(second) == NV_OK);
+  const Channel c = create_channel();
+  CHECK(c.syncpoint != nvdec_id && c.syncpoint != vic_id);
+  (void)open_video(NVDEC, nvmap, &id);
+  CHECK(id == nvdec_id);
+  /* The engines there is no stub for. */
+  static const char *const others[] = {"/dev/nvhost-nvjpg", "/dev/nvhost-msenc", "/dev/nvhost-tsec"};
+  for (uint32_t i = 0; i < 3; i++) {
+    CHECK(open_path(others[i], (uint32_t)strlen(others[i]), &error) == 0 && error == NV_NO_DEVICE);
+  }
+
+  /* No syncpoint left: no file either. */
+  restart();
+  for (uint32_t i = 1; i < 192; i++) CHECK(syncpoint_allocate(&emu.nvdrv->syncpoints) == i);
+  CHECK(open_path(VIC, (uint32_t)strlen(VIC), &error) == 0 && error == NV_NO_MEMORY);
+  syncpoint_release(&emu.nvdrv->syncpoints, 9);
+  CHECK(open_path(VIC, (uint32_t)strlen(VIC), &error) == 1 && error == NV_OK);
+}
+
+static void test_video_submit(void) {
+  restart();
+  const uint32_t nvmap = open_device("/dev/nvmap");
+  const uint32_t ctrl = open_device("/dev/nvhost-ctrl");
+  uint32_t a = 0, b = 0;
+  const uint32_t nvdec = open_video(NVDEC, nvmap, &a);
+  const uint32_t vic = open_video(VIC, nvmap, &b);
+  const uint32_t object = create_object(nvmap, 0x1000, 0x1000, 0);
+  uint32_t t[3] = {0};
+
+  Video_Submit s = frame_submit(object, a);
+  CHECK(video_submit(nvdec, &s, t) == NV_OK && t[0] == 1);
+  /* Submitted, not finished, until the scheduler's next round. */
+  CHECK(syncpoint(ctrl, SYNCPT_READ, a) == 0 && syncpoint(ctrl, SYNCPT_READ_MAX, a) == 1);
+  round_();
+  CHECK(syncpoint(ctrl, SYNCPT_READ, a) == 1 && syncpoint(ctrl, SYNCPT_READ, b) == 0);
+  CHECK(video_submit_nr(nvdec, 0x24, &s, 0, t) == NV_OK && t[0] == 2); /* SUBMIT_EX */
+
+  /* Every list in use, one syncpoint twice, fewer fences than increments. */
+  s = (Video_Submit){.buffers = 2, .relocs = 2, .increments = 3, .fences = 2,
+                     .buffer = {{object, 0, 1}, {object, 4, 1}},
+                     .increment = {{b, 3, 0, 0, 0}, {b, 2, 0, 0, 0}, {a, 5, 0, 0, 0}}};
+  /* `slack`: the third increment has no threshold to write there. */
+  CHECK(video_submit_nr(vic, 0x01, &s, 8, t) == NV_OK && t[0] == 3 && t[1] == 5);
+  round_();
+  CHECK(syncpoint(ctrl, SYNCPT_READ, b) == 5 && syncpoint(ctrl, SYNCPT_READ, a) == 7);
+
+  /* Nothing to do, or nothing to count, is fine. */
+  s = (Video_Submit){0};
+  CHECK(video_submit(vic, &s, NULL) == NV_OK);
+  s = frame_submit(object, b);
+  s.increment[0][1] = 0;
+  CHECK(video_submit(vic, &s, t) == NV_OK && t[0] == 5);
+
+  /* Refused in full. */
+  s = frame_submit(object, a);
+  CHECK(video_submit_nr(nvdec, 0x01, &s, -4, NULL) == NV_INVALID_SIZE);
+  s.fences = 2;
+  CHECK(video_submit(nvdec, &s, NULL) == NV_BAD_PARAMETER);
+  static const uint32_t huge[] = {0x80000000u, 0xFFFFFFFFu, 0x15555556u, 0x0CCCCCCDu, 0x40000000u};
+  for (uint32_t i = 0; i < sizeof(huge) / sizeof(huge[0]); i++) {
+    for (uint32_t field = 0; field < 4; field++) {
+      s = frame_submit(object, a);
+      uint32_t *const counts[] = {&s.buffers, &s.relocs, &s.increments, &s.fences};
+      *counts[field] = huge[i];
+      CHECK(video_submit(nvdec, &s, NULL) == NV_INVALID_SIZE);
+    }
+  }
+  s = frame_submit(object + 1, a);
+  CHECK(video_submit(nvdec, &s, NULL) == NV_BAD_PARAMETER);
+  s = (Video_Submit){.buffers = 2, .increments = 1, .buffer = {{object}, {0}}, .increment = {{a, 1}}};
+  CHECK(video_submit(nvdec, &s, NULL) == NV_BAD_PARAMETER);
+  static const uint32_t bad_ids[] = {0, 100, 192, 0xFFFFFFFFu};
+  for (uint32_t i = 0; i < 4; i++) { /* the good one before it is not counted */
+    s = (Video_Submit){.increments = 2, .increment = {{a, 1}, {bad_ids[i], 1}}};
+    CHECK(video_submit(nvdec, &s, NULL) == NV_BAD_PARAMETER);
+  }
+  s = (Video_Submit){.increments = 2, .increment = {{a, 0x7FFFFFFF}, {b, 1}}};
+  CHECK(video_submit(nvdec, &s, NULL) == NV_BAD_PARAMETER);
+  s = (Video_Submit){.increments = 2, .increment = {{a, 0xFFFFFFFF}, {b, 1}}};
+  CHECK(video_submit(nvdec, &s, NULL) == NV_BAD_PARAMETER);
+  round_();
+  CHECK(syncpoint(ctrl, SYNCPT_READ_MAX, a) == 7 && syncpoint(ctrl, SYNCPT_READ, a) == 7);
+  CHECK(syncpoint(ctrl, SYNCPT_READ_MAX, b) == 5 && syncpoint(ctrl, SYNCPT_READ, b) == 5);
+  s = (Video_Submit){.increments = 1, .fences = 1, .increment = {{a, 0x7FFFFFFF}}};
+  CHECK(video_submit(nvdec, &s, t) == NV_OK && t[0] == 0x80000006u);
+  round_();
+  CHECK(syncpoint(ctrl, SYNCPT_READ, a) == 0x80000006u);
+}
+
+static void test_video_full_ring(void) {
+  restart();
+  const uint32_t nvmap = open_device("/dev/nvmap");
+  const uint32_t ctrl = open_device("/dev/nvhost-ctrl");
+  uint32_t a = 0, b = 0, t[2] = {0};
+  const uint32_t nvdec = open_video(NVDEC, nvmap, &a);
+  (void)open_video(VIC, nvmap, &b);
+  const Video_Submit one = {.increments = 1, .increment = {{a, 1}}};
+  const Video_Submit two = {.increments = 2, .fences = 2, .increment = {{a, 1}, {b, 1}}};
+  for (uint32_t i = 0; i < 4095; i++) CHECK(video_submit(nvdec, &one, NULL) == NV_OK);
+  CHECK(video_submit(nvdec, &two, NULL) == NV_BUSY); /* room for one record */
+  CHECK(syncpoint(ctrl, SYNCPT_READ_MAX, a) == 4095 && syncpoint(ctrl, SYNCPT_READ_MAX, b) == 0);
+  CHECK(video_submit(nvdec, &one, NULL) == NV_OK && video_submit(nvdec, &one, NULL) == NV_BUSY);
+  round_();
+  CHECK(syncpoint(ctrl, SYNCPT_READ, a) == 4096);
+  CHECK(video_submit(nvdec, &two, t) == NV_OK && t[0] == 4097 && t[1] == 1);
+}
+
+static void test_video_map(void) {
+  restart();
+  const uint32_t nvmap = open_device("/dev/nvmap");
+  uint32_t id = 0, value = 0;
+  const uint32_t nvdec = open_video(NVDEC, nvmap, &id);
+  uint32_t vic = open_video(VIC, nvmap, &id);
+  /* A page and a bit; a big alignment; small. */
+  uint32_t h[3] = {create_object(nvmap, 0x1001, 0x1000, 0), create_object(nvmap, 0x1000, 0x20000, 0),
+                   create_object(nvmap, 0x10, 0x1000, 0)};
+  uint32_t at[3] = {0};
+  CHECK(video_map_nr(nvdec, HOST1X_MAP, 3, h, at) == NV_OK);
+  CHECK(at[0] == FIRST_ADDRESS && at[1] == FIRST_ADDRESS + 0x20000);
+  CHECK(at[2] == FIRST_ADDRESS + 0x2000); /* the gap the alignment left */
+
+  /* Again, and by the other engine: the same address, counted. */
+  uint32_t address = 0;
+  CHECK(video_map(nvdec, h[0], &address) == NV_OK && address == at[0]);
+  CHECK(video_map_nr(vic, 0x25, 1, h, &address) == NV_OK && address == at[0]); /* _EX */
+  CHECK(video_unmap(nvdec, h[0]) == NV_OK && video_unmap(nvdec, h[0]) == NV_OK);
+  CHECK(video_unmap(nvdec, h[0]) == NV_BAD_PARAMETER); /* what is left is the compositor's */
+  /* Freed by the guest while mapped: it lives until the last unmap. */
+  Free_Args release = {.handle = h[0]};
+  CHECK(nv_ioctl(nvmap, NVMAP_FREE, &release) == NV_OK && release.address == 0);
+  CHECK(nvmap_param(nvmap, h[0], 1, &value) == NV_OK);
+  CHECK(video_map_nr(vic, 0x26, 1, h, NULL) == NV_OK); /* _EX */
+  CHECK(nvmap_param(nvmap, h[0], 1, &value) == NV_BAD_PARAMETER);
+  CHECK(video_unmap(vic, h[0]) == NV_BAD_PARAMETER);
+  const uint32_t reuse = create_object(nvmap, 0x2000, 0x1000, 0);
+  CHECK(video_map(vic, reuse, &address) == NV_OK && address == FIRST_ADDRESS);
+  CHECK(video_unmap(vic, reuse) == NV_OK);
+
+  /* A list that fails part way maps nothing. */
+  uint32_t create[2] = {0x1000, 0};
+  CHECK(nv_ioctl(nvmap, NVMAP_CREATE, create) == NV_OK); /* no memory yet */
+  uint32_t list[3] = {reuse, h[1], create[1]};
+  CHECK(video_map_nr(vic, HOST1X_MAP, 3, list, NULL) == NV_INVALID_STATE);
+  CHECK(video_unmap(vic, reuse) == NV_BAD_PARAMETER && video_unmap(vic, h[1]) == NV_BAD_PARAMETER);
+  list[2] = 4097;
+  CHECK(video_map_nr(vic, HOST1X_MAP, 3, list, NULL) == NV_BAD_PARAMETER);
+  CHECK(video_unmap(vic, reuse) == NV_BAD_PARAMETER);
+  CHECK(video_map(vic, 0, NULL) == NV_BAD_PARAMETER);
+  /* Unmapping goes on past what it cannot unmap. */
+  CHECK(video_map(vic, reuse, &address) == NV_OK);
+  const uint32_t mixed[4] = {0, 4097, h[1], reuse};
+  CHECK(video_map_nr(vic, HOST1X_UNMAP, 4, mixed, NULL) == NV_BAD_PARAMETER);
+  CHECK(video_unmap(vic, reuse) == NV_BAD_PARAMETER);
+  /* More than was passed. */
+  uint32_t lying[5] = {2, 0, 0, h[1], 0};
+  CHECK(nv_ioctl(vic, IOWR(0x00, 0x09, 20), lying) == NV_INVALID_SIZE);
+  CHECK(nv_ioctl(vic, IOWR(0x00, 0x0A, 20), lying) == NV_INVALID_SIZE);
+  lying[0] = 0x20000001u;
+  CHECK(nv_ioctl(vic, IOWR(0x00, 0x09, 20), lying) == NV_INVALID_SIZE);
+
+  /* Closing the last file of an engine unmaps for it, and only for it. */
+  const uint32_t other = open_video(NVDEC, nvmap, &id);
+  CHECK(video_map(vic, h[1], &address) == NV_OK);
+  for (uint32_t i = 1; i < 3; i++) {
+    release = (Free_Args){.handle = h[i]};
+    CHECK(nv_ioctl(nvmap, NVMAP_FREE, &release) == NV_OK && release.address == 0);
+  }
+  CHECK(close_file(nvdec) == NV_OK);
+  CHECK(nvmap_param(nvmap, h[2], 1, &value) == NV_OK);
+  CHECK(close_file(other) == NV_OK);
+  CHECK(nvmap_param(nvmap, h[2], 1, &value) == NV_BAD_PARAMETER);
+  CHECK(nvmap_param(nvmap, h[1], 1, &value) == NV_OK);
+  CHECK(video_unmap(vic, h[1]) == NV_OK);
+  CHECK(nvmap_param(nvmap, h[1], 1, &value) == NV_BAD_PARAMETER);
+  CHECK(video_map(vic, reuse, &address) == NV_OK);
+  CHECK(close_file(vic) == NV_OK);
+  vic = open_video(VIC, nvmap, &id);
+  CHECK(video_unmap(vic, reuse) == NV_BAD_PARAMETER);
+
+  /* The whole address range, to the last byte. */
+  const uint32_t big = create_object(nvmap, 0x80000000u, 0x1000, 0);
+  const uint32_t rest = create_object(nvmap, 0x70000000u, 0x1000, 0);
+  const uint32_t page = create_object(nvmap, 1, 0x1000, 0);
+  const uint32_t whole = create_object(nvmap, 0xFFFFFFFFu, 0x1000, 0);
+  CHECK(video_map(vic, whole, NULL) == NV_NO_MEMORY);
+  CHECK(video_map(vic, big, &address) == NV_OK && address == FIRST_ADDRESS);
+  CHECK(video_map(vic, rest, &address) == NV_OK && address == 0x90000000u);
+  CHECK(video_map(vic, page, NULL) == NV_NO_MEMORY);
+  CHECK(video_unmap(vic, big) == NV_OK);
+  CHECK(video_map(vic, page, &address) == NV_OK && address == FIRST_ADDRESS);
+}
+
+static void test_video_settings(void) {
+  restart();
+  const uint32_t nvmap = open_device("/dev/nvmap");
+  uint32_t id = 0;
+  const uint32_t nvdec = open_video(NVDEC, nvmap, &id);
+  const uint32_t vic = open_video(VIC, nvmap, &id);
+  static const uint32_t get[] = {IOWR(0x00, 0x23, 8), IOWR(0x00, 0x14, 8)};
+  for (uint32_t i = 0; i < 2; i++) {
+    uint32_t clock[2] = {0, 0x75}; /* rate in kHz, module */
+    CHECK(nv_ioctl(nvdec, get[i], clock) == NV_OK && clock[0] == 408000 && clock[1] == 0x75);
+  }
+  uint32_t clock[2] = {716800, 0x75};
+  CHECK(nv_ioctl(nvdec, IOW(0x00, 0x08, 8), clock) == NV_OK);
+  for (uint32_t i = 0; i < 2; i++) {
+    clock[0] = 0;
+    CHECK(nv_ioctl(nvdec, get[i], clock) == NV_OK && clock[0] == 716800);
+    CHECK(nv_ioctl(vic, get[i], clock) == NV_OK && clock[0] == 408000);
+  }
+  CHECK(ioctl_u32(vic, IOW(0x00, 0x07, 4), 1000) == NV_OK);
+  uint32_t waitbase[2] = {5, FILL};
+  CHECK(nv_ioctl(vic, IOWR(0x00, 0x03, 8), waitbase) == NV_OK && waitbase[1] == 0);
+  CHECK(ioctl_u32(vic, IOWR(0x00, 0x04, 4), 0) == NV_NOT_IMPLEMENTED);
+}
+
+/* A cutscene: one thread submits the decode and the conversion, another
+ * sleeps on the conversion's fence. */
+static void test_video_two_threads(void) {
+  restart();
+  const uint32_t nvmap = open_device("/dev/nvmap");
+  const uint32_t ctrl = open_device("/dev/nvhost-ctrl");
+  uint32_t a = 0, b = 0, t = 0, address = 0, event = 0;
+  const uint32_t nvdec = open_video(NVDEC, nvmap, &a);
+  const uint32_t vic = open_video(VIC, nvmap, &b);
+  const uint32_t object = create_object(nvmap, 0x1000, 0x1000, 0);
+  CHECK(video_map(nvdec, object, &address) == NV_OK && video_map(vic, object, &address) == NV_OK);
+
+  CPU_Register_File *r = regs();
+  r->x[1] = emu.process.entry_point;
+  r->x[2] = 0;
+  r->x[3] = g_scratch + 0x80000;
+  r->x[4] = 40;
+  r->x[5] = 0;
+  CHECK(svc(SVC_CREATE_THREAD) == 0);
+  const uint32_t handle = (uint32_t)r->x[1];
+  uint32_t slot = 0;
+  CHECK(handle_table_get(&emu.hle.handles, handle, KERNEL_OBJECT_THREAD, NULL, &slot));
+  Guest_Thread *worker = thread_pool_get(&emu.threads, slot);
+  r->x[0] = handle;
+  CHECK(svc(SVC_START_THREAD) == 0);
+
+  g_thread = worker;
+  Wait_Args w;
+  CHECK(ioctl_u32(ctrl, ALLOC_EVENT, 0) == NV_OK);
+  CHECK(query_event(ctrl, NEW_EVENT, &event) == NV_OK);
+  CHECK(wait_event(ctrl, WAIT_EVENT_EX, &w, b, 1, -1, 0) == NV_TIMEOUT);
+  (void)wait_handle(event, 1000000000u);
+  CHECK(worker->run_state == THREAD_WAITING);
+
+  g_thread = &emu.main_thread;
+  Video_Submit s = frame_submit(object, a);
+  CHECK(video_submit(nvdec, &s, &t) == NV_OK && t == 1);
+  round_();
+  CHECK(worker->run_state == THREAD_WAITING); /* that was the decoder's */
+  s = frame_submit(object, b);
+  CHECK(video_submit(vic, &s, &t) == NV_OK && t == 1);
+  CHECK(worker->run_state == THREAD_WAITING);
+  round_();
+  CHECK(worker->run_state == THREAD_RUNNABLE);
+  g_thread = worker;
+  CHECK(regs()->x[0] == 0 && regs()->x[1] == 0);
+  regs()->x[0] = event;
+  CHECK(svc(SVC_RESET_SIGNAL) == 0);
+  CHECK(wait_event(ctrl, WAIT_EVENT_EX, &w, b, 1, -1, 0) == NV_OK);
+  g_thread = &emu.main_thread;
+}
+
+/* The only thread submits and waits, then the program is unloaded with work
+ * and mappings outstanding. */
+static void test_video_idle_and_unload(void) {
+  emu.deterministic_time = true;
+  restart();
+  uint32_t nvmap = open_device("/dev/nvmap");
+  uint32_t ctrl = open_device("/dev/nvhost-ctrl");
+  uint32_t a = 0, t = 0, address = 0, event = 0;
+  uint32_t nvdec = open_video(NVDEC, nvmap, &a);
+  uint32_t object = create_object(nvmap, 0x1000, 0x1000, 0);
+  Video_Submit s = frame_submit(object, a);
+  CHECK(video_submit(nvdec, &s, &t) == NV_OK);
+  Wait_Args w;
+  CHECK(wait_event(ctrl, WAIT_EVENT, &w, a, t, -1, 0) == NV_TIMEOUT);
+  CHECK(query_event(ctrl, w.value, &event) == NV_OK);
+  const uint64_t before = emu.scheduler.vt;
+  (void)wait_handle(event, 1000000000u);
+  CHECK(g_thread->run_state == THREAD_WAITING);
+  (void)emulator_run_slice(&emu, 1, 0);
+  CHECK(g_thread->wait_status == THREAD_WAIT_SIGNALED);
+  CHECK(emu.scheduler.vt - before < 100000000u);
+  emu.deterministic_time = false;
+
+  restart();
+  nvmap = open_device("/dev/nvmap");
+  nvdec = open_video(NVDEC, nvmap, &a);
+  object = create_object(nvmap, 0x1000, 0x1000, 0);
+  uint32_t clock[2] = {1, 0};
+  CHECK(nv_ioctl(nvdec, IOW(0x00, 0x08, 8), clock) == NV_OK);
+  CHECK(video_map(nvdec, object, &address) == NV_OK);
+  s = frame_submit(object, a);
+  CHECK(video_submit(nvdec, &s, &t) == NV_OK);
+  restart(); /* unloads first */
+  nvmap = open_device("/dev/nvmap");
+  ctrl = open_device("/dev/nvhost-ctrl");
+  nvdec = open_video(NVDEC, nvmap, &a);
+  round_();
+  CHECK(a == 1 && syncpoint(ctrl, SYNCPT_READ, a) == 0 && syncpoint(ctrl, SYNCPT_READ_MAX, a) == 0);
+  CHECK(nv_ioctl(nvdec, IOWR(0x00, 0x23, 8), clock) == NV_OK && clock[0] == 408000);
+  object = create_object(nvmap, 0x1000, 0x1000, 0);
+  CHECK(object == 1 && video_unmap(nvdec, object) == NV_BAD_PARAMETER);
+}
+
+/* ------------------------------------------------------------------ */
 /* The whole path.                                                      */
 /* ------------------------------------------------------------------ */
 
@@ -1482,6 +1897,13 @@ int main(void) {
   test_channel_setup();
   test_submit();
   test_full_ring_and_late_completions();
+  test_video_open();
+  test_video_submit();
+  test_video_full_ring();
+  test_video_map();
+  test_video_settings();
+  test_video_two_threads();
+  test_video_idle_and_unload();
   test_two_threads();
   test_idle_program();
   test_unload();

@@ -15,9 +15,9 @@
  *             scheduler round (nvdrv_drain_completions)
  *
  * There is exactly one producer at a time. Until the GPU command ring has
- * a consumer (Phase 4) it is the CPU worker itself, in nvhost_gpu.c, which
- * completes work as soon as it is submitted. From Phase 4 it is the GPU
- * worker. The guest-visible path is the same for both.
+ * a consumer (Phase 4) it is the CPU worker itself, in nvhost_gpu.c and
+ * nvhost_host1x.c, which complete work as soon as it is submitted. From
+ * Phase 4 it is the GPU worker. The guest-visible path is the same for both.
  *
  * Both indices count records and wrap at 2^32; only their difference and
  * their value modulo COMPLETION_RING_CAPACITY are used. layout_create()
@@ -57,9 +57,10 @@ _Static_assert(LAYOUT_GPU_COMPLETION_RING_HEADER_BYTES +
  * is live. */
 bool completion_push(Completion_Record record);
 
-/* Producer: whether the next push would succeed. Only the consumer frees
- * space, so a true answer stays true until that push. */
-bool completion_has_space(void);
+/* Producer: whether the next `records` pushes would all succeed. Only the
+ * consumer frees space, so a true answer stays true until those pushes.
+ * False if no layout is live. */
+bool completion_has_space(uint32_t records);
 
 /* Consumer. The oldest record; false (out untouched) if there is none. */
 bool completion_pop(Completion_Record *out);

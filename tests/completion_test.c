@@ -48,15 +48,16 @@ static void test_layout_and_order(void) {
 static void test_full(uint32_t start) {
   set_indices(start);
   for (uint32_t i = 0; i < CAPACITY; i++) {
-    CHECK(completion_has_space());
+    CHECK(completion_has_space(CAPACITY - i) && !completion_has_space(CAPACITY - i + 1u));
     CHECK(push(1, i));
   }
   const uint32_t wakes = wake_word();
-  CHECK(!completion_has_space() && !push(1, CAPACITY));
+  CHECK(completion_has_space(0) && !completion_has_space(1) && !push(1, CAPACITY));
+  CHECK(!completion_has_space(0xFFFFFFFFu));
   CHECK(wake_word() == wakes && *word_at(0) == start + CAPACITY);
   Completion_Record out;
   CHECK(completion_pop(&out) && out.value == 0);
-  CHECK(completion_has_space() && push(1, CAPACITY) && !completion_has_space());
+  CHECK(completion_has_space(1) && push(1, CAPACITY) && !completion_has_space(1));
   for (uint32_t i = 1; i <= CAPACITY; i++) CHECK(completion_pop(&out) && out.value == i);
   CHECK(!completion_pop(&out));
 }
@@ -91,7 +92,7 @@ static void test_concurrent(void) {
 
 int main(void) {
   Completion_Record out;
-  CHECK(!push(1, 1) && !completion_has_space() && !completion_pop(&out)); /* no layout */
+  CHECK(!push(1, 1) && !completion_has_space(1) && !completion_pop(&out)); /* no layout */
   CHECK_OK(layout_create());
   test_layout_and_order();
   test_full(0);

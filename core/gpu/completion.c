@@ -17,13 +17,13 @@ static void *record_at(const Memory_Layout *layout, uint32_t index) {
 
 /* The acquire load pairs with the consumer's release store, so it has read
  * the record that used to be in a slot before the slot is written again. */
-static bool has_space(const Memory_Layout *layout, uint32_t *out_write) {
+static bool has_space(const Memory_Layout *layout, uint32_t records, uint32_t *out_write) {
   const uint32_t write =
       atomic_load_explicit(index_at(layout, COMPLETION_WRITE_INDEX_OFFSET), memory_order_relaxed);
   const uint32_t read =
       atomic_load_explicit(index_at(layout, COMPLETION_READ_INDEX_OFFSET), memory_order_acquire);
   *out_write = write;
-  return write - read < COMPLETION_RING_CAPACITY;
+  return records <= COMPLETION_RING_CAPACITY - (write - read);
 }
 
 /* Ends the driver's Atomics.wait if nothing is runnable (section 6). A
@@ -39,7 +39,7 @@ static void wake_driver(const Memory_Layout *layout) {
 bool completion_push(Completion_Record record) {
   const Memory_Layout *layout = layout_get();
   uint32_t write = 0;
-  if (!layout || !has_space(layout, &write)) return false;
+  if (!layout || !has_space(layout, 1, &write)) return false;
   memcpy(record_at(layout, write), &record, sizeof record);
   atomic_store_explicit(index_at(layout, COMPLETION_WRITE_INDEX_OFFSET), write + 1u,
                         memory_order_release);
@@ -47,10 +47,10 @@ bool completion_push(Completion_Record record) {
   return true;
 }
 
-bool completion_has_space(void) {
+bool completion_has_space(uint32_t records) {
   const Memory_Layout *layout = layout_get();
   uint32_t write = 0;
-  return layout && has_space(layout, &write);
+  return layout && has_space(layout, records, &write);
 }
 
 bool completion_pop(Completion_Record *out) {
