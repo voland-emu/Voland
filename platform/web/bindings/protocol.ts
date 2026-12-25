@@ -20,7 +20,8 @@ export type MainToCPUMessage =
   | { readonly type: "test-frame" }; // diagnostic, one-shot: the frame itself goes through the §6 slots
 
 export type CPUToMainMessage =
-  | { readonly type: "layout"; readonly layout: MemoryLayout }
+  /* layoutPtr: where the core keeps the struct, for the renderer module. */
+  | { readonly type: "layout"; readonly layout: MemoryLayout; readonly layoutPtr: number }
   | { readonly type: "ready"; readonly backendName: string; readonly backendVersion: string }
   | { readonly type: "log"; readonly level: LogLevel; readonly message: string }
   | { readonly type: "halted" }
@@ -36,6 +37,7 @@ export type MainToGPUMessage =
       readonly canvas: OffscreenCanvas;
       readonly memory: WebAssembly.Memory;
       readonly layout: MemoryLayout;
+      readonly layoutPtr: number;
     }
   | { readonly type: "resize"; readonly width: number; readonly height: number };
 

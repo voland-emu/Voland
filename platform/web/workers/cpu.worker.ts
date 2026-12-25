@@ -76,7 +76,7 @@ async function init(memory: WebAssembly.Memory): Promise<void> {
   const layoutPtr = core._layout_get_ffi() >>> 0;
   const layout = readMemoryLayout(memory, layoutPtr);
   control = controlRegionView(memory, layout);
-  const layoutMsg: CPUToMainMessage = { type: "layout", layout };
+  const layoutMsg: CPUToMainMessage = { type: "layout", layout, layoutPtr };
   self.postMessage(layoutMsg);
 
   const backendId = core._cpu_backend_id_ffi() as CpuBackendId;

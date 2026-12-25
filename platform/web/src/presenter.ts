@@ -2,10 +2,8 @@
  * The GPU worker's frame loop (docs/DESIGN.md §6 "Frame handoff"): waits
  * for the core to publish, shows the newest frame, and frees its slot.
  *
- * Consume is a store of the publish value that was read, not an increment:
- * after a skipped frame an increment would leave it behind the frame just
- * shown. It is stored only once `present` has finished reading the pixels,
- * which is what lets the core reuse the slot.
+ * Presenting frees the slot: the renderer stores the publish value it read
+ * into the consume counter once it has the pixels (core/gpu/framebuffer.h).
  *
  * After each frame the loop waits for the next display refresh, so a guest
  * that outruns the display has its older frames skipped and the worker's
@@ -19,12 +17,9 @@ export interface PresenterHost {
   /** The publish and consume counters, as int32. */
   readPublish(): number;
   readConsume(): number;
-  /** Stores `published` into the consume counter and wakes the CPU worker,
-   * which may be holding a frame back. */
-  storeConsume(published: number): void;
-  /** Reads and shows the frame that made the publish counter `published`.
-   * Must be done with its pixels when it returns. */
-  present(published: number): void;
+  /** Shows the newest frame, frees its slot and every older one, and wakes
+   * the CPU worker, which may be holding a frame back. */
+  present(): void;
   /** Resolves once the publish counter differs from `observed`. May
    * resolve early. */
   waitForPublish(observed: number): Promise<void>;
@@ -49,8 +44,7 @@ export function startPresenter(host: PresenterHost): Presenter {
         await host.waitForPublish(published);
         continue;
       }
-      host.present(published);
-      host.storeConsume(published);
+      host.present();
       await host.nextRefresh();
     }
   };

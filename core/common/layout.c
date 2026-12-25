@@ -88,6 +88,8 @@ typedef struct Layout_Storage {
 static Memory_Layout   g_layout;
 static Layout_Storage  g_storage;
 static int             g_layout_live = 0;
+/* By layout_adopt: g_storage is empty, and nothing here is ours to free. */
+static int g_layout_adopted;
 
 /* [begin, end) of guest RAM no longer reads as zero for certain. */
 static void raise_fresh_bases(Layout_Storage* storage, uint64_t begin, uint64_t end) {
@@ -214,8 +216,37 @@ Error layout_create(void) {
   return OK;
 }
 
+Error layout_adopt(const Memory_Layout* layout) {
+  if (!layout) return ERR(RESULT_INVALID_ARGUMENT, "layout_adopt: NULL layout");
+  if (g_layout_live) return ERR(RESULT_ALREADY_EXISTS, "layout_adopt: a layout is live");
+  const uint64_t bases[] = {layout->guest_ram_base,          layout->page_table_l1_base,
+                            layout->framebuffer_slot_base,   layout->audio_ring_base,
+                            layout->gpu_ring_base,           layout->gpu_completion_ring_base,
+                            layout->input_region_base,       layout->trace_buffer_base,
+                            layout->breakpoint_region_base,  layout->output_region_base,
+                            layout->control_region_base};
+  _Static_assert(sizeof(bases) + sizeof(layout->guest_ram_size) == sizeof(Memory_Layout),
+                 "every region base must be checked");
+  for (size_t i = 0; i < sizeof(bases) / sizeof(bases[0]); i++) {
+    if (bases[i] == 0) return ERR(RESULT_INVALID_ARGUMENT, "layout_adopt: a region has no base");
+  }
+  if (layout->guest_ram_size != LAYOUT_GUEST_RAM_SIZE) {
+    return ERR(RESULT_INVALID_ARGUMENT, "layout_adopt: the layout comes from a different build");
+  }
+  g_layout = *layout;
+  g_layout_live = 1;
+  g_layout_adopted = 1;
+  return OK;
+}
+
 void layout_destroy(void) {
   if (!g_layout_live) return;
+  if (g_layout_adopted) {
+    memset(&g_layout, 0, sizeof(g_layout));
+    g_layout_live = 0;
+    g_layout_adopted = 0;
+    return;
+  }
 #if !defined(__EMSCRIPTEN__)
   guest_ram_release(g_storage.guest_ram, LAYOUT_GUEST_RAM_SIZE);
 #endif
@@ -232,6 +263,9 @@ const Memory_Layout* layout_get(void) {
 Error layout_guest_ram_commit(uint64_t guest_pa, uint64_t size) {
   if (!g_layout_live) {
     return ERR(RESULT_INVALID_ARGUMENT, "layout_guest_ram_commit: no live layout");
+  }
+  if (g_layout_adopted) {
+    return ERR(RESULT_INVALID_ARGUMENT, "layout_guest_ram_commit: guest RAM belongs to another module");
   }
   if (size == 0 || (guest_pa & VMM_PAGE_OFFSET_MASK) != 0 || (size & VMM_PAGE_OFFSET_MASK) != 0) {
     return ERR(RESULT_INVALID_ARGUMENT, "layout_guest_ram_commit: range not page-aligned or empty");

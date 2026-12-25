@@ -89,6 +89,10 @@ add_test(NAME gpu_program_test COMMAND gpu_program_test)
 # The same picture through a real WebGPU adapter. Skipped where there is
 # none; CI's native-cli job checks first that its runner has one.
 if(GPU_BACKEND STREQUAL "webgpu")
+  add_executable(renderer_test renderer_test.c)
+  target_link_libraries(renderer_test PRIVATE switch_renderer)
+  add_test(NAME renderer_test COMMAND renderer_test)
+  set_tests_properties(renderer_test PROPERTIES SKIP_RETURN_CODE 77)
   add_executable(offscreen_test offscreen_test.c)
   target_link_libraries(offscreen_test PRIVATE voland_cli)
   add_test(NAME offscreen_test COMMAND offscreen_test)

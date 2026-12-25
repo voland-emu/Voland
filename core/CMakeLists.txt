@@ -199,4 +199,5 @@ if(EMSCRIPTEN)
     OUTPUT_NAME "switch_core"
     SUFFIX ".js"
   )
+  target_link_options(switch_core_wasm PRIVATE ${VOLAND_CORE_MODULE_LINK_FLAGS})
 endif()
