@@ -299,29 +299,9 @@ EXPORT void emulator_resume_ffi(void)
  * draw (vi: is Phase 4). Quadrants: red, green / blue, white, which makes a
  * flipped image or swapped channels visible. Returns 1 if it was
  * published, 0 if both slots are taken or there is no emulator. */
-#define TEST_FRAME_WIDTH 1280u
-#define TEST_FRAME_HEIGHT 720u
-#define TEST_FRAME_CHANNELS 4u
-
 EXPORT int emulator_publish_test_frame_ffi(void)
 {
-  static const uint8_t quadrants[4][TEST_FRAME_CHANNELS] = {
-      {255, 0, 0, 255}, {0, 255, 0, 255}, {0, 0, 255, 255}, {255, 255, 255, 255}};
-  uint8_t *pixel = framebuffer_begin();
-  if (!pixel)
-    return 0;
-  for (uint32_t y = 0; y < TEST_FRAME_HEIGHT; y++)
-  {
-    for (uint32_t x = 0; x < TEST_FRAME_WIDTH; x++)
-    {
-      const uint32_t quadrant = (y >= TEST_FRAME_HEIGHT / 2 ? 2u : 0u) + (x >= TEST_FRAME_WIDTH / 2 ? 1u : 0u);
-      memcpy(pixel, quadrants[quadrant], TEST_FRAME_CHANNELS);
-      pixel += TEST_FRAME_CHANNELS;
-    }
-  }
-  const Framebuffer_Info info = {
-      .width = TEST_FRAME_WIDTH, .height = TEST_FRAME_HEIGHT, .format = FRAMEBUFFER_FORMAT_RGBA8};
-  return framebuffer_publish(&info).code == RESULT_OK;
+  return framebuffer_publish_test_frame().code == RESULT_OK;
 }
 
 #if !defined(__EMSCRIPTEN__) && !defined(VOLAND_WASM_ENTRY_TEST)
