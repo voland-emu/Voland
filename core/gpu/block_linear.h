@@ -36,5 +36,8 @@ uint64_t block_linear_gob_offset(uint32_t pitch, uint32_t block_height_log2, uin
 /* One GOB as BLOCK_LINEAR_GOB_ROWS rows of 64 bytes, packed. */
 void block_linear_untile_gob(const uint8_t gob[BLOCK_LINEAR_GOB_BYTES],
                              uint8_t out[BLOCK_LINEAR_GOB_BYTES]);
+/* The other way: packed rows to one GOB. */
+void block_linear_tile_gob(const uint8_t rows[BLOCK_LINEAR_GOB_BYTES],
+                           uint8_t out[BLOCK_LINEAR_GOB_BYTES]);
 
 #endif /* SWITCH_GPU_BLOCK_LINEAR_H */

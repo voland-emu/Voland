@@ -24,6 +24,16 @@ static void test_untile(void) {
   }
 }
 
+static void test_tile(void) {
+  uint8_t rows[512], gob[512], back[512];
+  for (uint32_t i = 0; i < 512; i++) rows[i] = (uint8_t)(i * 37u + (i >> 8));
+  block_linear_tile_gob(rows, gob);
+  block_linear_untile_gob(gob, back);
+  CHECK(memcmp(rows, back, 512) == 0);
+  /* Not a copy: row 1 starts at piece 1, column 1 at piece 2. */
+  CHECK(memcmp(gob + 16, rows + 64, 16) == 0 && memcmp(gob + 32, rows + 16, 16) == 0);
+}
+
 static void test_offsets(void) {
   /* Height 1 GOB: plain rows of GOBs. */
   CHECK(block_linear_gob_offset(256, 0, 0, 0) == 0);
@@ -55,6 +65,7 @@ static void test_size(void) {
 
 int main(void) {
   test_untile();
+  test_tile();
   test_offsets();
   test_size();
   printf("[" CHECK_NAME "] ok\n");

@@ -15,6 +15,10 @@ set(SWITCH_CORE_SOURCES
   gpu/framebuffer.c
   gpu/completion.c
   gpu/block_linear.c
+  gpu/command_stream.c
+  gpu/macro.c
+  gpu/memory/gmmu.c
+  gpu/push_buffer.c
   hle/hle.c
   hle/kernel/page_allocator.c
   hle/kernel/address_space.c
@@ -104,6 +108,10 @@ set(SWITCH_CORE_PUBLIC_HEADERS
   gpu/framebuffer.h
   gpu/completion.h
   gpu/block_linear.h
+  gpu/command_stream.h
+  gpu/macro.h
+  gpu/memory/gmmu.h
+  gpu/push_buffer.h
   hle/hle.h
   hle/kernel/page_allocator.h
   hle/kernel/address_space.h

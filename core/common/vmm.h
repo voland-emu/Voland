@@ -262,6 +262,15 @@ Error vmm_guest_to_host(VMM_Context *ctx, uint64_t gva, uint64_t size,
 Error vmm_physical_to_host(VMM_Context *ctx, uint64_t guest_pa, uint64_t size,
                            uint8_t **host_ptr);
 
+/* The start of [gva, gva + size) as guest physical memory: *out_pa, and in
+ * *out_size how much of it from there is physically contiguous (at least up
+ * to the end of gva's page, at most `size`). Call again for the rest. For
+ * the GPU, whose commands carry physical ranges. Every page it covers must
+ * allow `required_perms`: RESULT_MEMORY_FAULT if the first does not.
+ * RESULT_INVALID_ARGUMENT for NULL, size 0 or bad permission bits. */
+Error vmm_guest_to_physical(VMM_Context *ctx, uint64_t gva, uint64_t size,
+                            uint32_t required_perms, uint64_t *out_pa, uint64_t *out_size);
+
 /* Brackets the region in which vmm_guest_to_host() borrows are live: the
  * HLE dispatcher wraps every handler, loaders wrap their section-copy
  * pass. Not nestable. Release builds compile these to no-ops; debug

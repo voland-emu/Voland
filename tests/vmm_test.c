@@ -421,6 +421,42 @@ static void test_physical_to_host(VMM_Context *vmm)
   CHECK(host == physical(0)); /* untouched by a failure */
 }
 
+static void test_guest_to_physical(VMM_Context *vmm)
+{
+  /* Pages: PA_A, PA_A + 1, PA_B, then one read-only that follows PA_B, a
+   * hole, and the last page of the address space. */
+  CHECK_OK(vmm_map(vmm, GVA_A, PA_A, 2 * VMM_PAGE_SIZE, VMM_PERM_RW));
+  CHECK_OK(vmm_map(vmm, GVA_A + 2 * VMM_PAGE_SIZE, PA_B, VMM_PAGE_SIZE, VMM_PERM_RW));
+  CHECK_OK(vmm_map(vmm, GVA_A + 3 * VMM_PAGE_SIZE, PA_B + VMM_PAGE_SIZE, VMM_PAGE_SIZE, VMM_PERM_R));
+  CHECK_OK(vmm_map(vmm, LAST_PAGE_GVA, PA_A, VMM_PAGE_SIZE, VMM_PERM_RW));
+  uint64_t pa = 7, size = 7;
+  CHECK_OK(vmm_guest_to_physical(vmm, GVA_A + 0x123, 0x10, VMM_PERM_RW, &pa, &size));
+  CHECK(pa == PA_A + 0x123 && size == 0x10);
+  CHECK_OK(vmm_guest_to_physical(vmm, GVA_A + 0x123, UINT64_MAX, VMM_PERM_RW, &pa, &size));
+  CHECK(pa == PA_A + 0x123 && size == 2 * VMM_PAGE_SIZE - 0x123);
+  CHECK_OK(vmm_guest_to_physical(vmm, GVA_A + 2 * VMM_PAGE_SIZE, 0x3000, VMM_PERM_RW, &pa, &size));
+  CHECK(pa == PA_B && size == VMM_PAGE_SIZE); /* stops at the read-only page */
+  CHECK_OK(vmm_guest_to_physical(vmm, GVA_A + 2 * VMM_PAGE_SIZE, 0x3000, VMM_PERM_R, &pa, &size));
+  CHECK(pa == PA_B && size == 2 * VMM_PAGE_SIZE); /* stops at the hole */
+  CHECK_OK(vmm_guest_to_physical(vmm, VMM_ADDRESS_SPACE_SIZE - 1, 0x3000, VMM_PERM_R, &pa, &size));
+  CHECK(pa == PA_A + VMM_PAGE_SIZE - 1 && size == 1);
+
+  pa = size = 7;
+  CHECK_CODE(vmm_guest_to_physical(vmm, GVA_A + 3 * VMM_PAGE_SIZE, 1, VMM_PERM_W, &pa, &size), RESULT_MEMORY_FAULT);
+  CHECK(vmm_last_fault(vmm)->kind == VMM_FAULT_PERMISSION);
+  CHECK_CODE(vmm_guest_to_physical(vmm, GVA_A + 4 * VMM_PAGE_SIZE, 1, VMM_PERM_R, &pa, &size), RESULT_MEMORY_FAULT);
+  CHECK_CODE(vmm_guest_to_physical(vmm, VMM_ADDRESS_SPACE_SIZE, 1, VMM_PERM_R, &pa, &size), RESULT_MEMORY_FAULT);
+  CHECK_CODE(vmm_guest_to_physical(NULL, GVA_A, 1, VMM_PERM_R, &pa, &size), RESULT_INVALID_ARGUMENT);
+  CHECK_CODE(vmm_guest_to_physical(vmm, GVA_A, 0, VMM_PERM_R, &pa, &size), RESULT_INVALID_ARGUMENT);
+  CHECK_CODE(vmm_guest_to_physical(vmm, GVA_A, 1, 0, &pa, &size), RESULT_INVALID_ARGUMENT);
+  CHECK_CODE(vmm_guest_to_physical(vmm, GVA_A, 1, 8, &pa, &size), RESULT_INVALID_ARGUMENT);
+  CHECK_CODE(vmm_guest_to_physical(vmm, GVA_A, 1, VMM_PERM_R, NULL, &size), RESULT_INVALID_ARGUMENT);
+  CHECK_CODE(vmm_guest_to_physical(vmm, GVA_A, 1, VMM_PERM_R, &pa, NULL), RESULT_INVALID_ARGUMENT);
+  CHECK(pa == 7 && size == 7);
+  CHECK_OK(vmm_unmap(vmm, GVA_A, 4 * VMM_PAGE_SIZE));
+  CHECK_OK(vmm_unmap(vmm, LAST_PAGE_GVA, VMM_PAGE_SIZE));
+}
+
 static void test_query(VMM_Context *vmm)
 {
   VMM_Region_Info info;
@@ -601,6 +637,7 @@ int main(void)
   test_block_copies(vmm);
   test_guest_to_host(vmm);
   test_physical_to_host(vmm);
+  test_guest_to_physical(vmm);
   test_query(vmm);
   test_l2_exhaustion_and_recycling(vmm);
   test_inline_matches_checked(vmm);
