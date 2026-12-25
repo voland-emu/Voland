@@ -234,7 +234,7 @@ voland/
                              # the memory.{h,c}/svc_memory.{h,c} split above
         svc_ipc.{h,c}        # ConnectToNamedPort, SendSyncRequest, CloseHandle
       services/
-        sm/ fsp/ audio/ hid/ nfc/ network/ vi/ time/ applet/
+        sm/ fsp/ audio/ hid/ nfc/ network/ time/ applet/
         account/ friends/ ssl/
         nvdrv/
           nvdrv.{h,c}          # the service: files, ioctl dispatch, completion drain
@@ -243,6 +243,11 @@ voland/
           nvmap.{h,c}  nvhost_ctrl.{h,c}  nvhost_ctrl_gpu.{h,c}
           nvhost_as_gpu.{h,c}  nvhost_gpu.{h,c}   # one per /dev node
           nvhost_host1x.{h,c}  # both video nodes: nvdec and vic (stub, §13)
+        vi/
+          vi.{h,c}             # vi:u, layers, the binder driver, the vsync
+          buffer_queue.{h,c}   # one layer's slots and their states
+          parcel.{h,c}         # binder parcels: bounds-checked read and write
+          present.{h,c}        # one queued buffer into a §6 slot
       loader/
         ## PRE-DECRYPTED input only. See §1.6. No NCA decryption code.
         byte_source.{h,c}      # read-callback + slice abstraction every parser
@@ -253,6 +258,7 @@ voland/
         nro.{h,c}              # homebrew format (Phase 2 goal)
     gpu/
       framebuffer.{h,c}      # §6 framebuffer slots: publish / consume
+      block_linear.{h,c}     # GOB and block offsets, untiling
       gpu.h  gpu.c
       command_stream.{h,c}   # versioned command records for the GPU ring (§13)
       completion.{h,c}       # GPU→CPU completion ring: syncpoints/fences (§13)
@@ -749,7 +755,7 @@ FRAMEBUFFER_SLOT_BASE:
 ```
 
 - CPU finishes frame N → writes into slot `N % 2` → atomic-increments publish counter → `Atomics.notify` → **immediately begins frame N+1**.
-- **Backpressure never blocks the worker** (v3.29). Before writing slot `(N+1) % 2`, if `publish - consume >= 2`, the frame waits in the guest's own buffer queue (§13): the queued buffer is copied once a slot frees, and a game that runs out of free buffers blocks in `DequeueBuffer`, as it would on hardware. That is a WAITING guest thread (§7), not a waiting worker. v3.28 parked the worker in a blocking `Atomics.wait` with a 100ms timeout "so pause/shutdown messages are never starved"; it delivered none, because a timeout ends the wait, not the task (see the driver below).
+- **Backpressure never blocks the worker** (v3.29). Before writing slot `(N+1) % 2`, if `publish - consume >= 2`, the frame waits in the guest's own buffer queue (§13): the queued buffer is copied once a slot frees, and a game that runs out of free buffers sleeps until one is free, as it would on hardware (it waits on the queue's event before `DequeueBuffer`, §13). That is a WAITING guest thread (§7), not a waiting worker. v3.28 parked the worker in a blocking `Atomics.wait` with a 100ms timeout "so pause/shutdown messages are never starved"; it delivered none, because a timeout ends the wait, not the task (see the driver below).
 - GPU waits for `publish > consume` using **`Atomics.waitAsync`**: a worker parked in blocking `Atomics.wait` cannot service `postMessage` (resize, shutdown, WebGPU device-lost). It presents the newest published slot, then **stores the publish value it read into consume** and notifies the CPU Worker's wake word. A store, not an increment (v3.29): after a skipped frame, an increment leaves consume behind the frame just shown, and the next wake presents it again.
 - The rule is safe because, for the publish value P the GPU read, it reads slot `(P-1) % 2`. The CPU writes that slot again only for frame P+1, which needs `publish - consume < 2`, so consume ≥ P, which the GPU stores only after it has finished reading.
 
@@ -761,8 +767,8 @@ If the GPU falls behind, the newest-slot rule means it presents the latest frame
 - **GPU worker:** `src/presenter.ts` is the loop and `src/blit-renderer.ts` draws. After each frame the loop waits for the next display refresh. That skips stale frames when the guest outruns the display, and it keeps the worker's event loop running: a loop that never awaits anything pending would starve it.
 - **Scaling:** the canvas takes the frame's size, and CSS (`object-fit: contain`) scales it to the window. The `resize` message is not used by this path.
 - **Shell:** the opaque UI shell covers the canvas, so the GPU worker posts one `presenting` message with its first frame and the shell hides. It returns when the guest stops or halts. An in-game menu comes with the settings UI.
-- **Test frame:** no guest can draw before `vi:` (Phase 4), so `emulator_publish_test_frame_ffi` publishes a diagnostic frame through the real handoff. `e2e/framebuffer.spec.ts` publishes five and checks the colours in a screenshot.
-- **Not yet:** the guest's buffer queue is Phase 4, so nothing holds a frame back; a producer that gets NULL has to keep its frame itself.
+- **Test frame:** `emulator_publish_test_frame_ffi` publishes a diagnostic frame through the real handoff, with no guest program involved. `e2e/framebuffer.spec.ts` publishes five and checks the colours in a screenshot.
+- **Guest frames (v3.64):** `vi:` is the producer (§13). When it gets NULL the frame stays in the guest's buffer queue and is tried again at the next vsync.
 
 This blit-style handoff is the Phase 3 rendering path. From Phase 4 the GPU command ring (§13) carries real rendering; the framebuffer slots remain for the final present of software-composited surfaces.
 
@@ -906,6 +912,7 @@ Virtual time is one 64-bit cycle count. It backs `CNTVCT_EL0`, the `time:` servi
 - **Clock:** `cpu.h` gains `set_time_base`. Before each run the scheduler sets the state's clock to the round start plus what its core has run, or to the thread's own clock when that is later, so `CNTVCT_EL0` stays within a quantum across cores and never goes back for a thread, even when it changes core.
 - **Wakes:** deadlines are checked at round starts, so a wake is never early and at most one quantum late while cores are busy; idle skipping makes it exact when nothing else runs. A woken thread's SVC results are written by a wake handler (the threading SVCs install it).
 - **Host completions (v3.58):** an optional round handler runs just before deadlines are checked, at the start of a round and before a slice reports idle or skips idle time. `Emulator` installs the GPU completion ring's drain (§13). A completion therefore wakes its thread in the same round, wins over a timeout due at the same moment, and is never skipped past.
+- **Outside deadlines (v3.64):** an optional deadline handler, called with the round handler's userdata, names the next moment outside work is due. Idle skipping stops there and an idle report's timeout covers it, as for a thread's own deadline. `Emulator` installs `vi_next_deadline` (the next vsync, only while a frame is queued or the guest holds the vsync event), so an idle program without a display still reports that it is waiting for the host. Such deadlines can follow one another without waking a thread, so an idle slice also ends once its budget has passed.
 - **Process exit (v3.60):** `scheduler_exit_all` ends and unregisters every thread at once, in whatever state, without running the wake handler. It is safe inside the caller's own SVC: no core finds a thread once `run()` returns, and the slice stops with `SCHEDULER_STOP_ALL_EXITED`.
 - **Pacing:** the driver passes its host clock into `scheduler_run_slice`, so the core reads no clock. A slice is measured in virtual time (`slice_ms` of it); the driver adjusts `slice_ms` from measured wall time (Sched-2, §6 "As landed").
 - **Deviation from the sketch above:** threads are registered by pointer in a fixed table (`SCHEDULER_MAX_THREADS` = 128) and ordered within a priority by a sequence number, instead of intrusive run-queue links. With tens of threads a scan is cheap, and the order is deterministic by construction.
@@ -1588,7 +1595,12 @@ Games will not boot past the first frame without these, in order:
    - `/dev/nvhost-nvdec` and `/dev/nvhost-vic` (v3.62): one implementation for both. A submission completes at once and nothing is decoded (§13 "Video decode").
 
    *Deviations:* SYNCPT_WAIT and SYNCPT_WAITEX block on hardware; a handler may not (§7), so an unreached fence is an immediate Timeout, logged. Changing the kind of part of a mapping is NotSupported. Mapped memory is not marked DeviceShared. Default GPU address ranges are Voland's own, and the guest reads them through GET_VA_REGIONS. The two references disagree on ALLOC_AS_EX's field order, so whichever field holds a valid page size is taken. *Transfer memory:* Initialize checks only that the handle `nvInitialize` passes is open. It keeps no reference and never touches the memory, so closing the handle unlocks the range (§12 "Handle table"). Not yet tried with a real libnx program.
-7. **`vi:` + buffer queue (nvnflinger)** — the present path. Games render via nvdrv but *present* via the vi display service and `IHOSBinderDriver`: an Android-style BufferQueue spoken in parcels (dequeue/queue buffer, vsync event). Without this there are no pixels — it is a Phase 3/4 deliverable, omitted entirely from earlier revisions of this doc (§13)
+7. **`vi:` + buffer queue (nvnflinger)** — the present path. Games render via nvdrv but *present* via the vi display service and `IHOSBinderDriver`: an Android-style BufferQueue spoken in parcels (dequeue/queue buffer, vsync event). Without this there are no pixels (§13)
+
+   *As landed (v3.64).* `services/vi/`: `vi:u` with `IApplicationDisplayService` and `IHOSBinderDriver`, over up to four layers, each with its own buffer queue. `vi:s` and `vi:m` are for system programs and are not registered; libnx asks for them first and falls back to `vi:u`. One display, `Default`, 1280x720. Implemented: the display, its resolution and its vsync event; stray layers, which a program creates itself; managed layers, which the applet service will create through `vi_create_managed_layer`; the native-window parcel; and the transactions libnx sends (connect, disconnect, set a preallocated buffer, dequeue, request, queue, cancel, query). A buffer in a slot holds a reference on its nvmap object. How a frame gets from there to the screen is in §13. Deviations:
+   - A `DequeueBuffer` that may wait, with no buffer free, answers `WOULD_BLOCK` at once, because an IPC reply cannot be deferred yet. libnx waits on the queue's event first, which is signaled exactly while a dequeue would succeed, so its thread sleeps in the scheduler. The first refused one on a layer is logged.
+   - `SetLayerScalingMode` is accepted and ignored: a frame is always scaled to fit. `AdjustRefcount` checks the binder id only. `OpenLayer` does not check the applet resource user id, since there is one process.
+   - `SetPreallocatedBuffer` and `CancelBuffer` have empty replies, so a refused one is only logged.
 8. **`appletOE` / `appletAE`** — lifecycle
 9. **`hid:`** — shared-memory writer + npad activation (see "hid: is a shared-memory service" above)
 10. **`audio:`** — IAudioDevice, IAudioRenderer
@@ -1633,6 +1645,12 @@ Command records reference guest memory (vertex/index/uniform data, textures) by 
 *As landed (v3.58).* `core/gpu/completion.{h,c}`: a 64-byte header (write index, read index) and 4096 records of 8 bytes. A record means "this syncpoint has reached at least `value`", so a producer facing a full ring can merge records. `syncpoint.{h,c}` holds 192 syncpoints, each with a completed and a submitted count that never go back, even when a syncpoint changes owner. The scheduler's round handler (§7) drains the ring, advances the counts and signals the nvhost-ctrl event slots they reach. A guest wait never blocks in the driver: WAIT_EVENT and WAIT_EVENT_EX arm a slot and answer Timeout, and the thread sleeps on the slot's kernel event. Until the GPU command ring lands, the CPU worker is the ring's producer too: `nvhost-gpu` pushes each submission's completion as it is submitted. Pushbuffers are not read, so semaphores that commands would write stay unwritten and only the channel's own syncpoint advances. A full ring is reported as Busy, which clients retry.
 
 **The present path is vi:, not raw framebuffers.** `vi:` + the buffer-queue service (`IHOSBinderDriver`, Android BufferQueue semantics over parcels) is how a game's completed frame reaches the display: the game dequeues a buffer, renders into it via nvdrv, queues it back. Voland's buffer-queue implementation feeds queued buffers into the §6 framebuffer-slot handoff (or, past Phase 4, directly into the GPU Worker's composition). The §6 slots are the *transport*; vi/BufferQueue is the *contract* games program against.
+
+*As landed (v3.64).* `core/hle/services/vi/{vi,buffer_queue,parcel,present}.{h,c}` and `core/gpu/block_linear.{h,c}`.
+- **Vsync** is every 17,000,000 cycles of virtual time (60 Hz) on a fixed grid from 0, run from the scheduler's round handler after GPU completions are drained. It signals the vsync event, then each layer takes its oldest queued frame if the last one has been up for its swap interval and the new one's fences are reached. A frame with swap interval 0 replaces the unseen ones in front of it. After an idle spell one vsync runs, and the count catches up.
+- **The visible layer** is the newest one that has queued a frame. Others take their frames on time without showing them. There is no composition.
+- **Copying.** `present_buffer()` reads the surface through the softmmu, one 64-byte by 8-row tile at a time, untiles block-linear ones, applies crop and flips, and writes RGBA8 into the §6 slot. RGBA8888, RGBX8888, BGRA8888, RGB565 and RGBA4444 are supported, pitch or block-linear, up to 1920x1080. A 90-degree rotation is logged and ignored. A frame that cannot be shown (another format, outside its nvmap object, unmapped) is dropped with a log line and its buffer is freed.
+- **This is a CPU copy.** It is right for programs that draw in software. Once the GPU worker renders (Phase 4), frames it drew should be presented there without returning to guest memory.
 
 ### Video decode: NVDEC/VIC
 
@@ -2246,7 +2264,7 @@ The desktop core ships first as a CLI with **zero Qt dependency** — because th
 *As landed (v3.59), the headless runner.* `platform/cli/`: a `voland_cli` library, so tests drive whole commands in process, and a `voland-cli` program. `cli.h` has the report line and exit codes, `options.h` the options.
 
 - **`run <file>`** loads a decrypted NCA or an NRO and calls `emulator_run_slice` one quantum at a time in deterministic mode, until the frame goal, the program's end, a stop, a deadlock or the virtual time limit (`runner.h`). The same file and options give the same result on every host.
-- **`test-frame`** publishes the core's diagnostic frame (§6) and takes it down the same path. No guest can show a frame before `vi:` (Phase 4), so until then this command covers the picture path, and `run --frames` has only synthesized programs in its tests.
+- **`test-frame`** publishes the core's diagnostic frame (§6) and takes it down the same path. `run --frames` has only synthesized programs in its tests; since v3.64 one of them shows its frame the way homebrew does, through `sm:`, `nvdrv` and `vi:` (`tests/frame_program.h`).
 - **Hash:** SHA-256 over the frame as a binary PPM, alpha left out. `--dump-frame` writes those exact bytes, so `sha256sum` on the dump gives the reported hash.
 - **`--renderer webgpu`** draws the frame into a texture and reads it back (`offscreen.h`). The colours must equal the published frame's exactly, on every adapter. This blit belongs to the CLI and is not the start of the Tier 1 renderer, which waits for the Phase 3 renderer spike (§13); that renderer replaces it in Phase 4.
 - **Dawn** is one release of `github.com/google/dawn`, pinned by tag, commit and SHA-256 in `platform/cli/Dawn.cmake`, used unmodified and downloaded only by the `native-cli` preset (§24). The code uses the standard `webgpu.h` and waits only with `wgpuInstanceProcessEvents`, to keep wgpu-native viable; it has not been built against wgpu-native.
@@ -2771,16 +2789,16 @@ Build-verified: both the `native-noop` and `web` presets configure, compile, and
 - [x] Minimal nvdrv stub (nvmap + channel submit) + **syncpoint skeleton over the GPU completion ring**. *v3.58: `core/hle/services/nvdrv/` (§12 item 6, as landed) and `core/gpu/completion.{h,c}` (§13, as landed), with the address-space and GPU-property nodes that libnx opens on the way to a channel. Nothing is drawn, and no real libnx program has been tried against it.*
 - [x] NVDEC/VIC **syncpoint-signalling stub** (cutscene titles deadlock without it, §13). *v3.62: `nvhost_host1x.{h,c}` (§13, as landed). Submissions complete; black output moved to Phase 4. Not tried with a real program.*
 - [x] Framebuffer-blit path: double-buffered slots + publish counters (§6). *v3.56: `core/gpu/framebuffer.{h,c}` and `bindings/framebuffer.ts` (§6 "As landed").*
-- [x] WebGPU renderer (texture upload + fullscreen quad), `Atomics.waitAsync` consumer. *v3.56: `src/presenter.ts` and `src/blit-renderer.ts` in the GPU worker. It shows the core's diagnostic frame; guest frames need `vi:` (Phase 4).*
+- [x] WebGPU renderer (texture upload + fullscreen quad), `Atomics.waitAsync` consumer. *v3.56: `src/presenter.ts` and `src/blit-renderer.ts` in the GPU worker. It shows the core's diagnostic frame, and guest frames since v3.64.*
 - [x] Renderer spike against §13's three gates (pointers above 2 GiB, per-call marshalling, two modules in one memory). *v3.61: go, checked in Chromium, Firefox and WebKit. Firefox needs one binding replaced and makes state filtering a requirement. The renderer is a separate module in a fixed range below the core (§13, spike result).*
-- [x] **voland-cli headless runner** (Dawn offscreen, golden-image hashing) — the native test harness (§17). *v3.59: `platform/cli/` (§17, as landed). Its golden image is the core's diagnostic frame; guest frames need `vi:` (Phase 4).*
+- [x] **voland-cli headless runner** (Dawn offscreen, golden-image hashing) — the native test harness (§17). *v3.59: `platform/cli/` (§17, as landed). Its golden image is the core's diagnostic frame.*
 
 ### Phase 4 — First Boot
 
 - [ ] **GPU command ring** (§13): versioned records, CPU-side decode, GPU-side drain
 - [ ] Minimal shader path (stall-on-compile, no cache yet)
 - [ ] Black output from the NVDEC/VIC stub: read the command buffers far enough to find the output surface (§13; zeroed NV12 shows as green)
-- [ ] **vi: + buffer queue (nvnflinger)** — the present contract; without it Phase 4 has no screen
+- [x] **vi: + buffer queue (nvnflinger)** — the present contract; without it Phase 4 has no screen. *v3.64: §12 item 7 and §13, as landed. Frames are copied by the CPU; composition of several layers is not done.*
 - [ ] fsp-srv (RomFS on decrypted input), hid: **shared-memory writer (N independent npads + style bits — enables same-console multiplayer, §20)**, applet, time (virtual-time-backed)
 - [ ] Audio ring + AudioWorkletProcessor output (§14)
 - [ ] Cycles-per-instruction ratio, measured on the first titles that boot (§7)
@@ -2914,9 +2932,16 @@ The format of this register is "what could go wrong," not "what will go wrong." 
 
 ---
 
-*Document version: 3.63.0*
+*Document version: 3.64.0*
 *Last updated: December 2026*
 *Maintained by: proxy-alt and Null6598*
+
+### Changelog v3.63 → v3.64 (summary)
+
+- **§25 Phase 4 "vi: + buffer queue"; the box is ticked.** A program that draws in software can put its picture on the screen. Details and deviations in §12 item 7 and §13, as landed.
+  - **Headers:** new `gpu/block_linear.h` and `hle/services/vi/{vi,buffer_queue,parcel,present}.h`. `scheduler.h` gains the deadline handler (§7). `emulator.h` holds the `vi:` state.
+  - **§6:** the guest's buffer queue now holds frames back when both slots are taken.
+  - **Tests:** `block_linear_test`, `parcel_test`, `buffer_queue_test`, `vi_test` (SVC path, every pixel compared); additions to `scheduler_test`; `cli_test` runs a program through the interpreter that shows a frame. The libnx-side message code of `nvdrv_test` moved to `tests/libnx_client.h`.
 
 ### Changelog v3.62 → v3.63 (summary)
 
