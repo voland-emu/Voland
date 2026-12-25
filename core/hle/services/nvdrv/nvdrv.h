@@ -12,9 +12,10 @@
  *   /dev/nvhost-ctrl-gpu  nvhost_ctrl_gpu.h  GPU properties
  *   /dev/nvhost-as-gpu    nvhost_as_gpu.h    GPU address spaces
  *   /dev/nvhost-gpu       nvhost_gpu.h       channels and submission (stub)
+ *   /dev/nvhost-nvdec     nvhost_host1x.h    video decoder (stub)
+ *   /dev/nvhost-vic       nvhost_host1x.h    video image compositor (stub)
  *
- * Any other path is NV_ERROR_DEVICE_NOT_FOUND, logged. /dev/nvhost-nvdec
- * and /dev/nvhost-vic are the next section 25 item.
+ * Any other path is NV_ERROR_DEVICE_NOT_FOUND, logged.
  *
  * Registered as nvdrv, nvdrv:a, nvdrv:s and nvdrv:t, one interface and one
  * state. Which nodes each may open on Horizon is not enforced.
@@ -48,6 +49,7 @@
 #include "hle/services/nvdrv/nvhost_ctrl.h"
 #include "hle/services/nvdrv/nvhost_ctrl_gpu.h"
 #include "hle/services/nvdrv/nvhost_gpu.h"
+#include "hle/services/nvdrv/nvhost_host1x.h"
 #include "hle/services/nvdrv/nvmap.h"
 #include "hle/services/nvdrv/syncpoint.h"
 #include "hle/services/sm/sm.h"
@@ -87,6 +89,7 @@ struct Nvdrv_Context {
   Nvhost_Ctrl ctrl;
   Nvhost_As_Table address_spaces;
   Nvhost_Channel_Table channels;
+  Nvhost_Host1x host1x;
   /* The argument of the ioctl being handled; 16 KiB is too much stack. One
    * is enough: a handler never yields. */
   uint64_t argument[NV_IOCTL_MAX_ARGUMENT_BYTES / sizeof(uint64_t)];

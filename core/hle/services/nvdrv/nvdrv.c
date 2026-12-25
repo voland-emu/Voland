@@ -9,7 +9,8 @@
 
 static const Nv_Device *const k_devices[] = {
     &nvmap_device,         &nvhost_ctrl_device, &nvhost_ctrl_gpu_device,
-    &nvhost_as_gpu_device, &nvhost_gpu_device,
+    &nvhost_as_gpu_device, &nvhost_gpu_device,  &nvhost_nvdec_device,
+    &nvhost_vic_device,
 };
 
 static const char k_service_names[][SM_SERVICE_NAME_BYTES] = {"nvdrv", "nvdrv:a", "nvdrv:s",

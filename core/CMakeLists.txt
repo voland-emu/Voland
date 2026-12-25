@@ -39,6 +39,7 @@ set(SWITCH_CORE_SOURCES
   hle/services/nvdrv/nvhost_ctrl_gpu.c
   hle/services/nvdrv/nvhost_as_gpu.c
   hle/services/nvdrv/nvhost_gpu.c
+  hle/services/nvdrv/nvhost_host1x.c
   hle/loader/byte_source.c
   hle/loader/nca_parse.c
   hle/loader/exefs.c
@@ -107,6 +108,7 @@ set(SWITCH_CORE_PUBLIC_HEADERS
   hle/services/nvdrv/nvhost_ctrl_gpu.h
   hle/services/nvdrv/nvhost_as_gpu.h
   hle/services/nvdrv/nvhost_gpu.h
+  hle/services/nvdrv/nvhost_host1x.h
   hle/loader/byte_source.h
   hle/loader/nca_parse.h
   hle/loader/exefs.h

@@ -84,7 +84,7 @@ static Nv_Error submit(Nvdrv_Context *nvdrv, uint32_t instance, Nv_Ioctl *ioctl,
   const uint64_t increments = (counts ? (uint64_t)args.fence.value : 0u) +
                               ((args.flags & NVHOST_GPU_SUBMIT_FENCE_GET) ? 1u : 0u);
   if (increments > MAX_INCREMENTS) return NV_ERROR_BAD_PARAMETER;
-  if (increments > 0 && !completion_has_space()) return NV_ERROR_BUSY;
+  if (increments > 0 && !completion_has_space(1)) return NV_ERROR_BUSY;
 
   const uint32_t id = channel->syncpoint_id;
   const uint32_t threshold = syncpoint_reserve(&nvdrv->syncpoints, id, (uint32_t)increments);

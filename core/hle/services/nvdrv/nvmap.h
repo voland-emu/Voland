@@ -8,8 +8,9 @@
  * later vi:, refers to the object by handle.
  *
  * Objects are reference counted: one for CREATE, one per FROM_ID, one per
- * GPU mapping (nvhost_as_gpu.h). FREE drops one. The memory stays the
- * guest's throughout.
+ * GPU mapping (nvhost_as_gpu.h), one while it has a device address
+ * (nvhost_host1x.h). FREE drops one. The memory stays the guest's
+ * throughout.
  *
  * On Horizon an id is global and a handle is per process. Voland has one
  * process, so they are the same number.
