@@ -131,6 +131,11 @@ typedef void (*Scheduler_Wake_Handler)(struct Scheduler *sched, Guest_Thread *th
  * run more than once per round; no thread is current. */
 typedef void (*Scheduler_Round_Handler)(struct Scheduler *sched, void *userdata);
 
+/* When the round handler next has something due, in virtual time, or
+ * SCHEDULER_NO_DEADLINE (vsync, DESIGN.md §13). Idle skipping stops there as
+ * at a thread's deadline, and an idle slice's timeout covers it. */
+typedef uint64_t (*Scheduler_Deadline_Handler)(const struct Scheduler *sched, void *userdata);
+
 typedef struct Scheduler_Config {
   const CPU_Backend *backend;
   uint64_t core_mask;            /* usable cores, bit n = core n (npdm min..max core) */
@@ -138,7 +143,8 @@ typedef struct Scheduler_Config {
   Scheduler_Wake_Handler wake_handler; /* optional */
   void *wake_userdata;
   Scheduler_Round_Handler round_handler; /* optional */
-  void *round_userdata;
+  void *round_userdata; /* both this handler's and deadline_handler's */
+  Scheduler_Deadline_Handler deadline_handler; /* optional */
 } Scheduler_Config;
 
 typedef struct Scheduler {

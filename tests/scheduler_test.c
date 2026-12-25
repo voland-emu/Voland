@@ -242,6 +242,7 @@ static void on_wake(Scheduler *sched, Guest_Thread *thread, void *userdata) {
 static Scheduler g_s;
 static Guest_Thread g_t[8];
 static Scheduler_Round_Handler g_round_handler; /* what setup() configures */
+static Scheduler_Deadline_Handler g_deadline_handler;
 
 static void setup(uint64_t core_mask, bool deterministic) {
   g_trace_count = 0;
@@ -253,7 +254,8 @@ static void setup(uint64_t core_mask, bool deterministic) {
     if (g_t[i].cpu_state) fake_destroy(g_t[i].cpu_state);
   }
   memset(g_t, 0, sizeof(g_t));
-  const Scheduler_Config config = {&FAKE, core_mask, deterministic, on_wake, NULL, g_round_handler, NULL};
+  const Scheduler_Config config = {&FAKE, core_mask, deterministic, on_wake, NULL, g_round_handler, NULL,
+                                   g_deadline_handler};
   CHECK_OK(scheduler_init(&g_s, &config));
   g_sched = &g_s;
 }
@@ -719,12 +721,67 @@ static void test_round_handler(void) {
   g_round_handler = NULL;
 }
 
+static uint64_t g_deadline; /* the outside deadline, moved on once passed */
+static uint64_t g_deadline_period;
+static uint64_t next_outside_deadline(const Scheduler *sched, void *userdata) {
+  CHECK(userdata == NULL);
+  while (g_deadline_period && g_deadline <= sched->vt) g_deadline += g_deadline_period;
+  return g_deadline;
+}
+
+static void test_deadline_handler(void) {
+  const Step waiter[] = {{STEP_SVC, SVC_WAIT_O0_2MS}, {STEP_LOOP, 0}};
+  const Step forever[] = {{STEP_SVC, SVC_WAIT_BOTH}, {STEP_LOOP, 0}};
+  g_round_handler = signal_when_due;
+  g_deadline_handler = next_outside_deadline;
+  g_deadline_period = 0;
+
+  /* A thread with no timeout is woken by outside work, at its own time. */
+  setup(0x1, true);
+  g_signal_vt = g_deadline = 5 * Q + 7;
+  spawn(1, 44, 0, 0x1, forever, 2);
+  CHECK(scheduler_run_slice(&g_s, 20, 0).kind == SCHEDULER_SLICE_RUNNING);
+  CHECK(g_t[1].wait_status == THREAD_WAIT_SIGNALED && g_s.vt % Q == 7);
+
+  /* The thread's own deadline comes first. */
+  setup(0x1, true);
+  g_signal_vt = g_deadline = 50 * Q;
+  spawn(1, 44, 0, 0x1, waiter, 2);
+  CHECK(scheduler_run_slice(&g_s, 4, 0).kind == SCHEDULER_SLICE_RUNNING);
+  CHECK(g_t[1].wait_status == THREAD_WAIT_TIMED_OUT);
+
+  /* No outside deadline: idle until the host wakes it. */
+  setup(0x1, true);
+  g_signal_vt = g_deadline = UINT64_MAX;
+  spawn(1, 44, 0, 0x1, forever, 2);
+  const Scheduler_Slice idle = scheduler_run_slice(&g_s, 4, 0);
+  CHECK(idle.kind == SCHEDULER_SLICE_IDLE && idle.timeout_ms == SCHEDULER_SLICE_WAIT_FOREVER);
+
+  /* Paced: the idle slice's timeout reaches to it. */
+  setup(0x1, false);
+  g_deadline = 200 * Q;
+  spawn(1, 44, 0, 0x1, forever, 2);
+  const Scheduler_Slice paced = scheduler_run_slice(&g_s, 4, 0);
+  CHECK(paced.kind == SCHEDULER_SLICE_IDLE);
+  CHECK(paced.timeout_ms >= 183 && paced.timeout_ms <= 184); /* 200 less the 16.7 ms lead */
+
+  /* Deadlines that wake nobody, one after another: the slice still ends. */
+  setup(0x1, true);
+  g_deadline = g_deadline_period = 3 * Q;
+  spawn(1, 44, 0, 0x1, forever, 2);
+  CHECK(scheduler_run_slice(&g_s, 10, 0).kind == SCHEDULER_SLICE_RUNNING);
+  CHECK(g_s.vt >= 10 * Q && g_s.vt <= 14 * Q);
+
+  g_round_handler = NULL;
+  g_deadline_handler = NULL;
+}
+
 static void test_validation(void) {
   setup(CORES_0_2, true);
   Scheduler other;
-  const Scheduler_Config bad = {&FAKE, 0x10, true, NULL, NULL, NULL, NULL};
+  const Scheduler_Config bad = {&FAKE, 0x10, true, NULL, NULL, NULL, NULL, NULL};
   CHECK_CODE(scheduler_init(&other, &bad), RESULT_INVALID_ARGUMENT);
-  const Scheduler_Config no_backend = {NULL, 0x1, true, NULL, NULL, NULL, NULL};
+  const Scheduler_Config no_backend = {NULL, 0x1, true, NULL, NULL, NULL, NULL, NULL};
   CHECK_CODE(scheduler_init(&other, &no_backend), RESULT_INVALID_ARGUMENT);
 
   Guest_Thread *t = spawn(1, 44, 0, 0xF, LOOP, 1);
@@ -860,7 +917,7 @@ static void test_real_threads(void) {
 
   /* §7's case: the higher-priority spinner on core 0 must not starve the
    * setter on core 1. */
-  const Scheduler_Config config = {cpu, CORES_0_2, true, NULL, NULL, NULL, NULL};
+  const Scheduler_Config config = {cpu, CORES_0_2, true, NULL, NULL, NULL, NULL, NULL};
   CHECK_OK(scheduler_init(&g_s, &config));
   g_done_threads = 0;
   real_thread(1, CODE_GVA, 44, 0, 0x1, DATA_GVA + FLAG_OFFSET);
@@ -935,6 +992,7 @@ int main(void) {
   test_carry_and_clock();
   test_determinism();
   test_round_handler();
+  test_deadline_handler();
   test_validation();
   test_exit_all();
   setup(0x1, true);

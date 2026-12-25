@@ -166,6 +166,18 @@ add_executable(nvdrv_test nvdrv_test.c)
 target_link_libraries(nvdrv_test PRIVATE switch_core loader_fixtures)
 add_test(NAME nvdrv_test COMMAND nvdrv_test)
 
+# vi: and the buffer queue (§12 item 7, §13): three pure unit tests, then
+# the SVC-path test with libnx-shaped messages.
+foreach(vi_unit_test block_linear_test parcel_test buffer_queue_test)
+  add_executable(${vi_unit_test} ${vi_unit_test}.c)
+  target_link_libraries(${vi_unit_test} PRIVATE switch_core)
+  add_test(NAME ${vi_unit_test} COMMAND ${vi_unit_test})
+endforeach()
+
+add_executable(vi_test vi_test.c)
+target_link_libraries(vi_test PRIVATE switch_core loader_fixtures)
+add_test(NAME vi_test COMMAND vi_test)
+
 # The thread SVCs and CloseHandle (svc_thread.h, v3.49), driven through
 # hle_on_svc like svc_ipc_test.
 add_executable(svc_thread_test svc_thread_test.c)

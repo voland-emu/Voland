@@ -22,6 +22,7 @@
 #include "hle/loader/byte_source.h"
 #include "hle/services/nvdrv/nvdrv.h"
 #include "hle/services/sm/sm.h"
+#include "hle/services/vi/vi.h"
 
 /* Scratch for one bootstrap: the ExeFS directory plus the largest
  * compressed NSO segment staged for LZ4. A shipping title's biggest
@@ -48,12 +49,14 @@ typedef struct Emulator
    * hle.sm_object is bound to this at emulator_create() time. */
   SM_Context sm;
 
-  /* nvdrv (nvdrv.h), registered with `sm`. Several hundred KiB, so it lives
-   * in an arena made at emulator_create() rather than in this struct, which
-   * callers put on the stack. Reset on unload; its completions are drained
-   * by the scheduler's round handler. */
+  /* nvdrv (nvdrv.h) and vi (vi.h), registered with `sm`. Several hundred
+   * KiB, so they live in an arena made at emulator_create() rather than in
+   * this struct, which callers put on the stack. Reset on unload; the
+   * scheduler's round handler drains nvdrv's completions, then runs vi's
+   * vsync. */
   Arena service_arena;
   Nvdrv_Context *nvdrv;
+  VI_Context *vi;
 
   /* Guest physical pages (§4) and the loaded process (§12). `process`
    * is valid only while `program_loaded` is true. */

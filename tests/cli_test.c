@@ -5,6 +5,7 @@
 
 #include "cli.h"
 #include "cli_programs.h"
+#include "frame_program.h"
 #include "cpu/cpu.h"
 #include "frame_image.h"
 #include "offscreen.h"
@@ -154,12 +155,46 @@ static void test_runs(void) {
   CHECK(strcmp(g_out, "outcome=time-limit frames=0 virtual_ms=25\n") == 0);
 }
 
+/* A program's own picture, by way of the kernel, sm:, nvdrv and vi:. */
+static void test_frame(void) {
+  Fixture_Buffer image;
+  build_frame_program(&image);
+  save(image.bytes, image.size);
+  fixture_buffer_free(&image);
+  CHECK(RUN("run", PROGRAM_PATH, "--frames", "1", "--dump-frame", DUMP_PATH) == CLI_EXIT_OK);
+  CHECK(reports("outcome=frame-goal frames=1 virtual_ms="));
+  char *hash = strstr(g_out, " hash=");
+  CHECK(hash != NULL);
+  char expected[65];
+  memcpy(expected, hash + 6, 64);
+  expected[64] = '\0';
+
+  FILE *dump = fopen(DUMP_PATH, "rb");
+  CHECK(dump != NULL);
+  static uint8_t ppm[13 + FRAME_PROGRAM_WIDTH * FRAME_PROGRAM_HEIGHT * 3 + 1];
+  CHECK(fread(ppm, 1, sizeof ppm, dump) == sizeof ppm - 1 && fclose(dump) == 0);
+  CHECK(remove(DUMP_PATH) == 0 && memcmp(ppm, "P6\n64 32\n255\n", 13) == 0);
+  for (uint32_t y = 0; y < FRAME_PROGRAM_HEIGHT; y++) {
+    for (uint32_t x = 0; x < FRAME_PROGRAM_WIDTH; x++) {
+      const uint8_t *pixel = ppm + 13 + (y * FRAME_PROGRAM_WIDTH + x) * 3;
+      CHECK(pixel[0] == 4 * x && pixel[1] == 8 * y && pixel[2] == 128);
+    }
+  }
+
+  /* The same picture at the same time in every run; it exits after it. */
+  CHECK(RUN("run", PROGRAM_PATH, "--expect-hash", expected) == CLI_EXIT_OK);
+  CHECK(reports("outcome=exited frames=1 virtual_ms="));
+  CHECK(RUN("run", PROGRAM_PATH, "--frames", "1", "--expect-hash", WRONG) == CLI_EXIT_HASH_MISMATCH);
+  CHECK(RUN("run", PROGRAM_PATH, "--frames", "2") == CLI_EXIT_GOAL_MISSED);
+}
+
 int main(void) {
   test_usage();
   test_test_frame();
   test_refused_files();
   if (strcmp(cpu_get_active_backend()->name, "interpreter") == 0) {
     test_runs();
+    test_frame();
   } else {
     printf("[" CHECK_NAME "] this backend does not execute; the runs are skipped\n");
   }

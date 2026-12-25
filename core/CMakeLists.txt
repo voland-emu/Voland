@@ -14,6 +14,7 @@ set(SWITCH_CORE_SOURCES
   cpu/a64/crypto_ext.c
   gpu/framebuffer.c
   gpu/completion.c
+  gpu/block_linear.c
   hle/hle.c
   hle/kernel/page_allocator.c
   hle/kernel/address_space.c
@@ -40,6 +41,10 @@ set(SWITCH_CORE_SOURCES
   hle/services/nvdrv/nvhost_as_gpu.c
   hle/services/nvdrv/nvhost_gpu.c
   hle/services/nvdrv/nvhost_host1x.c
+  hle/services/vi/vi.c
+  hle/services/vi/buffer_queue.c
+  hle/services/vi/parcel.c
+  hle/services/vi/present.c
   hle/loader/byte_source.c
   hle/loader/nca_parse.c
   hle/loader/exefs.c
@@ -88,6 +93,7 @@ set(SWITCH_CORE_PUBLIC_HEADERS
   common/virtual_time.h
   gpu/framebuffer.h
   gpu/completion.h
+  gpu/block_linear.h
   hle/hle.h
   hle/kernel/page_allocator.h
   hle/kernel/address_space.h
@@ -109,6 +115,10 @@ set(SWITCH_CORE_PUBLIC_HEADERS
   hle/services/nvdrv/nvhost_as_gpu.h
   hle/services/nvdrv/nvhost_gpu.h
   hle/services/nvdrv/nvhost_host1x.h
+  hle/services/vi/vi.h
+  hle/services/vi/buffer_queue.h
+  hle/services/vi/parcel.h
+  hle/services/vi/present.h
   hle/loader/byte_source.h
   hle/loader/nca_parse.h
   hle/loader/exefs.h

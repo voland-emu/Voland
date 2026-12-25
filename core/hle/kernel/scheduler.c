@@ -78,6 +78,10 @@ static uint64_t next_deadline(const Scheduler *sched) {
     const Guest_Thread *t = sched->threads[i];
     if (is_blocked(t) && t->wake_at_vt < earliest) earliest = t->wake_at_vt;
   }
+  if (sched->config.deadline_handler) {
+    const uint64_t outside = sched->config.deadline_handler(sched, sched->config.round_userdata);
+    if (outside < earliest) earliest = outside;
+  }
   return earliest;
 }
 
@@ -333,6 +337,11 @@ Scheduler_Slice scheduler_run_slice(Scheduler *sched, uint32_t slice_ms, uint64_
     wake_ready(sched);
     const uint64_t limit = paced ? pacing_limit(sched, host_now_ns) : UINT64_MAX;
     if (!any_runnable(sched)) {
+      /* Outside deadlines can follow one another with no thread to wake. */
+      if (sched->vt - start_vt >= budget) {
+        slice.kind = SCHEDULER_SLICE_RUNNING;
+        return slice;
+      }
       const uint64_t deadline = next_deadline(sched);
       if (deadline == SCHEDULER_NO_DEADLINE) return idle_slice(SCHEDULER_SLICE_WAIT_FOREVER);
       if (deadline > limit) return idle_slice(cycles_to_timeout_ms(deadline - limit));
