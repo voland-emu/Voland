@@ -49,8 +49,9 @@ async function setHidden(page: Page, hidden: boolean): Promise<void> {
 /* Lets any slice already in flight land before a reading is taken. */
 const SETTLE_MS = 300;
 const STILL_WINDOW_MS = 600;
-/* Virtual ms that prove the guest is advancing. */
-const ADVANCE_MS = 200;
+/* Virtual ms that prove the guest is advancing. Few, because the interpreter
+ * runs a busy loop far slower than real time, slower still on a CI runner. */
+const ADVANCE_MS = 50;
 
 /*
  * §25 Phase 2, "Guest scheduler" (§6 driver): a loaded program runs in
