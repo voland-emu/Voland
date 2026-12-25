@@ -9,18 +9,21 @@
 #include "hle/loader/nro.h"
 #include "hle/kernel/svc_sync.h"
 
-#include <stddef.h>
 #include <string.h>
 
-/* Room for each service's state, wherever the arena has to align it. */
-#define SERVICE_ARENA_BYTES                                                                \
-  (sizeof(Nvdrv_Context) + sizeof(VI_Context) + sizeof(APM_Context) + sizeof(Applet_Context) + \
-   sizeof(Time_Context) + SERVICE_CONTEXT_COUNT * _Alignof(max_align_t))
-#define SERVICE_CONTEXT_COUNT 5u
+/* The services' states in the order create_services allocates them: its size
+ * is what the arena needs, padding included. Never instantiated. */
+typedef struct Service_Contexts {
+  Nvdrv_Context nvdrv;
+  VI_Context vi;
+  APM_Context apm;
+  Applet_Context applet;
+  Time_Context time;
+} Service_Contexts;
 
 /* False if the arena could not be made. */
 static bool create_services(Emulator* out) {
-  if (!arena_create(&out->service_arena, SERVICE_ARENA_BYTES)) return false;
+  if (!arena_create(&out->service_arena, sizeof(Service_Contexts))) return false;
   out->nvdrv = ARENA_ALLOC(&out->service_arena, Nvdrv_Context);
   out->vi = ARENA_ALLOC(&out->service_arena, VI_Context);
   out->apm = ARENA_ALLOC(&out->service_arena, APM_Context);
