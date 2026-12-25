@@ -32,6 +32,7 @@
 #define PROCESS_CORE_MASK 0x7u /* cores 0..2 */
 
 /* SVC ids, libnx svc.s. */
+#define SVC_EXIT_PROCESS 0x07u
 #define SVC_CREATE_THREAD 0x08u
 #define SVC_START_THREAD 0x09u
 #define SVC_EXIT_THREAD 0x0Au
@@ -44,6 +45,7 @@
 #define SVC_CLOSE_HANDLE 0x16u
 #define SVC_CONNECT_TO_NAMED_PORT 0x1Fu
 #define SVC_GET_THREAD_ID 0x25u
+#define SVC_CREATE_EVENT 0x45u
 
 /* (description << 9) | 1, descriptions from libnx result.h. */
 #define EXPECT_INVALID_ADDRESS 0xCC01u     /* 102 */
@@ -411,6 +413,57 @@ static void test_exit_and_close(Test_Env *env) {
   reload(env);
 }
 
+/* --- ExitProcess --- */
+
+static void test_exit_process(Test_Env *env) {
+  Guest_Thread *main_thread = &env->emu.main_thread;
+  const uint32_t runnable = create_ok(env, 40, 0);
+  const uint32_t sleeping = create_ok(env, 40, 1);
+  const uint32_t created = create_ok(env, 40, 2);
+  CHECK(one_arg(env, SVC_START_THREAD, 0, runnable) == 0);
+  CHECK(one_arg(env, SVC_START_THREAD, 0, sleeping) == 0);
+  env->regs->x[0] = 1000000; /* 1 ms */
+  svc_as(env, thread_of(env, sleeping), 1, SVC_SLEEP_THREAD);
+  CHECK(thread_of(env, sleeping)->run_state == THREAD_SLEEPING);
+  const uint64_t name_gva = env->emu.process.main_thread_stack.base;
+  CHECK_OK(vmm_write_block(env->emu.vmm, name_gva, "sm:", 4));
+  CHECK(one_arg(env, SVC_CONNECT_TO_NAMED_PORT, 1, name_gva) == 0);
+  svc(env, SVC_CREATE_EVENT);
+  CHECK(env->regs->x[0] == 0);
+  const uint32_t handles_before = env->emu.hle.handles.count;
+
+  const uint32_t untouched = 0x5A5A5A5Au;
+  env->regs->x[0] = untouched;
+  svc_as(env, main_thread, 0, SVC_EXIT_PROCESS);
+  CHECK(env->regs->x[0] == untouched); /* it does not return: no Result */
+  CHECK(env->emu.scheduler.thread_count == 0);
+  const uint32_t handles[] = {PROCESS_MAIN_THREAD_HANDLE, runnable, sleeping, created};
+  for (uint32_t i = 0; i < 4; i++) {
+    const Guest_Thread *t = thread_of(env, handles[i]);
+    CHECK(t && t->run_state == THREAD_DEAD && t->exit_signal.signaled);
+  }
+
+  const uint64_t vt = env->emu.scheduler.vt;
+  const Scheduler_Slice slice = emulator_run_slice(&env->emu, 4, 0);
+  CHECK(slice.kind == SCHEDULER_SLICE_STOPPED);
+  CHECK(slice.stop_reason == SCHEDULER_STOP_ALL_EXITED && slice.stop_thread == NULL);
+  CHECK(env->emu.scheduler.vt == vt); /* the sleep's deadline is gone */
+
+  /* Handles and their objects stay until the program is unloaded. */
+  CHECK(env->emu.hle.handles.count == handles_before);
+  CHECK(threads_in_pool(env) == 4 && env->emu.hle.sessions.in_use[0]);
+  CHECK(env->emu.hle.events.slots[0].state == EVENT_SLOT_OPEN);
+  emulator_unload_program(&env->emu);
+  CHECK(threads_in_pool(env) == 0 && env->emu.hle.handles.count == 0);
+  CHECK(!env->emu.hle.sessions.in_use[0] && env->emu.pages.used_bytes == 0);
+  CHECK(env->emu.hle.events.slots[0].state == EVENT_SLOT_FREE);
+
+  CHECK_OK(emulator_load_program(&env->emu, env->nca, 0));
+  CHECK(main_thread->run_state == THREAD_RUNNABLE && !main_thread->exit_signal.signaled);
+  CHECK(emulator_run_slice(&env->emu, 1, 0).stop_reason != SCHEDULER_STOP_ALL_EXITED);
+  reload(env);
+}
+
 /* --- SleepThread --- */
 
 static void test_sleep(Test_Env *env) {
@@ -496,6 +549,7 @@ int main(void) {
   test_priority(env);
   test_core_mask(env);
   test_exit_and_close(env);
+  test_exit_process(env);
   test_sleep(env);
   test_limits(env);
   test_unload_resets_objects(env);

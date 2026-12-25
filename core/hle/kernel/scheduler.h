@@ -185,6 +185,13 @@ Error scheduler_start_thread(Scheduler *sched, Guest_Thread *thread);
 /* -> DEAD, and unregistered. Safe on the current thread from inside its
  * SVC: the core moves on when run() returns. */
 void scheduler_exit_thread(Scheduler *sched, Guest_Thread *thread);
+/* Every registered thread -> DEAD, and unregistered, whatever its state
+ * (CREATED, RUNNABLE, WAITING, SLEEPING). Nothing is woken: the wake
+ * handler does not run and no wait gets a result. Safe from inside the
+ * current thread's SVC: no core finds a thread to run once run() returns,
+ * and the next check in scheduler_run_slice stops with
+ * SCHEDULER_STOP_ALL_EXITED. */
+void scheduler_exit_all(Scheduler *sched);
 
 /* Runs one round (see the file comment). No-op once stopped. */
 void scheduler_tick(Scheduler *sched);

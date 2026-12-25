@@ -57,6 +57,8 @@ static const char *svc_name(uint32_t swi)
     return "UnmapMemory";
   case 0x06:
     return "QueryMemory";
+  case 0x07:
+    return "ExitProcess";
   case 0x08:
     return "CreateThread";
   case 0x09:
@@ -165,6 +167,9 @@ void hle_on_svc(CPU_State *cpu_state, uint32_t swi, void *userdata)
     break;
   case 0x06:
     hle_svc_query_memory(context, cpu_state);
+    break;
+  case 0x07:
+    hle_svc_exit_process(context, cpu_state);
     break;
   case 0x08:
     hle_svc_create_thread(context, cpu_state);

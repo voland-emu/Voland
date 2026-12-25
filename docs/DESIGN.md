@@ -905,6 +905,7 @@ Virtual time is one 64-bit cycle count. It backs `CNTVCT_EL0`, the `time:` servi
 - **Clock:** `cpu.h` gains `set_time_base`. Before each run the scheduler sets the state's clock to the round start plus what its core has run, or to the thread's own clock when that is later, so `CNTVCT_EL0` stays within a quantum across cores and never goes back for a thread, even when it changes core.
 - **Wakes:** deadlines are checked at round starts, so a wake is never early and at most one quantum late while cores are busy; idle skipping makes it exact when nothing else runs. A woken thread's SVC results are written by a wake handler (the threading SVCs install it).
 - **Host completions (v3.58):** an optional round handler runs just before deadlines are checked, at the start of a round and before a slice reports idle or skips idle time. `Emulator` installs the GPU completion ring's drain (§13). A completion therefore wakes its thread in the same round, wins over a timeout due at the same moment, and is never skipped past.
+- **Process exit (v3.60):** `scheduler_exit_all` ends and unregisters every thread at once, in whatever state, without running the wake handler. It is safe inside the caller's own SVC: no core finds a thread once `run()` returns, and the slice stops with `SCHEDULER_STOP_ALL_EXITED`.
 - **Pacing:** the driver passes its host clock into `scheduler_run_slice`, so the core reads no clock. A slice is measured in virtual time (`slice_ms` of it); the driver adjusts `slice_ms` from measured wall time (Sched-2, §6 "As landed").
 - **Deviation from the sketch above:** threads are registered by pointer in a fixed table (`SCHEDULER_MAX_THREADS` = 128) and ordered within a priority by a sequence number, instead of intrusive run-queue links. With tens of threads a scan is cheap, and the order is deterministic by construction.
 
@@ -1433,6 +1434,8 @@ Dozens of services × dozens of commands makes this the prime candidate for the 
 
 *As landed (v3.57), transfer memory.* CreateTransferMemory (0x15) is in `svc_memory.{h,c}`, whose header has the register ABI, the kernel's order of checks and which ranges qualify; `transfer_memory.{h,c}` is a fixed 32-slot pool in `HLE_Context.transfer_memory`, Horizon's limit for an application. The source range (heap, or a module's `.data`/`.bss`) takes the requested permission and is locked: SetHeapSize cannot shrink across it, MapMemory cannot use it as a source, and QueryMemory reports exactly that range with attribute bit 0 set. Closing the handle makes it RW again, and so does unloading the program, before the process is torn down. *Deviation:* Horizon keeps the range locked until the last reference goes, including one a service took over IPC; Voland's services hold none, so the range is free as soon as the guest closes its handle. Before a service reads or writes such memory, the object must count that service's reference. MapTransferMemory and UnmapTransferMemory (0x51/0x52) are the receiving process's half and stay unimplemented.
 
+*As landed (v3.60), ExitProcess.* ExitProcess (0x07) is in `svc_thread.{h,c}`. It takes no arguments and does not return. Every thread ends, including blocked and never-started ones: no blocked SVC completes, and no register, mutex word or condition-variable key is written. All threads are dead before their exit objects are signaled, so a thread joining another is not woken. The scheduler then stops with `SCHEDULER_STOP_ALL_EXITED` (§7), the same stop as when the last thread calls ExitThread. Handles, the objects they name and guest memory stay until `emulator_unload_program`, which releases them in the order it always has; no guest code is left to see the difference, and a host can still read the program's memory. libnx's exit path calls this SVC when it was entered with a NULL context pointer (X0), which is how Voland enters an NRO. *Not confirmed by libnx or switchbrew:* both say only that the process exits, so the teardown order is Voland's own.
+
 ### Process bootstrap — what "load a game" actually does
 
 1. Parse decrypted NCA → ExeFS. ExeFS contains **NSO** executables (`rtld`, `main`, `subsdk*`, `sdk`): per-segment **LZ4-compressed** .text/.rodata/.data plus bss. The loader tree gains `nso.{h,c}` and `nro.{h,c}` (NRO is the homebrew format — required for the Phase 2 goal, not optional). *NRO as landed (v3.46):* an NRO is one flat, uncompressed image whose file offsets are its memory offsets; there is no ExeFS, npdm or rtld, so `process_bootstrap_nro` maps it as the process's only module, enters at its first instruction, and synthesizes the process descriptor (39-bit space, 1 MiB main-thread stack, every SVC allowed). `emulator_load_program` recognises an NRO by its magic, so the web file picker needs no change. The main thread's entry state is a title's (X0 = 0, X1 = main thread handle); the hbloader environment block (argv, next-load path, service overrides) is not provided yet. LZ4 (single-file, BSD) joins the core dependency list; it is the only third-party code in `core/`.
@@ -1498,6 +1501,7 @@ void hle_on_svc(CPU_State* cpu_state, uint32_t swi, void* userdata) {
     case 0x05: hle_svc_unmap_memory(context, cpu_state);           break;
     case 0x06: hle_svc_query_memory(context, cpu_state);           break;
     // Threading
+    case 0x07: hle_svc_exit_process(context, cpu_state);           break;
     case 0x08: hle_svc_create_thread(context, cpu_state);          break;
     case 0x09: hle_svc_start_thread(context, cpu_state);           break;
     case 0x0A: hle_svc_exit_thread(context, cpu_state);            break;
@@ -2873,9 +2877,15 @@ The format of this register is "what could go wrong," not "what will go wrong." 
 
 ---
 
-*Document version: 3.59.0*
+*Document version: 3.60.0*
 *Last updated: December 2026*
 *Maintained by: proxy-alt and Null6598*
+
+### Changelog v3.59 → v3.60 (summary)
+
+- **§12: ExitProcess (0x07).** A libnx program that ends normally is now reported as ended (`SCHEDULER_STOP_ALL_EXITED`), which `voland-cli` needs to report an exit. Details in §12 "Handle table" and §7, as landed.
+  - **Headers:** `scheduler.h` gains `scheduler_exit_all`; `svc_thread.h` gains `hle_svc_exit_process`.
+  - **Tests:** additions to `scheduler_test`, `svc_thread_test`, `svc_sync_test` (SVC path), and `loader_smoke` (an NRO that exits with a spinning and a blocked thread, on the interpreter).
 
 ### Changelog v3.58 → v3.59 (summary)
 

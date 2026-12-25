@@ -30,6 +30,7 @@
 #define PRIORITY_HIGHEST 28u
 
 /* SVC ids, libnx svc.s. */
+#define SVC_EXIT_PROCESS 0x07u
 #define SVC_CREATE_THREAD 0x08u
 #define SVC_START_THREAD 0x09u
 #define SVC_EXIT_THREAD 0x0Au
@@ -601,6 +602,44 @@ static void test_never_started_wakes_waiters(Test_Env *env) {
   reload(env);
 }
 
+/* ExitProcess ends threads in every kind of wait without completing any:
+ * their registers, the mutex word and the condvar key stay as they were. */
+static void test_exit_process_ends_waits(Test_Env *env) {
+  enum { WAITS = 5 };
+  const uint64_t mutex = env->scratch;
+  const uint64_t key = env->scratch + 4;
+  Worker caller = spawn(env, 40);
+  Worker w[WAITS];
+  for (int i = 0; i < WAITS; i++) w[i] = spawn(env, 40);
+  const Event_Handles e = create_event(env);
+
+  (void)cv_wait_as(env, &w[0], mutex, key, NO_TIMEOUT);
+  (void)cv_wait_as(env, &w[1], mutex, key, ONE_MS);
+  write_word(env, mutex, caller.handle | WAITERS);
+  (void)lock_as(env, &w[2], caller.handle, mutex);
+  (void)wait_sync(env, w[3].thread, &e.readable, 1, ONE_MS);
+  /* Joins the caller, whose exit object ExitProcess signals. */
+  (void)wait_sync(env, w[4].thread, &caller.handle, 1, NO_TIMEOUT);
+  CPU_Register_File before[WAITS];
+  for (int i = 0; i < WAITS; i++) {
+    CHECK(w[i].thread->run_state == THREAD_WAITING);
+    before[i] = *regs(env, w[i].thread);
+  }
+
+  (void)svc_as(env, caller.thread, SVC_EXIT_PROCESS);
+  const Scheduler_Slice slice = emulator_run_slice(&env->emu, 4, 0);
+  CHECK(slice.kind == SCHEDULER_SLICE_STOPPED);
+  CHECK(slice.stop_reason == SCHEDULER_STOP_ALL_EXITED);
+  CHECK(caller.thread->run_state == THREAD_DEAD && caller.thread->exit_signal.signaled);
+  for (int i = 0; i < WAITS; i++) {
+    CHECK(w[i].thread->run_state == THREAD_DEAD);
+    const CPU_Register_File *after = regs(env, w[i].thread);
+    CHECK(memcmp(after->x, before[i].x, sizeof(after->x)) == 0 && after->pc == before[i].pc);
+  }
+  CHECK(read_word(env, mutex) == (caller.handle | WAITERS) && read_word(env, key) == 1);
+  reload(env);
+}
+
 int main(void) {
   Fixture_Buffer nca_image = build_program_nca();
   const Byte_Source nca = byte_source_from_memory(nca_image.bytes, nca_image.size);
@@ -618,6 +657,7 @@ int main(void) {
   test_mutex(env);
   test_condvar(env);
   test_never_started_wakes_waiters(env);
+  test_exit_process_ends_waits(env);
 
   emulator_destroy(&env->emu);
   fixture_buffer_free(&nca_image);

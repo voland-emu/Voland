@@ -582,6 +582,110 @@ static void test_sync_end_to_end(void) {
   fixture_buffer_free(&image);
 }
 
+/* ExitProcess end to end: main starts a spinner on core 1 and a thread that
+ * blocks for good on core 0, sleeps 1 ms so both run, then exits the
+ * process. The store after its svc and the one after the blocked thread's
+ * wait must never happen. Encodings from clang (arm64). */
+#define EXIT_LOG_SPINNER 0x00u /* u32 flags, each set to 1 */
+#define EXIT_LOG_BLOCKED 0x04u
+#define EXIT_LOG_BEFORE 0x08u
+#define EXIT_LOG_AFTER 0x0Cu
+#define EXIT_LOG_WOKEN 0x10u
+static const NRO_Insn k_exit_program[] = {
+    {0x000, 0x14000020u}, /* b 0x80 */
+    {0x080, 0x1000FC13u}, /* main: adr x19, 0x2000 */
+    {0x084, 0x10000341u}, /* adr x1, 0xec */
+    {0x088, 0xD2800002u}, /* mov x2, #0x0 */
+    {0x08C, 0x91040263u}, /* add x3, x19, #0x100 */
+    {0x090, 0x52800764u}, /* mov w4, #0x3b */
+    {0x094, 0x52800025u}, /* mov w5, #0x1 */
+    {0x098, 0xD4000101u}, /* svc #0x8 (CreateThread) */
+    {0x09C, 0x2A0103F5u}, /* mov w21, w1 */
+    {0x0A0, 0x100002E1u}, /* adr x1, 0xfc */
+    {0x0A4, 0xD2800002u}, /* mov x2, #0x0 */
+    {0x0A8, 0x91060263u}, /* add x3, x19, #0x180 */
+    {0x0AC, 0x52800644u}, /* mov w4, #0x32 */
+    {0x0B0, 0x52800005u}, /* mov w5, #0x0 */
+    {0x0B4, 0xD4000101u}, /* svc #0x8 (CreateThread) */
+    {0x0B8, 0x2A0103F6u}, /* mov w22, w1 */
+    {0x0BC, 0x2A1503E0u}, /* mov w0, w21 */
+    {0x0C0, 0xD4000121u}, /* svc #0x9 (StartThread) */
+    {0x0C4, 0x2A1603E0u}, /* mov w0, w22 */
+    {0x0C8, 0xD4000121u}, /* svc #0x9 (StartThread) */
+    {0x0CC, 0xD2884800u}, /* mov x0, #0x4240 */
+    {0x0D0, 0xF2A001E0u}, /* movk x0, #0xf, lsl #16 */
+    {0x0D4, 0xD4000161u}, /* svc #0xb (SleepThread) */
+    {0x0D8, 0x52800022u}, /* mov w2, #0x1 */
+    {0x0DC, 0xB9000A62u}, /* str w2, [x19, #0x8] */
+    {0x0E0, 0xD40000E1u}, /* svc #0x7 (ExitProcess) */
+    {0x0E4, 0xB9000E62u}, /* str w2, [x19, #0xc] */
+    {0x0E8, 0x14000000u}, /* b 0xe8 */
+    {0x0EC, 0x1000F8B3u}, /* spinner: adr x19, 0x2000 */
+    {0x0F0, 0x52800022u}, /* mov w2, #0x1 */
+    {0x0F4, 0xB9000262u}, /* str w2, [x19] */
+    {0x0F8, 0x14000000u}, /* b 0xf8 */
+    {0x0FC, 0x1000F833u}, /* blocked: adr x19, 0x2000 */
+    {0x100, 0x52800022u}, /* mov w2, #0x1 */
+    {0x104, 0xB9000662u}, /* str w2, [x19, #0x4] */
+    {0x108, 0xD2800001u}, /* mov x1, #0x0 */
+    {0x10C, 0x52800002u}, /* mov w2, #0x0 */
+    {0x110, 0x92800003u}, /* mov x3, #-0x1 */
+    {0x114, 0xD4000301u}, /* svc #0x18 (WaitSynchronization) */
+    {0x118, 0x52800022u}, /* mov w2, #0x1 */
+    {0x11C, 0xB9001262u}, /* str w2, [x19, #0x10] */
+    {0x120, 0x14000000u}, /* b 0x120 */
+};
+
+static void test_exit_process_end_to_end(void) {
+  static uint8_t text[0x1000];
+  memset(text, 0, sizeof(text));
+  for (size_t i = 0; i < sizeof(k_exit_program) / sizeof(k_exit_program[0]); i++) {
+    put_word(text + k_exit_program[i].offset, k_exit_program[i].word);
+  }
+  static const uint8_t rodata[8] = {0};
+  static const uint8_t data[16] = {0};
+  Fixture_NRO_Params p;
+  memset(&p, 0, sizeof(p));
+  p.text = text + FIXTURE_NRO_HEADER_SIZE;
+  p.text_size = sizeof(text) - FIXTURE_NRO_HEADER_SIZE;
+  p.rodata = rodata;
+  p.rodata_size = sizeof(rodata);
+  p.data = data;
+  p.data_size = sizeof(data);
+  p.bss_size = THREADS_BSS_BYTES;
+  Fixture_Buffer image;
+  fixture_build_nro(&p, &image);
+  const Byte_Source source = byte_source_from_memory(image.bytes, image.size);
+
+  Emulator emu;
+  CHECK_OK(emulator_create(&emu));
+  emu.deterministic_time = true;
+  /* Twice: a program that exited leaves nothing behind for the next. */
+  for (int load = 0; load < 2; load++) {
+    CHECK_OK(emulator_load_program(&emu, &source, 0));
+    Scheduler_Slice slice;
+    uint32_t slices = 0;
+    do {
+      slice = emulator_run_slice(&emu, 4, 0);
+      slices++;
+    } while (slice.kind != SCHEDULER_SLICE_STOPPED && slices < 16);
+    if (strcmp(emu.cpu_backend->name, "interpreter") == 0) {
+      CHECK(slice.kind == SCHEDULER_SLICE_STOPPED);
+      CHECK(slice.stop_reason == SCHEDULER_STOP_ALL_EXITED && slice.stop_thread == NULL);
+      const uint64_t log = ADDRESS_SPACE_39_START + THREADS_DATA_OFFSET;
+      CHECK(read_u32(&emu, log + EXIT_LOG_SPINNER) == 1);
+      CHECK(read_u32(&emu, log + EXIT_LOG_BLOCKED) == 1);
+      CHECK(read_u32(&emu, log + EXIT_LOG_BEFORE) == 1);
+      CHECK(read_u32(&emu, log + EXIT_LOG_AFTER) == 0);
+      CHECK(read_u32(&emu, log + EXIT_LOG_WOKEN) == 0);
+    }
+    emulator_unload_program(&emu);
+    CHECK(emu.pages.used_bytes == 0);
+  }
+  emulator_destroy(&emu);
+  fixture_buffer_free(&image);
+}
+
 int main(void) {
   /* Build main.npdm, wrap it and two NSO stand-ins in a PFS0, put a RomFS
    * beside it, and wrap both sections in an NCA. */
@@ -790,6 +894,7 @@ int main(void) {
   test_nro_end_to_end();
   test_threads_end_to_end();
   test_sync_end_to_end();
+  test_exit_process_end_to_end();
   printf("[loader_smoke] passed\n");
   return 0;
 }
