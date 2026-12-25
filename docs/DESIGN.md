@@ -1715,6 +1715,30 @@ Three gates before renderer C is written (Phase 3 spike; clean fallback = the TS
 
    Either way, the renderer's heap is a line in §4's host budget.
 
+*Spike result (v3.61): the shared C renderer goes ahead, as a separate module at a fixed address range below the core. Gates 1 and 3 pass in Chromium, Firefox and WebKit, gate 1 with one binding replaced; gate 2 passes on condition that the renderer filters redundant state, because of Firefox.* A throwaway C renderer ran in a GPU worker beside the real core in a CPU worker, in the one 65535-page shared memory. Built with Emscripten 6.0.9 and the `emdawnwebgpu` of Dawn v20261223.164059 (the release `platform/cli/Dawn.cmake` pins), on an Apple M5, in Playwright's Chromium 153, Firefox 155 and WebKit 26.6. Headless Firefox offered no adapter there ("disabled by blocklist"), so Firefox ran with a window.
+
+1. **Pointers above 2 GiB: pass, with one binding replaced.** `writeBuffer`, `writeTexture` and mapped ranges returned the right bytes from sources below, across and above 2 GiB and near the end of guest RAM; so did the core's test frame read from its slot, dynamic bind-group offsets, and error strings. It also passed with the renderer's own stack, heap and static data at 3.5 GiB.
+   - **`SetBindGroup` with dynamic offsets fails in Firefox as shipped.** On all three encoders `emdawnwebgpu` passes the whole `HEAPU32` plus an index, and Firefox rejects a view larger than 2 GB, wherever the pointer is. The renderer calls its own small `EM_JS` binding instead, which passes only the offsets (`HEAPU32.subarray`); with it, every check passes in all three browsers. A `--js-library` override did not replace the packaged function.
+   - `wgpuBufferGetMappedRange` copies through a block of the renderer's heap, so uploads use `writeBuffer` and `writeTexture` straight from guest RAM.
+2. **Marshalling: affordable with state filtering.** Median CPU time in the worker to encode and submit one frame, against a TypeScript drainer reading the same work as records (C / TS, ms, with the replaced binding). Firefox ran twice, and both results are shown where they differ:
+
+   | Frame | Chromium | WebKit | Firefox |
+   |---|---|---|---|
+   | 2,000 draws, 5 calls each | 0.48 / 0.26 | 0.84 / 0.52 | 2.4–3.6 / 0.9–1.6 |
+   | 2,000 draws, 2 calls each | 0.16 / 0.13 | 0.34 / 0.24 | 0.8–1.2 / 0.6–1.2 |
+   | 10,000 draws, 5 calls each | 2.2 / 1.3 | 4.1 / 2.1 | 16.2–16.5 / 6.1–6.8 |
+   | 10,000 draws, 2 calls each | 0.76 / 0.67 | 1.4 / 1.1 | 6.2–7.0 / 3.6 |
+   | 2,000 draws in one bundle (C only) | under 0.01 | under 0.01 | 0.14–0.16 |
+
+   At 10,000 draws of 5 calls the binding adds about 20 ns a call over TypeScript in Chromium, 40 ns in WebKit and 200 ns in Firefox, where that frame takes all of a 60 Hz frame's 16.7 ms. So these are requirements, not later optimizations: the renderer skips state that has not changed from its first version on (the 2-call rows), merges small uploads (2,000 of 256 B took 0.38 ms in Chromium and about 2 ms in Firefox; the same bytes in one call, 0.12 and 0.2 ms), and uses bundles for content that repeats. Firefox stays the engine to measure against. Not measured: slower machines, a real game's draw counts, and the browser's GPU process.
+3. **Two modules: a third way, simpler than both above.** Neither position-independent code nor a pthread is needed: `-sGLOBAL_BASE` places a normally linked module's static data, stack and heap at a fixed address. The renderer keeps the default base and the core's moves up to the end of the renderer's range (64 MiB in the spike). The core and its layout ran unchanged there, and a checksum of its static data, stack, early heap and every region after guest RAM was the same before and after the renderer ran and filled its heap.
+   - **The renderer's heap needs its own limit.** Emscripten's `sbrk` stops only at the end of the whole memory. Without a limit the renderer's heap grew into the core, which then crashed; the spike replaced `sbrk` with one that fails at the range's end. With both modules at the default base, the core's memory was overwritten on load.
+   - **Below the core, not above it.** A renderer at 3.5 GiB works too, but then the core's heap needs a limit as well, and every renderer pointer is above 2 GiB.
+   - The rule above holds as written: no WebGPU bindings in the core module.
+   - The binding has a C++ part, so the renderer links with `-sDEFAULT_TO_CXX=1`. Its own source stays C11.
+
+   Still open, for the renderer's header review: the size of its range, which comes out of §4's host budget. The core's build does not change before the renderer lands (Phase 4), and that change brings a test with data above 2 GiB in every CI browser that offers an adapter, dynamic offsets included.
+
 WebGPU-in-worker (transferred OffscreenCanvas, `getContext("webgpu")`, adapter/device, render pass inside a DedicatedWorker) is verified working on current Chromium, Firefox, and Safari 26; the Playwright matrix is meant to assert it per engine as a regression guard (since v3.56 `e2e/framebuffer.spec.ts` draws a frame wherever the engine offers an adapter, which in CI is Chromium with its software adapter; §16 browser table), since worker-context capabilities have shifted across Safari point releases before.
 
 Frame interpolation is removed (see §1.5): the premise that motion vectors could be harvested from the Maxwell engine was false.
@@ -2657,7 +2681,7 @@ if(EMSCRIPTEN)
 endif()
 ```
 
-`CMakeLists.txt` matches the block above since the §25 Phase 1 wasm32 task (v3.31): wasm32, `INITIAL_MEMORY=4294901760`, and no `PTHREAD_POOL_SIZE` (default 0), because the core creates no threads (§7); it returns as 1 only if §13 gate 3 runs the renderer as an Emscripten pthread. The memory size is stated in three places, `-sINITIAL_MEMORY`, `TOTAL_MEMORY_PAGES` (`platform/web/src/memory.ts`) and `LAYOUT_LINEAR_MEMORY_PAGES` (`layout.h`), and `platform/web/tests/unit/memory.test.ts` checks that they agree and that no `-m64` crept back. Raw i32 export results are signed in JS, so a pointer at or above 2 GiB comes back negative; the bindings normalise pointer returns with `>>> 0`.
+`CMakeLists.txt` matches the block above since the §25 Phase 1 wasm32 task (v3.31): wasm32, `INITIAL_MEMORY=4294901760`, and no `PTHREAD_POOL_SIZE` (default 0), because the core creates no threads (§7); it stays 0, because §13 gate 3 keeps the renderer a separate module (v3.61). When the renderer lands, the core gains a `-sGLOBAL_BASE` above the renderer's range. The memory size is stated in three places, `-sINITIAL_MEMORY`, `TOTAL_MEMORY_PAGES` (`platform/web/src/memory.ts`) and `LAYOUT_LINEAR_MEMORY_PAGES` (`layout.h`), and `platform/web/tests/unit/memory.test.ts` checks that they agree and that no `-m64` crept back. Raw i32 export results are signed in JS, so a pointer at or above 2 GiB comes back negative; the bindings normalise pointer returns with `>>> 0`.
 
 Flag spellings are pinned to what Emscripten 6.0.9 accepts without `-Wdeprecated`. The following are **deliberately absent** and must not be reintroduced:
 
@@ -2736,7 +2760,7 @@ Build-verified: both the `native-noop` and `web` presets configure, compile, and
 - [ ] NVDEC/VIC **syncpoint-signalling stub** (black frames that complete — cutscene titles deadlock without it, §13)
 - [x] Framebuffer-blit path: double-buffered slots + publish counters (§6). *v3.56: `core/gpu/framebuffer.{h,c}` and `bindings/framebuffer.ts` (§6 "As landed").*
 - [x] WebGPU renderer (texture upload + fullscreen quad), `Atomics.waitAsync` consumer. *v3.56: `src/presenter.ts` and `src/blit-renderer.ts` in the GPU worker. It shows the core's diagnostic frame; guest frames need `vi:` (Phase 4).*
-- [ ] Renderer spike against §13's three gates (pointers above 2 GiB, per-call marshalling, two modules in one memory)
+- [x] Renderer spike against §13's three gates (pointers above 2 GiB, per-call marshalling, two modules in one memory). *v3.61: go, checked in Chromium, Firefox and WebKit. Firefox needs one binding replaced and makes state filtering a requirement. The renderer is a separate module in a fixed range below the core (§13, spike result).*
 - [x] **voland-cli headless runner** (Dawn offscreen, golden-image hashing) — the native test harness (§17). *v3.59: `platform/cli/` (§17, as landed). Its golden image is the core's diagnostic frame; guest frames need `vi:` (Phase 4).*
 
 ### Phase 4 — First Boot
@@ -2877,9 +2901,14 @@ The format of this register is "what could go wrong," not "what will go wrong." 
 
 ---
 
-*Document version: 3.60.0*
+*Document version: 3.61.0*
 *Last updated: December 2026*
 *Maintained by: proxy-alt and Null6598*
+
+### Changelog v3.60 → v3.61 (summary)
+
+- **§25 Phase 3 "Renderer spike"; the box is ticked.** Results in §13 after the three gates, from Chromium, Firefox and WebKit. The shared C renderer goes ahead, as a separate module at a fixed address range below the core, and the TypeScript drainer stays only as the fallback. No code lands: the spike was throwaway.
+- **§24:** `PTHREAD_POOL_SIZE` stays 0; the core's `-sGLOBAL_BASE` moves when the renderer lands.
 
 ### Changelog v3.59 → v3.60 (summary)
 
