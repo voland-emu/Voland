@@ -2355,7 +2355,7 @@ then one touch block (v3.29):
 
 **Implementation notes (§25 Phase 1).** The touch block is 128 bytes: 8 header bytes plus 10 points of 12 bytes. The region is 640 bytes (8 x 64 + 128), the output region 256. `seqlock_write_begin` uses a sequentially consistent fence, not a release fence: a release fence lets the plain payload stores that follow move above the odd sequence store, and the two-thread stress test in `tests/input_region_test.c` exists to catch exactly that. A reader that stays torn after `SEQLOCK_MAX_READ_RETRIES` (8) reports "not consistent" and the caller keeps its last snapshot. The C reader clamps a touch count above 10, so a hostile writer cannot steer a read outside the block.
 
-**Values (v3.66).** Buttons are numbered as `hid:` numbers them, by the Switch's own labels: A, B, X, Y, left and right stick press, L, R, ZL, ZR, Plus, Minus, Left, Up, Right, Down, from bit 0. The writer has already swapped the face buttons of other pads. Axes 0 to 3 are left x, left y, right x and right y, with up and right positive and full scale 32767. The style is what the player wants to be: 0 automatic, 1 Pro Controller, 2 handheld, 3 a pair of Joy-Con, 4 left, 5 right. `input_region.h` and `bindings/input_region.ts` hold the same numbers, each checked against literals. The web page does not write the region yet.
+**Values (v3.66).** Buttons are numbered as `hid:` numbers them, by the Switch's own labels: A, B, X, Y, left and right stick press, L, R, ZL, ZR, Plus, Minus, Left, Up, Right, Down, from bit 0. The writer has already swapped the face buttons of other pads. Axes 0 to 3 are left x, left y, right x and right y, with up and right positive and full scale 32767. The style is what the player wants to be: 0 automatic, 1 Pro Controller, 2 handheld, 3 a pair of Joy-Con, 4 left, 5 right. `input_region.h` and `bindings/input_region.ts` hold the same numbers, each checked against literals. The web page writes it as "Controller mapping" below says.
 
 - **Main thread (writer), each rAF:** bump sequence to odd → write payload → bump to even (release ordering).
 - **CPU Worker `hid:` service (reader), at guest HID poll rate:** read sequence (acquire); if odd, or changed across the payload read, retry. No torn reads, no waiting, no allocation.
@@ -2399,27 +2399,15 @@ flowchart LR
 
 ### Controller mapping
 
-Switch A/B and X/Y are swapped relative to the Standard Gamepad (Xbox) layout:
+Switch A/B and X/Y are swapped relative to the Standard Gamepad (Xbox) layout, so buttons are matched by position, not by label: a pad's bottom face button is the Switch's B.
 
-```typescript
-const STANDARD_MAPPING: ControllerProfile = {
-  name: "Standard",
-  buttonMap: [
-    1, 0,   // A↔B
-    3, 2,   // X↔Y
-    4, 5, 6, 7,      // L R ZL ZR
-    8, 9, 10, 11,    // Minus Plus LStick RStick
-    12, 13, 14, 15,  // D-pad
-    16,              // Home
-  ],
-};
+*As landed (v3.68).* `src/input.ts` has the mapping (pure functions) and `src/input-capture.ts` the loop. Each rAF the main thread reads the gamepads and the held keys, and writes the slots whose state changed.
 
-// Pro Controller via WebHID: 1:1, no remap
-const PRO_CONTROLLER_HID: ControllerProfile = {
-  name: "Switch Pro Controller", vendorId: 0x057E, productId: 0x2009,
-  buttonMap: Array.from({ length: 32 }, (_, i) => i),
-};
-```
+- **Gamepads:** only those with the browser's `standard` mapping, which is itself positional, so a Pro Controller needs no table of its own. Others are ignored with a line in the log, since their button order is unknown. The guide button is not passed on. Sticks get a radial dead zone of 0.1 and are held to the rim.
+- **Slots:** a new gamepad takes the first free slot and keeps it until it is disconnected. The style is automatic.
+- **Keyboard:** always player 1, together with the first gamepad, so a program has a controller from the start. Keys are physical (`KeyboardEvent.code`): left stick WASD, right stick TFGH, D-pad arrows, A B X Y on L K I J, L and R on Q and O, ZL and ZR on E and U, Plus on Enter, Minus on Backspace, stick presses on X and M. The shell lists them.
+- **When keys are taken:** only while a program runs, not from a form control, and not together with Ctrl, Alt or Meta. Held keys are let go when the page loses focus or is hidden.
+- **Not done:** remapping, touch, motion, WebHID, and driving rumble from the output region.
 
 WebHID Joy-Con access (filters for 0x057E/0x2006–0x2009) and HD Rumble report forwarding as in v2 — progressive enhancement, Chrome-only, skipped silently elsewhere.
 
@@ -2995,6 +2983,11 @@ The format of this register is "what could go wrong," not "what will go wrong." 
 - **§13: the GPU command ring, address translation, pushbuffer parser and macro processor.** Tested apart; no program's work reaches them yet, so the §25 box stays open. Two deviations, both in §13: the GPU's mappings are a sorted list instead of page tables, and the command ring does not use `common/ring_buffer`.
 - **§4:** the GPU command ring region grows by a 64-byte header.
 - **§5:** `vmm_guest_to_physical`.
+
+### Changelog v3.67 → v3.68 (summary)
+
+- **§18: the web page sends gamepads and the keyboard to programs.** Details in "Controller mapping", as landed; it replaces the profile tables sketched there. A slot is written when its state changes, not on every rAF. `e2e/input.spec.ts` runs a program that ends only if it reads the expected states from `hid`'s shared memory.
+- **First real libnx program:** SwitchTurboHzTester v1.0.1 was run by hand. It draws its screen, reads the controller and exits, in `voland-cli`'s run loop and in Chromium. It ran at 15 to 18% of real time (one run each). It is not part of the repository or of CI.
 
 ### Changelog v3.66 → v3.67 (summary)
 

@@ -152,6 +152,32 @@
   margin-top: 8px;
 }
 
+.voland-controls {
+  font-size: 13px;
+  color: #b8b8c4;
+}
+
+.voland-controls summary {
+  cursor: pointer;
+}
+
+.voland-controls p {
+  margin: 8px 0;
+  font-size: 13px;
+}
+
+.voland-controls dl {
+  margin: 0;
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 4px 18px;
+}
+
+.voland-controls dd {
+  margin: 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
 .voland-loaded {
   color: #8fd19e;
 }

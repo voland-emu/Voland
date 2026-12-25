@@ -17,6 +17,7 @@ import { FRAMEBUFFER_CONSUME_WORD, FRAMEBUFFER_PUBLISH_WORD, framebufferWords } 
 import { detectCapabilities, type PlatformCapabilities } from "./capabilities";
 import { STOP_REASON_NAMES, StopReason } from "./driver";
 import { publishBootMilestone, publishDriverEnd, publishDriverHooks, publishFrameHooks, publishLayoutMilestone } from "./e2e-hooks";
+import { startInputCapture, type InputCapture } from "./input-capture";
 import { RESULT_OK, type LoadResult } from "./load-error";
 import { appendLogLine, setStatus } from "./log";
 import { createSharedMemory, TOTAL_MEMORY_PAGES } from "./memory";
@@ -24,6 +25,9 @@ import { createSharedMemory, TOTAL_MEMORY_PAGES } from "./memory";
 /** Shows the canvas instead of the shell, or the shell again (index.html). */
 function setGameVisible(visible: boolean): void {
   document.body.classList.toggle("presenting", visible);
+  /* Keys go to the program, not to a control of the hidden shell (Chromium
+   * drops its focus by itself). */
+  if (visible && document.activeElement instanceof HTMLElement) document.activeElement.blur();
 }
 
 const WORKER_READY_TIMEOUT_MS = 10_000;
@@ -161,6 +165,7 @@ async function boot(): Promise<BootResult | null> {
   let adapterLabel: string | null = null;
   let layout:       MemoryLayout | null = null;
   let hasPresented = false;
+  let input: InputCapture | null = null;
   const pendingLoads: Array<(result: LoadResult) => void> = [];
 
   function slotGlyph(slot: Slot): string {
@@ -177,6 +182,7 @@ async function boot(): Promise<BootResult | null> {
         layout = msg.layout;
         appendLogLine("info", `layout handshake: guestRamBase=0x${layout.guestRamBase.toString(16)}`);
         publishLayoutMilestone(layout.guestRamSize);
+        input = startInputCapture(memory, layout);
         const control = controlRegionView(memory, layout);
         publishDriverHooks(
           () => Atomics.load(control, CONTROL_VT_MS_WORD) >>> 0,
@@ -203,13 +209,16 @@ async function boot(): Promise<BootResult | null> {
         updateStatus();
         resolve();
       } else if (msg.type === "load-result") {
+        input?.setRunning(msg.code === RESULT_OK);
         if (msg.code === RESULT_OK && hasPresented) setGameVisible(true);
         pendingLoads.shift()?.({ code: msg.code, message: msg.message });
       } else if (msg.type === "halted") {
         appendLogLine("warn", "cpu halted");
+        input?.setRunning(false);
         setGameVisible(false);
         publishDriverEnd("halted");
       } else if (msg.type === "stopped") {
+        input?.setRunning(false);
         const reason = STOP_REASON_NAMES[msg.reason] ?? `unknown(${msg.reason})`;
         const at = msg.pc !== 0 ? ` at pc=0x${msg.pc.toString(16)}` : "";
         appendLogLine(msg.reason === StopReason.AllExited ? "info" : "error", `guest stopped: ${reason}${at}`);
