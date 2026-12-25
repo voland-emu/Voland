@@ -20,8 +20,10 @@ import { ResultCode } from "@bindings/core";
 import { CPU_BACKEND_DISPLAY_NAMES } from "@bindings/core";
 import { CONTROL_WAKE_WORD, controlRegionView, readMemoryLayout } from "@bindings/layout";
 import type { CPUToMainMessage, MainToCPUMessage } from "@bindings/protocol";
+import { waitForIdle } from "@/gpu-drain";
 import { startDriver, type Driver, type DriverEnd, type DriverHost, type SliceCore } from "@/driver";
 import { waitForChange } from "@/wait-async";
+import { yieldToEvents } from "@/yield";
 
 const self: DedicatedWorkerGlobalScope =
   globalThis as unknown as DedicatedWorkerGlobalScope;
@@ -165,22 +167,6 @@ function bumpWake(): void {
   Atomics.notify(control, CONTROL_WAKE_WORD);
 }
 
-/* Self-yield (§6): a MessageChannel round trip is one macrotask with no
- * clamp (setTimeout clamps nested calls to 4 ms). The message carries
- * nothing; it never leaves this worker. */
-const yieldChannel = new MessageChannel();
-const pendingYields: Array<() => void> = [];
-yieldChannel.port1.onmessage = (): void => {
-  pendingYields.shift()?.();
-};
-
-function yieldToEvents(): Promise<void> {
-  return new Promise((resolve) => {
-    pendingYields.push(resolve);
-    yieldChannel.port2.postMessage(null);
-  });
-}
-
 function postDriverEnd(end: DriverEnd): void {
   const msg: CPUToMainMessage = end.kind === "stopped"
     ? { type: "stopped", reason: end.reason, pc: end.pc }
@@ -209,7 +195,7 @@ function startDriving(c: SwitchCoreExports, view: Int32Array): void {
   started.done.then(
     (end) => {
       driver = null;
-      postDriverEnd(end);
+      if (!isReplacing) postDriverEnd(end);
     },
     (e: unknown) => {
       driver = null;
@@ -220,6 +206,86 @@ function startDriving(c: SwitchCoreExports, view: Int32Array): void {
       self.postMessage(err);
     },
   );
+}
+
+/* ---- Changing programs (§13) ------------------------------------------ */
+
+/* The renderer has offered to carry out GPU commands, and the core has not
+ * agreed yet: it can only do so with no program loaded. */
+let isRendererOffered = false;
+/* A load has stopped the old program's loop; nobody is told that it ended. */
+let isReplacing = false;
+/* Loads, hand-overs and halts, one after the other: a load has to wait. */
+let queue: Promise<void> = Promise.resolve();
+
+function enqueue(task: () => Promise<void> | void): void {
+  queue = queue.then(task).catch((e: unknown) => {
+    const err: CPUToMainMessage = {
+      type: "error",
+      message: `cpu.worker: ${e instanceof Error ? e.message : String(e)}`,
+    };
+    self.postMessage(err);
+  });
+}
+
+function handOverGpu(): void {
+  if (!isRendererOffered || core === null) return;
+  if (core._emulator_set_external_gpu_ffi(1) !== ResultCode.Ok) return; // at the next load
+  isRendererOffered = false;
+  const msg: CPUToMainMessage = { type: "gpu-handed-over" };
+  self.postMessage(msg);
+}
+
+/* Far longer than a full ring takes. Past it the GPU worker is gone. */
+const GPU_IDLE_LIMIT_MS = 10_000;
+
+/** Ends the old program and starts the new one. In between, the renderer has
+ * to finish the old one's GPU commands: they write its memory. */
+async function replaceProgram(file: File): Promise<void> {
+  const c = core;
+  const view = control;
+  if (c === null || view === null) {
+    postLoadResult({ code: ResultCode.InvalidArgument, message: "the core is not running yet" });
+    return;
+  }
+  const running = driver;
+  if (running !== null) {
+    isReplacing = true;
+    running.halt();
+    bumpWake();
+    await running.done.catch(() => undefined); // reported by startDriving
+    isReplacing = false;
+  }
+  const isIdle = await waitForIdle({
+    isIdle: () => c._emulator_is_gpu_idle_ffi() !== 0,
+    now: () => performance.now(),
+    readWake: () => Atomics.load(view, CONTROL_WAKE_WORD),
+    waitForWake: (observed, timeoutMs) => waitForChange(view, CONTROL_WAKE_WORD, observed, timeoutMs),
+  }, GPU_IDLE_LIMIT_MS);
+  let outcome: LoadOutcome = {
+    code: ResultCode.IoError,
+    message: "the GPU worker does not finish the last program's commands; reload the page",
+  };
+  if (isIdle) {
+    c._emulator_unload_program_ffi();
+    handOverGpu();
+    outcome = loadProgram(file);
+  }
+  postLoadResult(outcome);
+  if (outcome.code === ResultCode.Ok) sendWallClock(c);
+  /* After a failure too, if something ran: its loop then reports the end. */
+  if (outcome.code === ResultCode.Ok || running !== null) startDriving(c, view);
+}
+
+function halt(): void {
+  if (driver !== null) {
+    /* "halted" is posted when the loop actually ends. */
+    driver.halt();
+    bumpWake();
+    return;
+  }
+  const halted: CPUToMainMessage = { type: "halted" };
+  self.postMessage(halted);
 }
 
 self.addEventListener("message", (event: MessageEvent<MainToCPUMessage>) => {
@@ -237,15 +303,13 @@ self.addEventListener("message", (event: MessageEvent<MainToCPUMessage>) => {
   }
 
   if (msg.type === "load") {
-    const outcome = loadProgram(msg.file);
-    postLoadResult(outcome);
-    /* A running loop picks the new program up at its next slice; the bump
-     * ends an idle wait that belonged to the old one. */
-    if (outcome.code === ResultCode.Ok && core !== null && control !== null) {
-      sendWallClock(core);
-      startDriving(core, control);
-      bumpWake();
-    }
+    enqueue(() => replaceProgram(msg.file));
+    return;
+  }
+
+  if (msg.type === "gpu-ready") {
+    isRendererOffered = true;
+    enqueue(handOverGpu);
     return;
   }
 
@@ -268,14 +332,7 @@ self.addEventListener("message", (event: MessageEvent<MainToCPUMessage>) => {
   }
 
   if (msg.type === "halt") {
-    if (driver !== null) {
-      /* "halted" is posted when the loop actually ends. */
-      driver.halt();
-      bumpWake();
-      return;
-    }
-    const halted: CPUToMainMessage = { type: "halted" };
-    self.postMessage(halted);
+    enqueue(halt);
     return;
   }
 });

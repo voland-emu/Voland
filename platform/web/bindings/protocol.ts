@@ -17,6 +17,7 @@ export type MainToCPUMessage =
   | { readonly type: "pause" }
   | { readonly type: "resume" }
   | { readonly type: "halt" }
+  | { readonly type: "gpu-ready" } // the renderer can carry out GPU commands (§13)
   | { readonly type: "test-frame" }; // diagnostic, one-shot: the frame itself goes through the §6 slots
 
 export type CPUToMainMessage =
@@ -25,6 +26,8 @@ export type CPUToMainMessage =
   | { readonly type: "ready"; readonly backendName: string; readonly backendVersion: string }
   | { readonly type: "log"; readonly level: LogLevel; readonly message: string }
   | { readonly type: "halted" }
+  /* From now on the core leaves the GPU command ring to the renderer. */
+  | { readonly type: "gpu-handed-over" }
   /* The driver ended because the core stopped (§6): reason is a StopReason
    * (src/driver.ts), pc the stopping thread's PC or 0. */
   | { readonly type: "stopped"; readonly reason: number; readonly pc: number }
@@ -39,6 +42,7 @@ export type MainToGPUMessage =
       readonly layout: MemoryLayout;
       readonly layoutPtr: number;
     }
+  | { readonly type: "drain" } // once, after "gpu-handed-over": the command ring is the renderer's
   | { readonly type: "resize"; readonly width: number; readonly height: number };
 
 export type GPUToMainMessage =

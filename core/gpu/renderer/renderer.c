@@ -6,6 +6,8 @@
 #include "common/arena.h"
 #include "common/layout.h"
 #include "common/log.h"
+#include "gpu/command_stream.h"
+#include "gpu/executor.h"
 #include "gpu/framebuffer.h"
 
 #define BYTES_PER_PIXEL ((uint32_t)LAYOUT_FRAMEBUFFER_BYTES_PER_PIXEL)
@@ -26,6 +28,7 @@ static const char k_blit_shader[] =
 
 struct Renderer {
   Arena arena; /* holds this struct */
+  bool drains_ring;
   WGPUDevice device;
   WGPUQueue queue;
   WGPURenderPipeline blit;
@@ -90,6 +93,7 @@ Error renderer_create(const Renderer_Config *config, Renderer **out) {
   }
   memset(r, 0, sizeof *r);
   r->arena = arena;
+  r->drains_ring = config->drains_ring;
   r->device = config->device;
   wgpuDeviceAddRef(r->device);
   r->queue = wgpuDeviceGetQueue(r->device);
@@ -122,6 +126,12 @@ void renderer_destroy(Renderer *r) {
   wgpuDeviceRelease(r->device);
   Arena arena = r->arena; /* it holds *r */
   arena_destroy(&arena);
+}
+
+bool renderer_drain(Renderer *r) {
+  if (!r || !r->drains_ring) return false;
+  (void)gpu_executor_run(RENDERER_DRAIN_RECORDS);
+  return gpu_ring_peek() != NULL;
 }
 
 static bool info_is_valid(const Framebuffer_Info *info) {

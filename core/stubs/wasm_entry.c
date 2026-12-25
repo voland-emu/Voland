@@ -52,6 +52,9 @@ EXPORT int emulator_publish_test_frame_ffi(void);
 EXPORT uintptr_t layout_get_ffi(void);
 EXPORT int emulator_load_program_ffi(double size, uint32_t aslr_seed);
 EXPORT const char *emulator_last_error_ffi(void);
+EXPORT int emulator_set_external_gpu_ffi(int external);
+EXPORT int emulator_is_gpu_idle_ffi(void);
+EXPORT void emulator_unload_program_ffi(void);
 
 static Emulator g_emulator;
 static int g_initialised = 0;
@@ -195,6 +198,30 @@ static Error web_source_read(void *user, uint64_t offset, void *out, uint64_t si
 #endif
 }
 
+/* Who carries out GPU commands (emulator.h): 1 the renderer, 0 the core. A
+ * Result code; refused while a program is loaded. */
+EXPORT int emulator_set_external_gpu_ffi(int external)
+{
+  if (!g_initialised)
+    return (int)RESULT_INVALID_ARGUMENT;
+  return (int)emulator_set_external_gpu(&g_emulator, external != 0).code;
+}
+
+/* 0 while the renderer still has GPU commands of this program. */
+EXPORT int emulator_is_gpu_idle_ffi(void)
+{
+  return !g_initialised || emulator_is_gpu_idle(&g_emulator);
+}
+
+/* Does nothing while emulator_is_gpu_idle_ffi() is 0. */
+EXPORT void emulator_unload_program_ffi(void)
+{
+  if (!g_initialised || !emulator_is_gpu_idle(&g_emulator))
+    return;
+  emulator_unload_program(&g_emulator);
+  memset(&g_last_slice, 0, sizeof g_last_slice); /* its stop_thread is gone */
+}
+
 /* Returns the Result code (0 = OK); the message is then available from
  * emulator_last_error_ffi(). Replaces any previously loaded program. */
 EXPORT int emulator_load_program_ffi(double size, uint32_t aslr_seed)
@@ -203,10 +230,9 @@ EXPORT int emulator_load_program_ffi(double size, uint32_t aslr_seed)
   if (!g_initialised)
     return (int)RESULT_INVALID_ARGUMENT;
   /* First, whatever comes of the new file: the worker has already put it in
-   * the place of the old one, which a running program still reads (§15). */
-  if (g_emulator.program_loaded)
-    emulator_unload_program(&g_emulator);
-  memset(&g_last_slice, 0, sizeof g_last_slice); /* its stop_thread is gone */
+   * the place of the old one, which a running program still reads (§15). If
+   * the GPU is still busy with the old one, the load below is refused. */
+  emulator_unload_program_ffi();
   if (!(size > 0))
     return (int)RESULT_INVALID_ARGUMENT;
   const Byte_Source source = {.user = NULL, .size = (uint64_t)size, .read = web_source_read};

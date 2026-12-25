@@ -5,7 +5,7 @@
 
 #include "cli.h"
 #include "cli_programs.h"
-#include "gpu_program.h"
+#include "gpu_loop_program.h"
 #include "startup_program.h"
 #include "cpu/cpu.h"
 #include "frame_image.h"
@@ -245,6 +245,20 @@ static void test_gpu_frame(void) {
   CHECK(reports("outcome=exited frames=1 virtual_ms="));
 }
 
+/* The one that goes on for ever, for as long as the browser test needs. */
+static void test_gpu_loop(void) {
+  Fixture_Buffer image;
+  build_gpu_loop_program(&image);
+  save(image.bytes, image.size);
+  fixture_buffer_free(&image);
+  CHECK(RUN("run", PROGRAM_PATH, "--frames", "5", "--dump-frame", DUMP_PATH) == CLI_EXIT_OK);
+  CHECK(reports("outcome=frame-goal frames=5 virtual_ms="));
+  const uint8_t *ppm = read_dump();
+  for (uint32_t i = 0; i < FRAME_PROGRAM_WIDTH * FRAME_PROGRAM_HEIGHT; i++) {
+    CHECK(memcmp(ppm + 13 + i * 3, gpu_loop_program_color, 3) == 0);
+  }
+}
+
 int main(void) {
   test_usage();
   test_test_frame();
@@ -254,6 +268,7 @@ int main(void) {
     test_frame();
     test_startup();
     test_gpu_frame();
+    test_gpu_loop();
   } else {
     printf("[" CHECK_NAME "] this backend does not execute; the runs are skipped\n");
   }

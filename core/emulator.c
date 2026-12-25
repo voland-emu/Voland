@@ -130,9 +130,13 @@ Error emulator_create(Emulator* out) {
   return OK;
 }
 
+static void release_process(Emulator* emulator);
+
 void emulator_destroy(Emulator* emulator) {
   if (!emulator) return;
-  emulator_unload_program(emulator);
+  /* Whatever the GPU still does: the memory goes, so its thread has to be
+   * gone by now anyway. */
+  if (emulator->program_loaded) release_process(emulator);
   if (emulator->cpu_backend && emulator->cpu_state) {
     emulator->cpu_backend->destroy(emulator->cpu_state);
   }
@@ -440,8 +444,25 @@ static Error load_nro(Emulator* emulator, uint64_t aslr_seed) {
   return arm_loaded_process(emulator);
 }
 
+Error emulator_set_external_gpu(Emulator* emulator, bool external) {
+  if (!emulator || emulator->program_loaded || !emulator_is_gpu_idle(emulator)) {
+    return ERR(RESULT_INVALID_ARGUMENT,
+               "emulator_set_external_gpu: NULL argument, or a program is loaded");
+  }
+  nvdrv_set_external_ring_consumer(emulator->nvdrv, external);
+  return OK;
+}
+
+bool emulator_is_gpu_idle(Emulator* emulator) {
+  return !emulator || !emulator->nvdrv || nvdrv_is_gpu_idle(emulator->nvdrv);
+}
+
 void emulator_unload_program(Emulator* emulator) {
   if (!emulator || !emulator->program_loaded) return;
+  if (!emulator_is_gpu_idle(emulator)) {
+    log_error("[emulator] not unloaded: the GPU still has commands of the program");
+    return;
+  }
   release_process(emulator);
   emulator->program_loaded = false;
 }

@@ -92,6 +92,9 @@ struct Nvdrv_Context {
   Nvhost_Channel_Table channels;
   Nvhost_Host1x host1x;
   Gpu_Decoder gpu; /* what channels and address spaces feed */
+  /* Whether another thread empties the command ring. If not, nvdrv_update
+   * does. Survives nvdrv_reset. */
+  bool ring_consumer_is_external;
   /* The argument of the ioctl being handled; 16 KiB is too much stack. One
    * is enough: a handler never yields. */
   uint64_t argument[NV_IOCTL_MAX_ARGUMENT_BYTES / sizeof(uint64_t)];
@@ -100,7 +103,18 @@ struct Nvdrv_Context {
 /* `hle` must outlive the context. */
 void nvdrv_init(Nvdrv_Context *nvdrv, HLE_Context *hle);
 
+/* Hands the command ring to another thread, or takes it back. Only with no
+ * program loaded and nvdrv_is_gpu_idle(). */
+void nvdrv_set_external_ring_consumer(Nvdrv_Context *nvdrv, bool external);
+
+/* Whether the command ring's consumer is done with every record, so nothing
+ * touches guest memory behind the core's back. Applies the completion ring as
+ * nvdrv_update does: a consumer that finds it full waits for that. */
+bool nvdrv_is_gpu_idle(Nvdrv_Context *nvdrv);
+
 /* Everything back to its state after nvdrv_init, and both GPU rings empty.
+ * With an external consumer the command ring must be empty already
+ * (nvdrv_is_gpu_idle); it is then left as it is.
  * Called on program unload, BEFORE hle_reset_process_state, which then drops
  * the kernel events nvdrv held. */
 void nvdrv_reset(Nvdrv_Context *nvdrv);
@@ -111,7 +125,7 @@ Error nvdrv_register(Nvdrv_Context *nvdrv, SM_Context *sm);
 /* The scheduler's round handler (scheduler.h) calls this. In turn, until
  * nothing moves or the round's share of decoding is used up:
  *   - decode queued pushbuffers (gpu/decoder.h);
- *   - carry out the records (gpu/executor.h);
+ *   - carry out the records (gpu/executor.h), unless another thread does;
  *   - apply the completion ring: advance each syncpoint, then signal the
  *     fence events it reached. An id out of range is logged and dropped.
  * `now` is virtual time, for semaphore timestamps. */

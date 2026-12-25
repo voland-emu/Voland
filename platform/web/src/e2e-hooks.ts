@@ -24,6 +24,9 @@ export interface VolandE2EBootMilestone {
   readonly publishTestFrame?: () => void;
   /** How the driver last ended: "halted", or "stopped:<reason>". */
   readonly driverEnd?: string;
+  /** "renderer" once the GPU worker carries out the GPU commands (§13); the
+   * core does it before, and without an adapter. */
+  readonly gpuCommands?: "renderer";
 }
 
 declare global {
@@ -58,6 +61,12 @@ export function publishFrameHooks(
   const boot = window.__VOLAND_E2E__;
   if (!boot) return;
   window.__VOLAND_E2E__ = { ...boot, frameCounters, publishTestFrame };
+}
+
+export function publishGpuCommands(gpuCommands: "renderer"): void {
+  const boot = window.__VOLAND_E2E__;
+  if (!boot) return;
+  window.__VOLAND_E2E__ = { ...boot, gpuCommands };
 }
 
 export function publishDriverEnd(driverEnd: string): void {

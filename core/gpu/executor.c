@@ -1,5 +1,6 @@
 #include "gpu/executor.h"
 
+#include <stdatomic.h>
 #include <string.h>
 
 #include "common/log.h"
@@ -20,7 +21,6 @@
 
 /* A surface over checked ranges: every one is guest RAM. */
 typedef struct View {
-  VMM_Context *vmm;
   const Gpu_Surface *surface;
   const Gpu_Range *ranges;
   uint64_t size; /* of all ranges */
@@ -29,19 +29,19 @@ typedef struct View {
   uint64_t current_start;
 } View;
 
-static bool open_view(VMM_Context *vmm, const Gpu_Surface *surface, const Gpu_Range *ranges,
+static bool open_view(const Gpu_Surface *surface, const Gpu_Range *ranges,
                       uint32_t record_ranges, View *out) {
   if (surface->range_count == 0 || surface->range_count > GPU_COMMAND_MAX_RANGES ||
       surface->first_range > record_ranges ||
       surface->range_count > record_ranges - surface->first_range) {
     return false;
   }
-  *out = (View){.vmm = vmm, .surface = surface, .ranges = ranges + surface->first_range};
+  *out = (View){.surface = surface, .ranges = ranges + surface->first_range};
   for (uint32_t i = 0; i < surface->range_count; i++) {
     uint8_t *host = NULL;
     const Gpu_Range *range = &out->ranges[i];
     if (range->size == 0 ||
-        vmm_physical_to_host(vmm, range->guest_pa, range->size, &host).code != RESULT_OK) {
+        vmm_layout_physical_to_host(range->guest_pa, range->size, &host).code != RESULT_OK) {
       return false;
     }
     out->size += range->size;
@@ -90,7 +90,7 @@ static uint8_t *memory_at(View *view, uint64_t offset, uint32_t wanted, uint32_t
   const uint64_t into = offset - view->current_start;
   *out_size = range->size - into < wanted ? (uint32_t)(range->size - into) : wanted;
   uint8_t *host = NULL;
-  (void)vmm_physical_to_host(view->vmm, range->guest_pa + into, *out_size, &host);
+  (void)vmm_layout_physical_to_host(range->guest_pa + into, *out_size, &host);
   return host;
 }
 
@@ -275,7 +275,7 @@ static const void *payload_of(const Gpu_Command_Header *header, size_t record_by
   return (const uint8_t *)header + record_bytes;
 }
 
-static bool run_semaphore(VMM_Context *vmm, const Gpu_Command_Header *header) {
+static bool run_semaphore(const Gpu_Command_Header *header) {
   if (header->size < sizeof(Gpu_Command_Semaphore)) return false;
   const Gpu_Command_Semaphore *record = (const void *)header;
   struct {
@@ -284,12 +284,14 @@ static bool run_semaphore(VMM_Context *vmm, const Gpu_Command_Header *header) {
   } value = {record->payload, 0, record->timestamp};
   const uint64_t bytes = record->with_timestamp ? sizeof value : sizeof value.payload;
   uint8_t *host = NULL;
-  if (vmm_physical_to_host(vmm, record->guest_pa, bytes, &host).code != RESULT_OK) return false;
+  if (vmm_layout_physical_to_host(record->guest_pa, bytes, &host).code != RESULT_OK) return false;
+  /* A thread that sees the value must see what was written before it. */
+  atomic_thread_fence(memory_order_release);
   memcpy(host, &value, bytes);
   return true;
 }
 
-static bool run_write(VMM_Context *vmm, const Gpu_Command_Header *header) {
+static bool run_write(const Gpu_Command_Header *header) {
   uint64_t bytes = 0;
   const Gpu_Command_Write *record = (const void *)header;
   const Gpu_Range *ranges = payload_of(header, sizeof *record, &bytes);
@@ -301,7 +303,7 @@ static bool run_write(VMM_Context *vmm, const Gpu_Command_Header *header) {
     return false;
   }
   View view;
-  if (!open_view(vmm, &record->destination, ranges, record->destination.range_count, &view) ||
+  if (!open_view(&record->destination, ranges, record->destination.range_count, &view) ||
       !contains_rect(&view, &record->rect)) {
     return false;
   }
@@ -315,7 +317,7 @@ static bool run_write(VMM_Context *vmm, const Gpu_Command_Header *header) {
   return true;
 }
 
-static bool run_copy(VMM_Context *vmm, const Gpu_Command_Header *header) {
+static bool run_copy(const Gpu_Command_Header *header) {
   uint64_t bytes = 0;
   const Gpu_Command_Copy *record = (const void *)header;
   const Gpu_Range *ranges = payload_of(header, sizeof *record, &bytes);
@@ -324,8 +326,8 @@ static bool run_copy(VMM_Context *vmm, const Gpu_Command_Header *header) {
   const Gpu_Rect *to = &record->destination_rect;
   const Gpu_Rect from = {record->source_x_bytes, record->source_y, to->width_bytes, to->rows};
   View source, destination;
-  if (!open_view(vmm, &record->source, ranges, range_count, &source) ||
-      !open_view(vmm, &record->destination, ranges, range_count, &destination) ||
+  if (!open_view(&record->source, ranges, range_count, &source) ||
+      !open_view(&record->destination, ranges, range_count, &destination) ||
       !contains_rect(&source, &from) || !contains_rect(&destination, to) ||
       !rows_are_apart(&destination, to)) {
     return false;
@@ -350,7 +352,7 @@ static bool is_full_mask(const Gpu_Clear_Pixel *pixel) {
   return true;
 }
 
-static bool run_clear(VMM_Context *vmm, const Gpu_Command_Header *header) {
+static bool run_clear(const Gpu_Command_Header *header) {
   uint64_t bytes = 0;
   const Gpu_Command_Clear_Color *record = (const void *)header;
   const Gpu_Range *ranges = payload_of(header, sizeof *record, &bytes);
@@ -363,7 +365,7 @@ static bool run_clear(VMM_Context *vmm, const Gpu_Command_Header *header) {
   if (x > UINT32_MAX || width > UINT32_MAX) return false;
   const Gpu_Rect rect = {(uint32_t)x, record->y, (uint32_t)width, record->height};
   View view;
-  if (!open_view(vmm, &record->target, ranges, (uint32_t)(bytes / sizeof(Gpu_Range)), &view) ||
+  if (!open_view(&record->target, ranges, (uint32_t)(bytes / sizeof(Gpu_Range)), &view) ||
       !contains_rect(&view, &rect) || !rows_are_apart(&view, &rect)) {
     return false;
   }
@@ -391,9 +393,11 @@ static bool run_clear(VMM_Context *vmm, const Gpu_Command_Header *header) {
   return true;
 }
 
-bool gpu_executor_run(VMM_Context *vmm) {
-  bool any = false;
-  for (const Gpu_Command_Header *header = gpu_ring_peek(); header; header = gpu_ring_peek()) {
+uint32_t gpu_executor_run(uint32_t max_records) {
+  uint32_t done_records = 0;
+  while (done_records < max_records) {
+    const Gpu_Command_Header *header = gpu_ring_peek();
+    if (!header) break;
     bool valid = false;
     switch ((Gpu_Command_Type)header->type) {
       case GPU_COMMAND_SYNCPOINT: {
@@ -402,19 +406,19 @@ bool gpu_executor_run(VMM_Context *vmm) {
         if (!valid) break;
         const Completion_Record done = {.syncpoint_id = record->syncpoint_id,
                                         .value = record->value};
-        if (!completion_push(done)) return any;
+        if (!completion_push(done)) return done_records;
         break;
       }
-      case GPU_COMMAND_SEMAPHORE: valid = run_semaphore(vmm, header); break;
-      case GPU_COMMAND_WRITE: valid = run_write(vmm, header); break;
-      case GPU_COMMAND_COPY: valid = run_copy(vmm, header); break;
-      case GPU_COMMAND_CLEAR_COLOR: valid = run_clear(vmm, header); break;
+      case GPU_COMMAND_SEMAPHORE: valid = run_semaphore(header); break;
+      case GPU_COMMAND_WRITE: valid = run_write(header); break;
+      case GPU_COMMAND_COPY: valid = run_copy(header); break;
+      case GPU_COMMAND_CLEAR_COLOR: valid = run_clear(header); break;
       case GPU_COMMAND_PAD: /* gpu_ring_peek skips it */
       default: break;
     }
     if (!valid) log_warn("[gpu] record of type %u, %u bytes, skipped", header->type, header->size);
     gpu_ring_consume();
-    any = true;
+    done_records++;
   }
-  return any;
+  return done_records;
 }

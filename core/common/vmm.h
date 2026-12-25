@@ -262,6 +262,11 @@ Error vmm_guest_to_host(VMM_Context *ctx, uint64_t gva, uint64_t size,
 Error vmm_physical_to_host(VMM_Context *ctx, uint64_t guest_pa, uint64_t size,
                            uint8_t **host_ptr);
 
+/* The same without a context, for the GPU command ring's consumer, which may
+ * be in a module that has none: guest RAM as layout_get() describes it.
+ * Also RESULT_INVALID_ARGUMENT if no layout is live. */
+Error vmm_layout_physical_to_host(uint64_t guest_pa, uint64_t size, uint8_t **host_ptr);
+
 /* The start of [gva, gva + size) as guest physical memory: *out_pa, and in
  * *out_size how much of it from there is physically contiguous (at least up
  * to the end of gva's page, at most `size`). Call again for the rest. For

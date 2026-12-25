@@ -16,8 +16,11 @@ interface HandleTable {
 export interface SwitchRendererExports {
   readonly WebGPU: HandleTable;
   /* `layoutPtr`: the core's layout_get_ffi(). Takes over the device handle.
+   * `drainsRing`: 1, or 0 for a renderer that leaves the command ring alone.
    * Returns a ResultCode (bindings/core.ts). */
-  readonly _renderer_create_ffi: (layoutPtr: number, device: number, format: number) => number;
+  readonly _renderer_create_ffi: (layoutPtr: number, device: number, format: number, drainsRing: number) => number;
+  /* Carries out a share of the GPU command ring; 1 if records are left. */
+  readonly _renderer_drain_ffi: () => number;
   /* The frame to draw, see frameSize(); 0 if there is none. */
   readonly _renderer_next_frame_ffi: () => number;
   /* Draws it and frees its slot. Takes over the view handle. A ResultCode. */

@@ -23,7 +23,11 @@
  * returned; RESULT_INVALID_ARGUMENT if it is inside this module's own range (a
  * core built without the reservation). `format`: a WGPUTextureFormat.
  * Returns an Error_Code; 0 is RESULT_OK. One renderer per module. */
-int32_t renderer_create_ffi(uint32_t layout, WGPUDevice device, uint32_t format);
+int32_t renderer_create_ffi(uint32_t layout, WGPUDevice device, uint32_t format,
+                            uint32_t drains_ring);
+
+/* renderer_drain(): 1 if records are left, else 0. */
+int32_t renderer_drain_ffi(void);
 
 /* width << 16 | height of the frame to draw, 0 if there is none. */
 uint32_t renderer_next_frame_ffi(void);

@@ -20,7 +20,7 @@ A consumer that finds another version, or a record size that is 0, unaligned, ab
 
 - Records are carried out in order. What one wrote to guest memory is visible before the next one's effects.
 - Guest memory is named by guest physical ranges (`guest_pa`, `size`, both u64). The consumer checks each against guest RAM.
-- The consumer of this ring is the only producer of the completion ring.
+- The consumer of this ring is the only producer of the completion ring. On web it is the renderer in the GPU worker, elsewhere the core (DESIGN.md §13). It changes only with the ring empty and no program loaded.
 
 ## Records
 

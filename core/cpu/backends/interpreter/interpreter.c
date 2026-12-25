@@ -36,6 +36,7 @@
  */
 #include "cpu/backends/interpreter/interpreter.h"
 
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -762,6 +763,8 @@ static Outcome exec_ldst_excl(InterpreterState *s, const A64_Insn *insn, const A
 
   if (info->mem_kind == A64_MEM_LOAD) {
     if (!guest_read(s, address, buffer, total)) return OUTCOME_FAULT;
+    /* As if all were load-acquire: a GPU semaphore the guest polls. */
+    atomic_thread_fence(memory_order_acquire);
     uint64_t first = 0, second = 0;
     memcpy(&first, buffer, size);
     write_gpr(s, insn->rd, false, first & width_mask(info->datasize));
@@ -2572,11 +2575,14 @@ static Outcome execute_one(InterpreterState *s) {
     case A64_FAMILY_EXCEPTION_SVC: return exec_svc(s, &insn);
     case A64_FAMILY_EXCEPTION_BRK: return exec_brk(s);
 
-    /* Hints, prefetches and barriers do nothing observable under green
-     * threading: there is one host thread, so memory is already ordered. */
+    /* Hints and prefetches do nothing observable. */
     case A64_FAMILY_HINT:
-    case A64_FAMILY_PREFETCH:
-    case A64_FAMILY_BARRIER: return retire_sequential(s);
+    case A64_FAMILY_PREFETCH: return retire_sequential(s);
+    /* Guest threads share one host thread and need no ordering, but the GPU
+     * may write guest memory from another one (WASM_JIT.md J7.4). */
+    case A64_FAMILY_BARRIER:
+      atomic_thread_fence(memory_order_seq_cst);
+      return retire_sequential(s);
     case A64_FAMILY_WAIT:
       (void)retire_sequential(s);
       return OUTCOME_YIELD;

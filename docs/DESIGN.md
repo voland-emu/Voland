@@ -265,7 +265,7 @@ voland/
       gpu.h  gpu.c
       command_stream.{h,c}   # versioned command records for the GPU ring, and the ring (§13)
       decoder.{h,c}          # channels' queues: pushbuffers → command records (§13)
-      executor.{h,c}         # carries records out on the CPU until the GPU worker does
+      executor.{h,c}         # carries out the records that only touch memory (§13)
       maxwell.h              # class, method and field numbers
       push_buffer.{h,c}      # GPFIFO entries and method headers
       macro.{h,c}            # the 3D engine's macro processor
@@ -835,7 +835,7 @@ The Switch runs games on 3 application cores. Games depend on this: threads spin
 Rationale:
 
 - Correctness first. Green threading makes the entire HLE layer single-threaded: no locks in any service, no memory-ordering bugs in kernel objects.
-- Exclusive monitors (LDAXR/STLXR) become trivially correct: a per-thread monitor flag cleared on every context switch. Nothing truly runs concurrently, so no host atomics are needed for guest atomics.
+- Exclusive monitors (LDAXR/STLXR) become trivially correct: a per-thread monitor flag cleared on every context switch. Nothing truly runs concurrently, so no host atomics are needed for guest atomics. (The GPU worker does write guest memory; §13, v3.72.)
   **Starvation guard** — budget expiry landing between LDAXR and STLXR clears the monitor, fails the store, and restarts the sequence; repeated unlucky preemption is a livelock. Three layers: (1) **budget check events (see "Bounded execution" below) are skipped while the exclusive monitor is open**, so preemption never lands inside the window, in any backend and for any region shape (v3.28: replaces "region formation never splits an exclusive pair", which bound only the JIT and only for straight-line pairs; compare-and-swap loops branch inside the window); (2) a grace cap: once the budget is `EXCLUSIVE_GRACE_CYCLES` past exhaustion with the monitor still open, the next check event preempts anyway and clears it, so a guest that takes a monitor and never stores can't hold the scheduler. One definition serves the interpreter and the JIT (WASM_JIT.md J7.6); (3) scheduler backstop: a per-thread consecutive-STLXR-failure counter grants an uninterrupted grace window after N failures, converting pathological interleavings into bounded delay.
 - Per-core workers are an **architecture fork, priced here so the Phase 8 gate is honest.** Invariants that currently hold by single-thread construction and are demolished: JIT emits real `atomic.rmw`/`cmpxchg` for guest exclusives; every kernel object, the handle table, and scheduler queues need locking; §3's arenas are single-threaded; virtual time becomes a contended counter; the GPU command ring's SPSC breaks (multi-producer nvdrv decode); the §5 borrow guarantee is voided; the hid writer's sampling-number protocol goes from decorative to load-bearing; §11's block cache and funcref table are per-worker (wasm tables cannot cross threads → per-worker instantiation of shared modules); and — hardest — **vmm page tables vs concurrent inline JIT walks**: a walker races unmap into torn PTEs, and the two-load fast path cannot afford a lock, so mutation needs a quiesce protocol or RCU-style epochs.
   **The named intermediate, designed before the full fork is ever attempted:** execution workers + one kernel worker. Guest CPU execution parallelizes; SVCs marshal to the kernel worker; **HLE stays single-threaded** (the largest demolition item avoided). Page-table mutation quiesces at the yield points that already exist — budget checks at block entry are safe points: unmap requests all execution workers exit at the next block boundary, applies, resumes. Cost: real atomics, the quiesce protocol, SVC round-trip latency. Evidence gate unchanged: profiling must show single-worker guest-CPU throughput is the bottleneck. Two other browser Switch emulators run a similar split; their reported gains and the races they hit are in [PRIOR_ART.md](PRIOR_ART.md). **Order (v3.51):** one worker until `wasm_jit` tier 1 works, then this hybrid if the gate passes. The serial scheduler stays as the default for tests and as the reference for WASM_JIT.md C8, because several workers aren't deterministic.
@@ -1686,7 +1686,7 @@ Command records reference guest memory (vertex/index/uniform data, textures) by 
 *As landed (v3.70), what connects them:*
 - **`core/gpu/decoder.{h,c}`**: each channel has a queue of 4096 items (segments, input fences, output fences), which `nvhost-gpu` fills and the scheduler's round handler works through, 2^18 words or macro instructions a round, channels in turn. A full queue is Busy, which libnx retries. Method writes keep the engines' registers, and those that do something become records: channel and engine semaphores, syncpoint increments, inline uploads, constant buffer updates, copy engine transfers and color clears. A wait stops its channel, and only that one. While decoding is left, idle time passes a round at a time instead of being skipped. When the ring is full, the method is offered again later.
 - **Output fences.** A submission's fence is normally reached by its own commands. If they do not get there, because a segment is not mapped or a method is not known, the decoder issues the rest, so that no program waits forever for work that was skipped. A closed channel's fences are reached too.
-- **`core/gpu/executor.{h,c}`**: carries the records out on the CPU, in the CPU worker, right after decoding. *Deviation:* the GPU worker is meant to drain the ring. It takes over once it has a renderer, and until then the CPU worker is still the completion ring's only producer. Clears support the 8-bit RGBA and BGRA formats, with and without alpha and sRGB, and RGB565. As WebAssembly on an Apple M-series machine, a 1280x720 clear or copy takes about 1.2 ms, and a clear of some channels only about 6 ms.
+- **`core/gpu/executor.{h,c}`**: carries out the records that only touch memory, in plain C. Since v3.72 it runs inside the renderer on web ("the renderer drains the ring" below); native builds, and a page without a renderer, still run it on the CPU side, right after decoding. Clears support the 8-bit RGBA and BGRA formats, with and without alpha and sRGB, and RGB565. As WebAssembly on an Apple M-series machine, a 1280x720 clear or copy takes about 1.2 ms, and a clear of some channels only about 6 ms.
 - **Not there yet**, each logged once per channel and skipped: draws, compute, 2D blits, depth and stencil clears, copies that rearrange components, semaphore arithmetic, and blocks that are not one GOB wide and deep. Counters read 0. The one firmware call deko3d makes (writing a chip register) reports success and does nothing.
 
 **The reverse path: completions and syncpoints.** The command ring is CPU→GPU; fences need GPU→CPU. Games synchronise on **syncpoints** — u32 counters incremented on GPU work completion, waited on through nvhost-ctrl events. A small **GPU completion ring** (same SPSC discipline, opposite direction, in the §4 layout) carries `(syncpoint_id, value)` records from the GPU Worker back; the CPU Worker drains it at scheduler-tick cadence and signals the corresponding kernel wait objects. Each push also bumps the CPU Worker's wake word, so an idle CPU Worker wakes at once (§6). The vsync event games wait on is the same mechanism driven by the frame pacer.
@@ -1819,11 +1819,20 @@ Three gates before renderer C is written (Phase 3 spike; clean fallback = the TS
 
 *As landed (v3.71), the renderer module.* `core/gpu/renderer/`: `renderer.{h,c}` over `webgpu.h`, and `web_module.{h,c}`, its exports on web.
 
-- **What it does:** it takes the newest frame from the §6 slots, draws it, and frees the slot. That replaces both earlier blits, the web's TypeScript one and `voland-cli`'s. It does not read the command ring yet and draws no guest geometry.
+- **What it does:** it takes the newest frame from the §6 slots, draws it, and frees the slot. That replaces both earlier blits, the web's TypeScript one and `voland-cli`'s. It draws no guest geometry yet.
 - **The device comes from outside.** The GPU worker makes it with the browser's API and imports it with the canvas's view; `voland-cli` makes it through `webgpu.h`. The renderer waits for nothing.
 - **Sharing the layout:** each module has its own copy of `layout.c`'s state, so the renderer adopts the core's `Memory_Layout` (`layout_adopt`). It refuses one that lies inside its own range, which means a core built without the reservation. The service worker's wasm cache is versioned for the same reason: an older core must not be served beside the renderer.
 - **`e2e/renderer.spec.ts`** loads both modules into one memory, fills the renderer's heap to the end and checks that nothing of the core's below guest RAM changed. It needs no adapter, so every engine runs it.
 - **Deviation:** the spike asked for a test with data above 2 GiB and dynamic offsets when the renderer lands. Nothing uses either yet, since the frame slots are in low memory. The test comes with the draws, and so does the replacement for `SetBindGroup`.
+
+*As landed (v3.72), the renderer drains the ring.* On web the GPU worker carries out the command records and is the completion ring's only producer. Native builds keep doing it on the CPU side, so their runs stay deterministic.
+
+- **The loop** is `src/gpu-drain.ts`: up to 1024 records per call of `renderer_drain`, one turn of the event loop in between, then `Atomics.waitAsync` on the ring's write index. It bumps the §6 wake word when it has done something. A full completion ring is tried again after 1 ms. It goes on when the device is lost, since these records need none.
+- **Who drains is agreed on, never assumed.** The core starts as the consumer. Once the renderer runs, the CPU worker calls `emulator_set_external_gpu`, which is refused while a program is loaded, and only then the GPU worker starts. Without an adapter nothing changes hands.
+- **Changing programs waits for the GPU.** Queued records write the old program's memory. The CPU worker ends the slice loop, waits until `emulator_is_gpu_idle`, unloads, then loads. The wait is asynchronous and in TypeScript; the core only refuses to load or unload before that. After 10 s the load fails with a message. The ring is not reset between programs, since its consumer is running.
+- **Guest memory now has a second writer.** A guest that waits for a fence is ordered by the completion ring. One that polls a semaphore is ordered by its own barriers, which the interpreter therefore carries out as host fences (WASM_JIT.md J7.4).
+- **Measured** (Chromium, Apple M5, a program that clears 3.5 MiB 60 times per second, as much as one 1280x720 frame): the CPU worker's slices take about 8 ms per second instead of about 240.
+- **Timing on web is no longer repeatable:** a fence completes when the other worker gets to it. Golden images come from native builds.
 
 WebGPU-in-worker (transferred OffscreenCanvas, `getContext("webgpu")`, adapter/device, render pass inside a DedicatedWorker) is verified working on current Chromium, Firefox, and Safari 26; the Playwright matrix is meant to assert it per engine as a regression guard (since v3.56 `e2e/framebuffer.spec.ts` draws a frame wherever the engine offers an adapter, which in CI is Chromium with its software adapter; §16 browser table), since worker-context capabilities have shifted across Safari point releases before.
 
@@ -2194,13 +2203,15 @@ type MainToCPUMessage =
   | { type: "init";       memory: WebAssembly.Memory }
   | { type: "load-game";  titleId: string; files: readonly File[] }  // every NCA of the title (§15)
   | { type: "pause" } | { type: "resume" }
+  | { type: "gpu-ready" }   // the renderer can carry out GPU commands (§13)
   | { type: "save-state"; slot: number } | { type: "load-state"; slot: number }  // Phase 7 (§15)
   | { type: "controller-connected";    index: number; profileId: string }
   | { type: "controller-disconnected"; index: number };
 
 // CPU Worker → Main
 type CPUToMainMessage =
-  | { type: "layout";      layout: MemoryLayout }
+  | { type: "layout";      layout: MemoryLayout; layoutPtr: number }
+  | { type: "gpu-handed-over" }  // the command ring is the renderer's from now on
   | { type: "fps";         value: number }
   | { type: "game-loaded"; titleId: string; title: string }
   | { type: "error";       message: string }
@@ -2208,7 +2219,8 @@ type CPUToMainMessage =
 
 // Main → GPU Worker
 type MainToGPUMessage =
-  | { type: "init";   canvas: OffscreenCanvas; memory: WebAssembly.Memory; layout: MemoryLayout }
+  | { type: "init";   canvas: OffscreenCanvas; memory: WebAssembly.Memory; layout: MemoryLayout; layoutPtr: number }
+  | { type: "drain" }      // once, after "gpu-handed-over"
   | { type: "resize"; width: number; height: number };
 
 // CPU Worker ↔ Compiler Worker (dedicated, §11: batches of region functions).
@@ -2848,7 +2860,7 @@ Build-verified: both the `native-noop` and `web` presets configure, compile, and
 
 ### Phase 4 — First Boot
 
-- [ ] **GPU command ring** (§13): versioned records, CPU-side decode, GPU-side drain
+- [x] **GPU command ring** (§13): versioned records, CPU-side decode, GPU-side drain. *v3.69 to v3.72. Draws are not among the records yet.*
 - [ ] Minimal shader path (stall-on-compile, no cache yet)
 - [ ] Black output from the NVDEC/VIC stub: read the command buffers far enough to find the output surface (§13; zeroed NV12 shows as green)
 - [x] **vi: + buffer queue (nvnflinger)** — the present contract; without it Phase 4 has no screen. *v3.64: §12 item 7 and §13, as landed. Frames are copied by the CPU; composition of several layers is not done.*
@@ -2985,9 +2997,15 @@ The format of this register is "what could go wrong," not "what will go wrong." 
 
 ---
 
-*Document version: 3.71.0*
+*Document version: 3.72.0*
 *Last updated: December 2026*
 *Maintained by: proxy-alt and Null6598*
+
+### Changelog v3.71 → v3.72 (summary)
+
+- **§13: the renderer drains the GPU command ring on web**, which completes the ring's §25 box. Native builds and pages without an adapter carry the records out on the CPU side as before. Loading another program waits until the GPU is done with the last one.
+- **§16:** three lifecycle messages for the hand-over: `gpu-ready`, `gpu-handed-over`, `drain`.
+- **WASM_JIT.md J7.4:** guest barriers and load-acquires become host fences, since the GPU worker writes guest memory. *Deviation* from "barriers are NOPs".
 
 ### Changelog v3.70 → v3.71 (summary)
 
