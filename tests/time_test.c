@@ -238,7 +238,7 @@ static void test_zone(void) {
   }
 
   /* 2024-02-29 12:34:56, a Thursday, day 59. */
-  const int64_t moment = 1709210096;
+  const int64_t moment = 1709210096ll;
   const Message to_calendar = {.command = 101, .data = &moment, .data_size = 8};
   uint8_t calendar[0x20];
   CHECK(vi_command(g_zone, &to_calendar, calendar, 8, &view) == 0);
@@ -261,7 +261,8 @@ static void test_zone(void) {
   CHECK(vi_command(g_zone, &empty, NULL, 0, &view) == CMIF_INVALID_REQUEST);
 }
 
-/* Expected values from Python's datetime. */
+/* Expected values from Python's datetime. The ll matters: MSVC types a plain
+ * 2203977600 as unsigned long, and its negative wraps. */
 static void test_calendar_table(void) {
   static const struct {
     int64_t seconds;
@@ -273,16 +274,16 @@ static void test_calendar_table(void) {
       {-86400, {1969, 12, 31, 0, 0, 0, 0}, 3, 364},
       {951782400, {2000, 2, 29, 0, 0, 0, 0}, 2, 59},
       {978307199, {2000, 12, 31, 23, 59, 59, 0}, 0, 365},
-      {-2203977600, {1900, 2, 28, 0, 0, 0, 0}, 3, 58},
-      {-2203891200, {1900, 3, 1, 0, 0, 0, 0}, 4, 59},
-      {4107542399, {2100, 2, 28, 23, 59, 59, 0}, 0, 58},
-      {4107542400, {2100, 3, 1, 0, 0, 0, 0}, 1, 59},
-      {1735689599, {2024, 12, 31, 23, 59, 59, 0}, 2, 365},
-      {1735689600, {2025, 1, 1, 0, 0, 0, 0}, 3, 0},
-      {13574563200, {2400, 2, 29, 0, 0, 0, 0}, 2, 59},
-      {-14826672000, {1500, 3, 1, 0, 0, 0, 0}, 4, 59},
-      {-62135596800, {1, 1, 1, 0, 0, 0, 0}, 1, 0},
-      {253402300799, {9999, 12, 31, 23, 59, 59, 0}, 5, 364},
+      {-2203977600ll, {1900, 2, 28, 0, 0, 0, 0}, 3, 58},
+      {-2203891200ll, {1900, 3, 1, 0, 0, 0, 0}, 4, 59},
+      {4107542399ll, {2100, 2, 28, 23, 59, 59, 0}, 0, 58},
+      {4107542400ll, {2100, 3, 1, 0, 0, 0, 0}, 1, 59},
+      {1735689599ll, {2024, 12, 31, 23, 59, 59, 0}, 2, 365},
+      {1735689600ll, {2025, 1, 1, 0, 0, 0, 0}, 3, 0},
+      {13574563200ll, {2400, 2, 29, 0, 0, 0, 0}, 2, 59},
+      {-14826672000ll, {1500, 3, 1, 0, 0, 0, 0}, 4, 59},
+      {-62135596800ll, {1, 1, 1, 0, 0, 0, 0}, 1, 0},
+      {253402300799ll, {9999, 12, 31, 23, 59, 59, 0}, 5, 364},
   };
   for (uint32_t i = 0; i < sizeof k_rows / sizeof k_rows[0]; i++) {
     Time_Calendar at;
@@ -296,7 +297,7 @@ static void test_calendar_table(void) {
   }
   Time_Calendar at;
   Time_Calendar_Info info;
-  static const int64_t k_outside[] = {-62135596801, 253402300800, INT64_MIN, INT64_MAX};
+  static const int64_t k_outside[] = {-62135596801ll, 253402300800ll, INT64_MIN, INT64_MAX};
   for (uint32_t i = 0; i < 4; i++) CHECK(!time_to_calendar(k_outside[i], &at, &info));
 
   static const Time_Calendar k_bad[] = {
@@ -314,7 +315,7 @@ static void test_calendar_table(void) {
 
 /* Every day from 1900 to 2100, against a calendar counted by hand. */
 static void test_every_day(void) {
-  int64_t seconds = -2208988800; /* 1900-01-01, a Monday */
+  int64_t seconds = -2208988800ll; /* 1900-01-01, a Monday */
   uint32_t weekday = 1;
   for (uint32_t year = 1900; year <= 2100; year++) {
     const bool leap = (year % 4 == 0 && year != 1900 && year != 2100);
