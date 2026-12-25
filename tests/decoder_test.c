@@ -500,7 +500,9 @@ static void build_uploads(void) {
   upload(SINLINE, 4, 1, VA + SIZE - 2, k_pitch, 1);
   upload(SINLINE, 4, 0, VA, k_pitch, 1);
   method(SINLINE, 0x61, 1);
-  method(SINLINE, 0x6D, 1); /* data nobody launched */
+  /* Data nobody launched, more than an upload's buffer holds. */
+  word(0x60000000u | 0x1FFFu << 16 | SINLINE << 13 | 0x6D);
+  for (uint32_t i = 0; i < 0x1FFF; i++) word(0xFFFFFFFFu);
   submit(0);
 }
 
