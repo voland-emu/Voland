@@ -17,6 +17,41 @@ export const INPUT_TOUCH_BYTES = 128;
 export const OUTPUT_SLOT_BYTES = 32;
 export const SEQLOCK_MAX_READ_RETRIES = 8;
 
+/** Bits of InputPad.buttons, by the Switch's own labels. */
+export const INPUT_BUTTON = {
+  A: 1 << 0,
+  B: 1 << 1,
+  X: 1 << 2,
+  Y: 1 << 3,
+  StickL: 1 << 4,
+  StickR: 1 << 5,
+  L: 1 << 6,
+  R: 1 << 7,
+  ZL: 1 << 8,
+  ZR: 1 << 9,
+  Plus: 1 << 10,
+  Minus: 1 << 11,
+  Left: 1 << 12,
+  Up: 1 << 13,
+  Right: 1 << 14,
+  Down: 1 << 15,
+} as const;
+
+/** Indexes of InputPad.axes: +x right, +y up, full scale 32767. */
+export const INPUT_AXIS = { LeftX: 0, LeftY: 1, RightX: 2, RightY: 3 } as const;
+
+/** The controller a player chose to be; Auto takes the best the program supports. */
+export const INPUT_STYLE = { Auto: 0, Pro: 1, Handheld: 2, JoyDual: 3, JoyLeft: 4, JoyRight: 5 } as const;
+export type InputStyle = (typeof INPUT_STYLE)[keyof typeof INPUT_STYLE];
+
+const FLAG_CONNECTED = 1;
+const FLAG_STYLE_SHIFT = 1;
+
+/** InputPad.flags of a connected controller; 0 is none. */
+export function connectedFlags(style: InputStyle): number {
+  return FLAG_CONNECTED | (style << FLAG_STYLE_SHIFT);
+}
+
 const PAD_BUTTONS = 4;
 const PAD_AXES = 8;
 const PAD_FLAGS = 24;

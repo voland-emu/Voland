@@ -185,10 +185,6 @@ static uint32_t close_handle(Test_Env *env, uint32_t handle) {
   return (uint32_t)env->regs->x[0];
 }
 
-static const Service_Interface k_fake_fsp_interface = {
-    .name = "fsp-srv", .commands = NULL, .command_count = 0};
-static int g_fake_instance_marker;
-
 /* --- ConnectToNamedPort --- */
 
 static void test_connect_to_named_port(Test_Env *env) {
@@ -238,9 +234,6 @@ static void test_libnx_sm_session(Test_Env *env) {
 
   /* GetServiceHandle, registered name: one move handle that resolves to
    * the registered interface/instance. */
-  uint8_t fsp_name[SM_SERVICE_NAME_BYTES] = {'f', 's', 'p', '-', 's', 'r', 'v', 0};
-  CHECK_OK(sm_register_service(&env->emu.sm, fsp_name, &k_fake_fsp_interface,
-                               &g_fake_instance_marker));
   CHECK(send_fixture(env, sm_handle, &k_fixture_get_service_fsp) == HLE_RESULT_SUCCESS);
   view = read_response(env);
   CHECK(view.result == HLE_RESULT_SUCCESS);
@@ -248,8 +241,8 @@ static void test_libnx_sm_session(Test_Env *env) {
   const uint32_t fsp_handle = view.move_handles[0];
   IPC_Session *fsp_session = session_of(env, fsp_handle);
   CHECK(fsp_session != NULL);
-  CHECK(fsp_session->object.interface == &k_fake_fsp_interface);
-  CHECK(fsp_session->object.instance == &g_fake_instance_marker);
+  CHECK(strcmp(fsp_session->object.interface->name, "fsp-srv") == 0);
+  CHECK(fsp_session->object.instance == env->emu.fsp);
 
   /* A command the session's interface lacks: NotImplemented in the CMIF
    * Result; SendSyncRequest itself succeeded (the message was delivered). */

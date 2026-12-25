@@ -1464,6 +1464,13 @@ Dozens of services × dozens of commands makes this the prime candidate for the 
 
 The writer must present **N independent npads with per-controller style bits**, not just player 1 — this is the entire mechanism for same-console multiplayer (§20, surface 2). A writer that only populates the first npad silently breaks every couch co-op title. The §18 input region is already sized for 8 controllers; the obligation is that the HID layout reflects each connected controller's style (handheld / dual / single-L / single-R) and connection state independently. The writer also fills each npad's six-axis state and the touch-screen state from the input region, and drains vibration values and player LEDs into §18's output region (v3.29).
 
+*As landed (v3.66).* `services/hid/`: `hid.{h,c}` has the commands, `npad.{h,c}` turns a pad of the input region into a controller state (pure functions), and `hid_shared_memory.{h,c}` writes the guest's layout. The controllers are sampled every 5 ms of virtual time, in the scheduler's round handler. Samples that fall due together are written under numbers of their own, at most a ring's worth. A sample is a scheduler deadline only while a program holds a style event, so an idle program still skips time.
+   - A controller shows when the program has activated npads and supports both its id and its style, and the player has one connected. A player may ask for a style (§18's flags). If the program does not support it, the first supported one of Pro Controller, pair, handheld, left and right is used. Only the first slot can be handheld.
+   - A single Joy-Con held sideways gets the buttons and stick of the pad turned to match, SL and SR from L and R.
+   - Each vibration band of an output slot is the stronger of the controller's two motors. An unloaded program leaves every slot silent.
+
+   *Deviations:* six-axis states stay empty, though the input region carries motion; so do the debug pad, mouse, keyboard and gesture blocks. Merging two Joy-Con and `DisconnectNpad` are accepted without effect. A style event is also signaled when it is acquired, so that a program reads the styles once. The stick axes of a sideways Joy-Con are not confirmed on hardware.
+
 ### Firmware-free policy
 
 Voland neither requires nor accepts Nintendo firmware. Services that conventionally lean on firmware data get synthesized replacements: `pl:u` shared fonts from open-licensed fonts repackaged into the shared-font format at build time; `time:` timezone rules converted from IANA tzdb at build time; Mii database **synthesized**: procedurally generated defaults, zero Nintendo data — an empty DB makes Mii-consuming titles (Mario Kart class) misbehave, so "stub empty" (v3.2) is revised here. This is a §1.6-adjacent scope rule: contributors proposing "let the user supply firmware dumps" are redirected here — it reintroduces the distribution-and-decryption questions §1.6 exists to avoid, for data we can synthesize.
@@ -1589,6 +1596,10 @@ Games will not boot past the first frame without these, in order:
 3. **IPC** — ConnectToNamedPort, SendSyncRequest
 4. **Threading + sync** — CreateThread, StartThread, SleepThread, WaitSynchronization (thin layer over scheduler)
 5. **`fsp-srv`** — filesystem, RomFS, save data (pre-decrypted NCA per §1.6)
+
+   *As landed (v3.66).* `services/fsp/`: `fsp-srv` opens the program's own RomFS (`OpenDataStorageByCurrentProcess`) as an `IStorage`, read from the file the program was loaded from: the RomFS section of an NCA, or the asset section of an NRO (`nro_open_romfs`). The platform therefore keeps that file readable until the program is unloaded (§15). An NCA whose RomFS section is still encrypted fails to load, with §1.6's explanation. A malformed NRO asset section, or an NCA section layout the loader does not support, costs the program its RomFS, with a warning. Deviations:
+   - There is no SD card, save data, other title's data or patch data yet. Each answers with the error a console gives when it is absent, which libnx's startup accepts for the SD card.
+   - A read takes no virtual time, and it is synchronous: the handler reads the host file in 64 KiB steps.
 6. **`nvdrv:`** — ioctl surface (/dev/nvmap, /dev/nvhost-as-gpu, /dev/nvhost-gpu, /dev/nvhost-ctrl, /dev/nvhost-nvdec, /dev/nvhost-vic), GPFIFO submission → GPU command ring, syncpoints, video decode (§13)
 
    *As landed (v3.58, a stub: nothing is drawn).* `services/nvdrv/`, registered with `sm:` as `nvdrv`, `nvdrv:a`, `nvdrv:s` and `nvdrv:t` over one state. Commands Open, Ioctl, Ioctl2, Ioctl3, Close, Initialize and QueryEvent, plus three allowlisted stubs (SetAruid, SetAruidWithoutCheck, SetGraphicsFirmwareMemoryMarginEnabled). Every command succeeds as CMIF and carries the driver's own error in its payload; an unknown ioctl is NotImplemented, logged. Ioctls are matched on group and number alone, because clients disagree on the direction bits, and the argument is copied back even when the ioctl fails, because event waits return their id along with a timeout.
@@ -1613,7 +1624,7 @@ Games will not boot past the first frame without these, in order:
    - `apm` remembers a configuration per mode and does nothing with it: virtual time has one speed. The mode is always Normal until the docked toggle of the stub upgrade map.
    - Notification switches, screenshots, idle detection, auto sleep and CPU boost are accepted without effect.
    - The audio, display, library applet and debug interfaces open, but every command on them is NotImplemented, logged.
-9. **`hid:`** — shared-memory writer + npad activation (see "hid: is a shared-memory service" above)
+9. **`hid:`** — shared-memory writer + npad activation (see "hid: is a shared-memory service" above, which also says what landed in v3.66)
 10. **`audio:`** — IAudioDevice, IAudioRenderer
 11. **`time:`** — IStaticService (backed by virtual time, §7)
 
@@ -1941,7 +1952,7 @@ The picker methods (`showDirectoryPicker` etc.) are **permanently Chromium-only*
 - **Never** fall back to copying multi-GB game files into OPFS.
 - Large mod packs on non-Chromium follow the same per-session pattern.
 
-Both paths end in `File` objects: a handle's `getFile()` on Chromium, the input element elsewhere. So the CPU Worker receives `File[]` (§16; a title is several NCAs) and reads slices synchronously with `FileReaderSync`, which dedicated workers have. That is how `byte_source`'s synchronous read callback is served on web (§12).
+Both paths end in `File` objects: a handle's `getFile()` on Chromium, the input element elsewhere. So the CPU Worker receives `File[]` (§16; a title is several NCAs) and reads slices synchronously with `FileReaderSync`, which dedicated workers have. That is how `byte_source`'s synchronous read callback is served on web (§12). The worker keeps the file until the next load, because `fsp-srv` reads the RomFS while the program runs (v3.66).
 
 ### OPFS sync access handles
 
@@ -2313,7 +2324,7 @@ INPUT_REGION_BASE: per controller slot (×8, 64 bytes; v3.29 adds motion):
   +0    sequence counter (u32, atomic)   // seqlock
   +4    buttons bitmask  (u32)
   +8    axes             (8 × i16)
-  +24   flags            (u32: connected, npad style §12, profile id)
+  +24   flags            (u32: bit 0 connected, bits 1-3 style, bits 8+ profile id)
   +28   motion sample    (u32: increments per new IMU sample; 0 = no sensor)
   +32   accelerometer    (3 × f32, g)
   +44   gyroscope        (3 × f32, rad/s)
@@ -2325,6 +2336,8 @@ then one touch block (v3.29):
 ```
 
 **Implementation notes (§25 Phase 1).** The touch block is 128 bytes: 8 header bytes plus 10 points of 12 bytes. The region is 640 bytes (8 x 64 + 128), the output region 256. `seqlock_write_begin` uses a sequentially consistent fence, not a release fence: a release fence lets the plain payload stores that follow move above the odd sequence store, and the two-thread stress test in `tests/input_region_test.c` exists to catch exactly that. A reader that stays torn after `SEQLOCK_MAX_READ_RETRIES` (8) reports "not consistent" and the caller keeps its last snapshot. The C reader clamps a touch count above 10, so a hostile writer cannot steer a read outside the block.
+
+**Values (v3.66).** Buttons are numbered as `hid:` numbers them, by the Switch's own labels: A, B, X, Y, left and right stick press, L, R, ZL, ZR, Plus, Minus, Left, Up, Right, Down, from bit 0. The writer has already swapped the face buttons of other pads. Axes 0 to 3 are left x, left y, right x and right y, with up and right positive and full scale 32767. The style is what the player wants to be: 0 automatic, 1 Pro Controller, 2 handheld, 3 a pair of Joy-Con, 4 left, 5 right. `input_region.h` and `bindings/input_region.ts` hold the same numbers, each checked against literals. The web page does not write the region yet.
 
 - **Main thread (writer), each rAF:** bump sequence to odd → write payload → bump to even (release ordering).
 - **CPU Worker `hid:` service (reader), at guest HID poll rate:** read sequence (acquire); if odd, or changed across the payload read, retry. No torn reads, no waiting, no allocation.
@@ -2815,7 +2828,7 @@ Build-verified: both the `native-noop` and `web` presets configure, compile, and
 - [ ] Minimal shader path (stall-on-compile, no cache yet)
 - [ ] Black output from the NVDEC/VIC stub: read the command buffers far enough to find the output surface (§13; zeroed NV12 shows as green)
 - [x] **vi: + buffer queue (nvnflinger)** — the present contract; without it Phase 4 has no screen. *v3.64: §12 item 7 and §13, as landed. Frames are copied by the CPU; composition of several layers is not done.*
-- [ ] fsp-srv (RomFS on decrypted input), hid: **shared-memory writer (N independent npads + style bits — enables same-console multiplayer, §20)**, applet, time (virtual-time-backed). *v3.65: applet and time have landed, with the `set:sys` and `apm` commands and the shared memory SVCs libnx needs (§12 items 8 and 11, as landed). fsp-srv and hid are still to do.*
+- [x] fsp-srv (RomFS on decrypted input), hid: **shared-memory writer (N independent npads + style bits — enables same-console multiplayer, §20)**, applet, time (virtual-time-backed). *v3.65: applet and time have landed, with the `set:sys` and `apm` commands and the shared memory SVCs libnx needs (§12 items 8 and 11, as landed). v3.66: fsp-srv and hid complete the box (§12 item 5 and "hid: is a shared-memory service"). Motion, an SD card and saves are not in it.*
 - [ ] Audio ring + AudioWorkletProcessor output (§14)
 - [ ] Cycles-per-instruction ratio, measured on the first titles that boot (§7)
 
@@ -2948,9 +2961,17 @@ The format of this register is "what could go wrong," not "what will go wrong." 
 
 ---
 
-*Document version: 3.65.0*
+*Document version: 3.66.0*
 *Last updated: December 2026*
 *Maintained by: proxy-alt and Null6598*
+
+### Changelog v3.65 → v3.66 (summary)
+
+- **§25 Phase 4, the startup services box is ticked:** `hid` and `fsp-srv`. Details and deviations in §12 item 5 and "hid: is a shared-memory service", as landed. Tested with synthesized requests, and with a synthesized program that makes libnx's startup sequence through the interpreter, not yet with a real libnx program.
+  - **Headers:** new `fsp_srv.h`, `hid.h`, `npad.h` and `hid_shared_memory.h`. `input_region.h` names the button, axis and style bits (§18). `nro.h` gains `nro_open_romfs`. `emulator.h` gains the program's content, which holds its file open until unload, and the two services' state.
+  - **§15:** the program's file stays readable after the load, on the web and in `voland-cli`. On the web, a load that is refused now unloads the running program too, because its file is already gone.
+  - **Web fix:** the core passed read buffers to the page as signed 32-bit pointers, so a file read into the heap, which lies above 2 GiB, failed.
+  - **Tests:** new `fsp_test`, `npad_test` and `hid_test`; additions to `nro_test`, `input_region_test`, `wasm_entry_test` and `cli_test`; `e2e/romfs.spec.ts` runs a program that reads its RomFS in the browser. That one needs an interpreter build of the core, and skips on the `web` preset's noop backend.
 
 ### Changelog v3.64 → v3.65 (summary)
 

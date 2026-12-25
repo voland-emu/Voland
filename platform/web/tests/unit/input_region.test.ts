@@ -6,10 +6,14 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
+  INPUT_AXIS,
+  INPUT_BUTTON,
   INPUT_SLOT_BYTES,
+  INPUT_STYLE,
   INPUT_TOUCH_BYTES,
   INPUT_TOUCH_MAX_POINTS,
   OUTPUT_SLOT_BYTES,
+  connectedFlags,
   readOutputPad,
   writePad,
   writeTouch,
@@ -29,6 +33,18 @@ test("region sizes match §18 and layout.h", () => {
   assert.equal(INPUT_SLOT_BYTES, 64);
   assert.equal(INPUT_TOUCH_BYTES, 8 + INPUT_TOUCH_MAX_POINTS * 12);
   assert.equal(OUTPUT_SLOT_BYTES, 32);
+});
+
+/* The same literals as test_button_axis_and_style_values in tests/input_region_test.c. */
+test("button, axis and style numbers match input_region.h", () => {
+  assert.deepEqual(INPUT_BUTTON, {
+    A: 0x1, B: 0x2, X: 0x4, Y: 0x8, StickL: 0x10, StickR: 0x20, L: 0x40, R: 0x80,
+    ZL: 0x100, ZR: 0x200, Plus: 0x400, Minus: 0x800, Left: 0x1000, Up: 0x2000, Right: 0x4000, Down: 0x8000,
+  });
+  assert.deepEqual(INPUT_AXIS, { LeftX: 0, LeftY: 1, RightX: 2, RightY: 3 });
+  assert.deepEqual(INPUT_STYLE, { Auto: 0, Pro: 1, Handheld: 2, JoyDual: 3, JoyLeft: 4, JoyRight: 5 });
+  assert.equal(connectedFlags(INPUT_STYLE.Auto), 0x1);
+  assert.equal(connectedFlags(INPUT_STYLE.JoyRight), 0xb);
 });
 
 test("writePad lays fields at the §18 offsets and leaves the sequence even", () => {

@@ -39,6 +39,10 @@ set(SWITCH_CORE_SOURCES
   hle/services/applet/applet.c
   hle/services/time/time_service.c
   hle/services/hid/input_region.c
+  hle/services/hid/npad.c
+  hle/services/hid/hid_shared_memory.c
+  hle/services/hid/hid.c
+  hle/services/fsp/fsp_srv.c
   hle/services/nvdrv/nvdrv.c
   hle/services/nvdrv/syncpoint.c
   hle/services/nvdrv/nvmap.c
@@ -118,6 +122,11 @@ set(SWITCH_CORE_PUBLIC_HEADERS
   hle/services/apm/apm.h
   hle/services/applet/applet.h
   hle/services/time/time_service.h
+  hle/services/hid/input_region.h
+  hle/services/hid/npad.h
+  hle/services/hid/hid_shared_memory.h
+  hle/services/hid/hid.h
+  hle/services/fsp/fsp_srv.h
   hle/services/nvdrv/nvdrv.h
   hle/services/nvdrv/nv_device.h
   hle/services/nvdrv/syncpoint.h

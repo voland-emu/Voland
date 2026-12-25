@@ -23,8 +23,8 @@
  * touch point count above INPUT_TOUCH_MAX_POINTS, so a hostile writer
  * cannot steer a read outside the block.
  *
- * Not the hid: shared-memory writer (guest-visible, Phase 4): this is only
- * the host-side transport that writer will consume.
+ * The guest never sees this region: npad.h turns it into controller states
+ * and hid_shared_memory.h publishes them.
  */
 #ifndef SWITCH_HLE_SERVICES_HID_INPUT_REGION_H
 #define SWITCH_HLE_SERVICES_HID_INPUT_REGION_H
@@ -65,9 +65,47 @@
 #define OUTPUT_LEDS_OFFSET 20u
 #define OUTPUT_RESERVED_OFFSET 24u
 
-/* Bits of Input_Pad.flags. Bits 1.. carry the npad style (§12) and profile
- * id; their encoding belongs to the hid: writer (Phase 4). */
+/* Bits of Input_Pad.flags: bit 0, then the controller the player chose to
+ * be (Input_Style), then the host's profile id, which the core ignores. */
 #define INPUT_FLAG_CONNECTED ((uint32_t)1)
+#define INPUT_FLAG_STYLE_SHIFT 1u
+#define INPUT_FLAG_STYLE_MASK ((uint32_t)7 << INPUT_FLAG_STYLE_SHIFT)
+#define INPUT_FLAG_PROFILE_SHIFT 8u
+
+typedef enum Input_Style {
+  INPUT_STYLE_AUTO = 0, /* the best one the program supports (npad.h) */
+  INPUT_STYLE_PRO = 1,
+  INPUT_STYLE_HANDHELD = 2,
+  INPUT_STYLE_JOY_DUAL = 3,
+  INPUT_STYLE_JOY_LEFT = 4,
+  INPUT_STYLE_JOY_RIGHT = 5,
+} Input_Style;
+
+/* Bits of Input_Pad.buttons, by the Switch's own labels: the writer has
+ * already swapped A/B and X/Y for other pads (§18). The numbering is hid's,
+ * so the common case copies them. Other bits are ignored. */
+#define INPUT_BUTTON_A ((uint32_t)1 << 0)
+#define INPUT_BUTTON_B ((uint32_t)1 << 1)
+#define INPUT_BUTTON_X ((uint32_t)1 << 2)
+#define INPUT_BUTTON_Y ((uint32_t)1 << 3)
+#define INPUT_BUTTON_STICK_L ((uint32_t)1 << 4)
+#define INPUT_BUTTON_STICK_R ((uint32_t)1 << 5)
+#define INPUT_BUTTON_L ((uint32_t)1 << 6)
+#define INPUT_BUTTON_R ((uint32_t)1 << 7)
+#define INPUT_BUTTON_ZL ((uint32_t)1 << 8)
+#define INPUT_BUTTON_ZR ((uint32_t)1 << 9)
+#define INPUT_BUTTON_PLUS ((uint32_t)1 << 10)
+#define INPUT_BUTTON_MINUS ((uint32_t)1 << 11)
+#define INPUT_BUTTON_LEFT ((uint32_t)1 << 12)
+#define INPUT_BUTTON_UP ((uint32_t)1 << 13)
+#define INPUT_BUTTON_RIGHT ((uint32_t)1 << 14)
+#define INPUT_BUTTON_DOWN ((uint32_t)1 << 15)
+
+/* Input_Pad.axes: +x right, +y up, full scale 32767. The rest are 0. */
+#define INPUT_AXIS_LEFT_X 0u
+#define INPUT_AXIS_LEFT_Y 1u
+#define INPUT_AXIS_RIGHT_X 2u
+#define INPUT_AXIS_RIGHT_Y 3u
 
 typedef struct Input_Pad {
   uint32_t buttons;

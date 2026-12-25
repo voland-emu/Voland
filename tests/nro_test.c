@@ -196,6 +196,57 @@ static void test_assets(void) {
   fixture_buffer_free(&image);
 }
 
+static Error open_romfs(const Fixture_Buffer *image, uint64_t cut, Byte_Source_Slice *out) {
+  static Byte_Source source; /* outlives the call: the slice points at it */
+  source = byte_source_from_memory(image->bytes, image->size - cut);
+  NRO nro;
+  CHECK_OK(nro_open(&source, &nro));
+  return nro_open_romfs(&nro, out);
+}
+
+static void test_romfs(void) {
+  static const char k_romfs[] = "the RomFS image";
+  Fixture_NRO_Params params = default_params();
+  params.append_assets = true;
+  params.romfs = k_romfs;
+  params.romfs_size = sizeof k_romfs;
+  Fixture_Buffer image;
+  fixture_build_nro(&params, &image);
+  Byte_Source_Slice romfs;
+  CHECK_OK(open_romfs(&image, 0, &romfs));
+  char got[sizeof k_romfs];
+  CHECK(romfs.source.size == sizeof k_romfs);
+  CHECK_OK(byte_source_read(&romfs.source, 0, got, sizeof got));
+  CHECK(memcmp(got, k_romfs, sizeof got) == 0);
+
+  /* One byte short, and a section cut inside its header. */
+  CHECK_CODE(open_romfs(&image, 1, &romfs), RESULT_INVALID_ARGUMENT);
+  const uint64_t section = image.size - FIXTURE_NRO_ROMFS_OFFSET - sizeof k_romfs;
+  CHECK_CODE(open_romfs(&image, image.size - section - FIXTURE_NRO_ASSET_HEADER_SIZE + 1, &romfs),
+             RESULT_INVALID_ARGUMENT);
+
+  uint8_t *header = image.bytes + section;
+  uint8_t *range = header + FIXTURE_NRO_ASSET_OFFSET_ROMFS;
+  fixture_put_le64(range, UINT64_MAX);
+  CHECK_CODE(open_romfs(&image, 0, &romfs), RESULT_INVALID_ARGUMENT);
+  fixture_put_le64(range, FIXTURE_NRO_ROMFS_OFFSET);
+  fixture_put_le64(range + 8, UINT64_MAX); /* offset + size would wrap */
+  CHECK_CODE(open_romfs(&image, 0, &romfs), RESULT_INVALID_ARGUMENT);
+  fixture_put_le64(range + 8, 0);
+  CHECK_CODE(open_romfs(&image, 0, &romfs), RESULT_NOT_FOUND);
+  fixture_put_le64(range + 8, sizeof k_romfs);
+  CHECK_OK(open_romfs(&image, 0, &romfs));
+  fixture_put_le32(header + FIXTURE_NRO_ASSET_OFFSET_VERSION, 1);
+  CHECK_CODE(open_romfs(&image, 0, &romfs), RESULT_INVALID_ARGUMENT);
+  fixture_buffer_free(&image);
+
+  params.append_assets = false;
+  fixture_build_nro(&params, &image);
+  CHECK_CODE(open_romfs(&image, 0, &romfs), RESULT_NOT_FOUND);
+  CHECK_CODE(nro_open_romfs(NULL, &romfs), RESULT_INVALID_ARGUMENT);
+  fixture_buffer_free(&image);
+}
+
 static void test_probe(void) {
   Fixture_NRO_Params params = default_params();
   Fixture_Buffer image;
@@ -250,6 +301,7 @@ int main(void) {
   test_segments();
   test_empty_optional_segments();
   test_assets();
+  test_romfs();
   test_probe();
   test_rejections();
   printf("[" CHECK_NAME "] ok\n");

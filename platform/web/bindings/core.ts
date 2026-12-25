@@ -52,7 +52,8 @@ export interface SwitchCoreExports {
 
   /* Read by the core's EM_JS voland_source_read (core/stubs/wasm_entry.c):
    * copy `size` bytes at `offset` of the selected file into linear memory
-   * at `outPtr` synchronously; return 0 on success, non-zero on failure. */
+   * at `outPtr` synchronously; return 0 on success, non-zero on failure.
+   * Stays set until the next load: a program reads its RomFS as it runs. */
   volandSource: { read: (offset: number, outPtr: number, size: number) => number } | null;
 }
 

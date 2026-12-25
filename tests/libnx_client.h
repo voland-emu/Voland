@@ -44,6 +44,13 @@ static inline void read_guest(uint64_t gva, void *out, uint64_t size) {
   CHECK_OK(vmm_read_block(emu.vmm, gva, out, size));
 }
 
+/* What `source` reads must stay as it is until the program is unloaded. */
+static inline void load_source(const Byte_Source *source) {
+  CHECK_OK(emulator_load_program(&emu, source, 0));
+  g_thread = &emu.main_thread;
+  g_scratch = emu.process.main_thread_stack.base;
+}
+
 static inline void load_program(void) {
   static uint8_t text[0x1000];
   for (size_t i = 0; i < sizeof(text); i += 4) memcpy(text + i, "\x00\x00\x00\x14", 4); /* b . */
@@ -51,13 +58,11 @@ static inline void load_program(void) {
   memset(&params, 0, sizeof(params));
   params.text = text;
   params.text_size = sizeof(text);
-  Fixture_Buffer image;
+  static Fixture_Buffer image; /* the emulator reads it until unload */
+  fixture_buffer_free(&image);
   fixture_build_nro(&params, &image);
   const Byte_Source source = byte_source_from_memory(image.bytes, image.size);
-  CHECK_OK(emulator_load_nro(&emu, &source, 0));
-  fixture_buffer_free(&image);
-  g_thread = &emu.main_thread;
-  g_scratch = emu.process.main_thread_stack.base;
+  load_source(&source);
 }
 
 typedef struct Buffer {
@@ -77,6 +82,7 @@ typedef struct Message {
   Buffer in[2], out[2];
   bool no_slack;    /* declare no more data than there is, unlike libnx */
   bool as_pointers; /* auto buffers go through X/C instead of A/B */
+  bool in_statics;  /* the in buffers are pointers and have no A twin */
 } Message;
 
 static inline void put32(uint8_t *buf, uint32_t *offset, uint32_t value) {
@@ -103,7 +109,8 @@ static inline void build_message(const Message *m, uint8_t buf[FIXTURE_IPC_BUFFE
   const uint32_t words =
       m->no_slack ? (8u + 16u + m->data_size) / 4u /* the header is at 8, its data at 16 */
                   : (16u + 16u + m->data_size + 2u * m->out_count + 3u) / 4u;
-  put32(buf, &offset, 4u | statics << 16 | m->in_count << 20 | m->out_count << 24);
+  const uint32_t in_maps = m->in_statics ? 0 : m->in_count;
+  put32(buf, &offset, 4u | statics << 16 | in_maps << 20 | m->out_count << 24);
   put32(buf, &offset, words | (m->out_count ? 2u + m->out_count : 0u) << 10 |
                           (special ? 0x80000000u : 0u));
   if (special) {
@@ -112,12 +119,12 @@ static inline void build_message(const Message *m, uint8_t buf[FIXTURE_IPC_BUFFE
     for (uint32_t i = 0; i < m->handle_count; i++) put32(buf, &offset, m->handles[i]);
   }
   for (uint32_t i = m->plain_in; i < m->in_count; i++) {
-    const Buffer b = m->as_pointers ? m->in[i] : none;
+    const Buffer b = m->as_pointers || m->in_statics ? m->in[i] : none;
     put32(buf, &offset, (uint32_t)((b.gva >> 36) & 0x3Fu) << 6 |
                             (uint32_t)((b.gva >> 32) & 0xFu) << 12 | (uint32_t)b.size << 16);
     put32(buf, &offset, (uint32_t)b.gva);
   }
-  for (uint32_t i = 0; i < m->in_count; i++) {
+  for (uint32_t i = 0; i < in_maps; i++) {
     put_map_descriptor(buf, &offset, m->as_pointers && i >= m->plain_in ? none : m->in[i]);
   }
   for (uint32_t i = 0; i < m->out_count; i++) {

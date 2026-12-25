@@ -200,6 +200,8 @@ typedef struct Fixture_NRO_Params {
   uint32_t mod0_offset;
   uint32_t flags;
   bool append_assets;    /* an "ASET" section after the image */
+  const void *romfs;     /* in that section, at FIXTURE_NRO_ROMFS_OFFSET */
+  size_t romfs_size;
 } Fixture_NRO_Params;
 
 #define FIXTURE_NRO_HEADER_SIZE 0x80u
@@ -216,6 +218,9 @@ typedef struct Fixture_NRO_Params {
 #define FIXTURE_NRO_OFFSET_MODULE_ID 0x40u
 #define FIXTURE_NRO_MODULE_ID_SIZE 0x20u
 #define FIXTURE_NRO_ASSET_HEADER_SIZE 0x38u
+#define FIXTURE_NRO_ASSET_OFFSET_VERSION 0x04u
+#define FIXTURE_NRO_ASSET_OFFSET_ROMFS 0x28u /* offset, size: u64 each */
+#define FIXTURE_NRO_ROMFS_OFFSET 0x50u /* past the header and some of an icon */
 /* The start branch the builder writes: `b #0x80`, over the header to the
  * first byte of `text`. */
 #define FIXTURE_NRO_START_BRANCH 0x14000020u
