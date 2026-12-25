@@ -106,12 +106,28 @@ static void test_wraparound(void) {
     framebuffer_consume(ticket);
   }
   CHECK(word_at(0) == 2 && word_at(4) == 2);
+  CHECK(framebuffer_published_count() == 2);
   set_counters(UINT32_MAX);
   publish_byte(1); /* publish wraps to 0 */
   publish_byte(2);
   CHECK(framebuffer_begin() == NULL);
   CHECK(framebuffer_acquire(&info, &pixels, &ticket) && ticket == 1 && pixels[0] == 2);
   framebuffer_consume(ticket);
+}
+
+static void test_publish_test_frame(void) {
+  set_counters(0);
+  CHECK(framebuffer_published_count() == 0);
+  CHECK_OK(framebuffer_publish_test_frame());
+  CHECK(framebuffer_published_count() == 1);
+  Framebuffer_Info info;
+  const uint8_t *pixels = NULL;
+  uint32_t ticket = 0;
+  CHECK(framebuffer_acquire(&info, &pixels, &ticket));
+  CHECK(info.width == FRAMEBUFFER_TEST_FRAME_WIDTH && info.height == FRAMEBUFFER_TEST_FRAME_HEIGHT);
+  CHECK_OK(framebuffer_publish_test_frame());
+  CHECK(!error_is_ok(framebuffer_publish_test_frame())); /* both slots taken */
+  CHECK(framebuffer_published_count() == 2);
 }
 
 static void check_rejected(Framebuffer_Info info) {
@@ -197,11 +213,14 @@ int main(void) {
   CHECK_CODE(framebuffer_publish(&INFO), RESULT_INVALID_ARGUMENT);
   CHECK(!framebuffer_acquire(&info, &pixels, &ticket));
   framebuffer_consume(0);
+  CHECK(framebuffer_published_count() == 0);
+  CHECK_CODE(framebuffer_publish_test_frame(), RESULT_INVALID_ARGUMENT);
 
   CHECK_OK(layout_create());
   test_wire_layout();
   test_backpressure_and_newest();
   test_wraparound();
+  test_publish_test_frame();
   test_rejects();
 #if !defined(_WIN32)
   test_concurrent();

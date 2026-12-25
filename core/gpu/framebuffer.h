@@ -67,12 +67,24 @@ uint8_t *framebuffer_begin(void);
  * or format out of range, no free slot, or no live layout. */
 Error framebuffer_publish(const Framebuffer_Info *info);
 
+/* Producer: publishes a fixed 1280x720 diagnostic picture (quadrants red,
+ * green / blue, white) through the two calls above, so a frontend can show
+ * that its path from the slots to the screen works before any guest frame
+ * exists. Errors as framebuffer_publish(). */
+#define FRAMEBUFFER_TEST_FRAME_WIDTH 1280u
+#define FRAMEBUFFER_TEST_FRAME_HEIGHT 720u
+Error framebuffer_publish_test_frame(void);
+
 /* Consumer: the newest frame not yet consumed. False if there is none.
  * Otherwise fills *out_info and *out_pixels and sets *out_ticket, which goes
  * to framebuffer_consume() once the pixels have been read. Older
  * unconsumed frames are skipped. */
 bool framebuffer_acquire(Framebuffer_Info *out_info, const uint8_t **out_pixels,
                          uint32_t *out_ticket);
+
+/* Frames published so far: the counter itself, so it wraps at 2^32. 0 with
+ * no live layout. */
+uint32_t framebuffer_published_count(void);
 
 /* Consumer: stores the ticket into `consume`, freeing every slot up to it.
  * The caller must not touch the pixels afterwards. */

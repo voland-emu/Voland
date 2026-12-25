@@ -80,6 +80,27 @@ Error framebuffer_publish(const Framebuffer_Info *info) {
   return OK;
 }
 
+Error framebuffer_publish_test_frame(void) {
+  static const uint8_t quadrants[4][LAYOUT_FRAMEBUFFER_BYTES_PER_PIXEL] = {
+      {255, 0, 0, 255}, {0, 255, 0, 255}, {0, 0, 255, 255}, {255, 255, 255, 255}};
+  uint8_t *pixel = framebuffer_begin();
+  if (!pixel) {
+    return ERR(RESULT_INVALID_ARGUMENT, "framebuffer_publish_test_frame: no live layout or free slot");
+  }
+  for (uint32_t y = 0; y < FRAMEBUFFER_TEST_FRAME_HEIGHT; y++) {
+    for (uint32_t x = 0; x < FRAMEBUFFER_TEST_FRAME_WIDTH; x++) {
+      const uint32_t quadrant = (y >= FRAMEBUFFER_TEST_FRAME_HEIGHT / 2u ? 2u : 0u) +
+                                (x >= FRAMEBUFFER_TEST_FRAME_WIDTH / 2u ? 1u : 0u);
+      memcpy(pixel, quadrants[quadrant], sizeof quadrants[quadrant]);
+      pixel += sizeof quadrants[quadrant];
+    }
+  }
+  const Framebuffer_Info info = {.width = FRAMEBUFFER_TEST_FRAME_WIDTH,
+                                 .height = FRAMEBUFFER_TEST_FRAME_HEIGHT,
+                                 .format = FRAMEBUFFER_FORMAT_RGBA8};
+  return framebuffer_publish(&info);
+}
+
 bool framebuffer_acquire(Framebuffer_Info *out_info, const uint8_t **out_pixels,
                          uint32_t *out_ticket) {
   const Memory_Layout *layout = layout_get();
@@ -94,6 +115,12 @@ bool framebuffer_acquire(Framebuffer_Info *out_info, const uint8_t **out_pixels,
   *out_pixels = slot_pixels(layout, slot);
   *out_ticket = publish;
   return true;
+}
+
+uint32_t framebuffer_published_count(void) {
+  const Memory_Layout *layout = layout_get();
+  if (!layout) return 0;
+  return atomic_load_explicit(counter_at(layout, FRAMEBUFFER_PUBLISH_OFFSET), memory_order_acquire);
 }
 
 void framebuffer_consume(uint32_t ticket) {

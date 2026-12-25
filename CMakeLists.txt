@@ -10,6 +10,8 @@ project(Voland
 set(CPU_BACKEND "noop" CACHE STRING "CPU backend: noop|interpreter|ballistic")
 set_property(CACHE CPU_BACKEND PROPERTY STRINGS noop interpreter ballistic)
 
+# webgpu links a pinned Dawn into voland-cli (platform/cli/Dawn.cmake). auto
+# has no native renderer yet and downloads nothing.
 set(GPU_BACKEND "auto" CACHE STRING "GPU backend: webgpu|vulkan|metal|d3d12|auto")
 set_property(CACHE GPU_BACKEND PROPERTY STRINGS webgpu vulkan metal d3d12 auto)
 
@@ -106,6 +108,15 @@ if(EMSCRIPTEN)
 endif()
 
 add_subdirectory(core)
+
+# voland-cli, the native headless runner (section 17). Dawn is a C++ library,
+# so linking it needs a C++ compiler; Voland has no C++ source.
+if(NOT EMSCRIPTEN)
+  if(GPU_BACKEND STREQUAL "webgpu")
+    enable_language(CXX)
+  endif()
+  add_subdirectory(platform/cli)
+endif()
 
 #
 # Optional: tests (Phase 0 ships with a smoke test only)

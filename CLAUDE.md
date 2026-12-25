@@ -1,7 +1,7 @@
 # CLAUDE.md
 
 Voland: Nintendo Switch emulator, web-first (WASM/WebGPU), C11 core, thin
-platform layers. The authoritative design is `docs/DESIGN.md` (v3.59.0).
+platform layers. The authoritative design is `docs/DESIGN.md` (v3.60.0).
 Read §1 before any task. Read the section governing your task before
 writing code — section numbers are cited below.
 
@@ -93,6 +93,10 @@ adjacent.
 # Native (noop backend, default)
 cmake --preset native-noop && cmake --build --preset native-noop
 ctest --preset native-noop
+
+# voland-cli with WebGPU (downloads a pinned Dawn; needs a C++ compiler)
+cmake --preset native-cli && cmake --build --preset native-cli
+ctest --preset native-cli
 
 # Web (Emscripten; flags per DESIGN.md §24 — do not alter without a
 # same-PR §24 update)
