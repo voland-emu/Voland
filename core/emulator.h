@@ -20,8 +20,12 @@
 #include "hle/kernel/scheduler.h"
 #include "hle/kernel/thread.h"
 #include "hle/loader/byte_source.h"
+#include "hle/services/apm/apm.h"
+#include "hle/services/applet/applet.h"
 #include "hle/services/nvdrv/nvdrv.h"
+#include "hle/services/set/set_sys.h"
 #include "hle/services/sm/sm.h"
+#include "hle/services/time/time_service.h"
 #include "hle/services/vi/vi.h"
 
 /* Scratch for one bootstrap: the ExeFS directory plus the largest
@@ -49,18 +53,23 @@ typedef struct Emulator
    * hle.sm_object is bound to this at emulator_create() time. */
   SM_Context sm;
 
-  /* nvdrv (nvdrv.h) and vi (vi.h), registered with `sm`. Several hundred
-   * KiB, so they live in an arena made at emulator_create() rather than in
-   * this struct, which callers put on the stack. Reset on unload; the
-   * scheduler's round handler drains nvdrv's completions, then runs vi's
-   * vsync. */
+  /* The services with state, registered with `sm` (set:sys has none).
+   * Several hundred KiB, so they live in an arena made at emulator_create()
+   * rather than in this struct, which callers put on the stack. Reset on
+   * unload. The scheduler's round handler drains nvdrv's completions, then
+   * runs vi's vsync. */
   Arena service_arena;
   Nvdrv_Context *nvdrv;
   VI_Context *vi;
+  APM_Context *apm;
+  Applet_Context *applet;
+  Time_Context *time;
 
-  /* Guest physical pages (§4) and the loaded process (§12). `process`
-   * is valid only while `program_loaded` is true. */
+  /* Guest physical pages (§4): the title's, and those services own and it
+   * maps (hle.shared_pages). Then the loaded process (§12), valid
+   * only while `program_loaded` is true. */
   Page_Allocator pages;
+  Page_Allocator shared_pages;
   Process process;
   bool program_loaded;
 
@@ -109,6 +118,11 @@ Error emulator_load_program(Emulator *emulator, const Byte_Source *nca, uint64_t
  * RESULT_INVALID_ARGUMENT. Not for NCAs: use emulator_load_program(), which
  * dispatches here for NROs. */
 Error emulator_load_nro(Emulator *emulator, const Byte_Source *nro, uint64_t aslr_seed);
+
+/* The host's wall clock, in POSIX seconds, for time:u (time_service.h). Call
+ * it after a load and after emulator_resume. A program that never gets one
+ * starts at TIME_DEFAULT_EPOCH. No-op if nothing is loaded. */
+void emulator_set_wall_clock(Emulator *emulator, int64_t posix_seconds);
 
 /* The §6 driver entry: scheduler_run_slice over the loaded program's
  * threads (scheduler.h). host_now_ns is the driver's monotonic clock.

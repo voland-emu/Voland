@@ -64,8 +64,13 @@ typedef struct Page_Allocator {
  * layout's guest_ram_size (requires layout_create()). */
 Error page_allocator_init(Page_Allocator *out, uint64_t base_pa, uint64_t size_bytes);
 
-/* Convenience: the allocator that spans all of guest RAM. */
-Error page_allocator_init_guest_ram(Page_Allocator *out);
+/* The two allocators §4 calls for, which split guest RAM at
+ * LAYOUT_GUEST_RAM_SHARED_BASE_PA. Below it is the title's memory: images,
+ * heap, stacks, TLS. Above it is what services own and the title maps
+ * (shared_memory.h), so the title cannot run them out of pages, nor they
+ * the title. */
+Error page_allocator_init_title(Page_Allocator *out);
+Error page_allocator_init_shared(Page_Allocator *out);
 
 /* Allocates `page_count` contiguous pages; `*out_pa` receives the first
  * page's guest physical address. Checks the freelist first (first-fit): a

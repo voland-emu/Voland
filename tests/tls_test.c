@@ -212,6 +212,32 @@ static void test_exhaustion(VMM_Context *vmm, Page_Allocator *pages) {
   tls_allocator_teardown(&tls);
 }
 
+/* The guest may map its own memory in this region (MapSharedMemory). */
+static void test_mapping_in_the_way(VMM_Context *vmm, Page_Allocator *pages) {
+  TLS_Allocator tls;
+  const Address_Region region = {REGION_BASE, 6 * PAGE};
+  CHECK_OK(tls_allocator_init(&tls, vmm, pages, region));
+  uint64_t gva = 0;
+  for (uint32_t i = 0; i < TLS_BLOCKS_PER_PAGE; i++) CHECK_OK(tls_allocate(&tls, &gva));
+  CHECK_OK(vmm_map(vmm, REGION_BASE + PAGE, 0x500000, 2 * PAGE, VMM_PERM_R));
+  CHECK_OK(vmm_map(vmm, REGION_BASE + 5 * PAGE, 0x500000, 4 * PAGE, VMM_PERM_R));
+  for (uint32_t i = 0; i < 2 * TLS_BLOCKS_PER_PAGE; i++) {
+    CHECK_OK(tls_allocate(&tls, &gva));
+    CHECK(gva == REGION_BASE + (3 + i / TLS_BLOCKS_PER_PAGE) * PAGE +
+                     (i % TLS_BLOCKS_PER_PAGE) * TLS_BLOCK_BYTES);
+  }
+  CHECK(tls_is_allocated(&tls, gva) && !tls_is_allocated(&tls, REGION_BASE + PAGE));
+  /* The rest is taken up to the region's end and past it. */
+  CHECK_CODE(tls_allocate(&tls, &gva), RESULT_OUT_OF_MEMORY);
+  CHECK(tls.page_count == 3);
+  tls_allocator_teardown(&tls);
+  VMM_Region_Info info;
+  CHECK_OK(vmm_query(vmm, REGION_BASE + PAGE, &info));
+  CHECK(info.is_mapped && info.base_gva == REGION_BASE + PAGE && info.size == 2 * PAGE);
+  CHECK_OK(vmm_unmap(vmm, REGION_BASE + PAGE, 2 * PAGE));
+  CHECK_OK(vmm_unmap(vmm, REGION_BASE + 5 * PAGE, 4 * PAGE));
+}
+
 int main(void) {
   CHECK_OK(layout_create());
   VMM_Context *vmm = vmm_create();
@@ -223,6 +249,7 @@ int main(void) {
   test_allocation_order(vmm, &pages);
   test_blocks_are_zeroed(vmm, &pages);
   test_exhaustion(vmm, &pages);
+  test_mapping_in_the_way(vmm, &pages);
 
   vmm_destroy(vmm);
   layout_destroy();

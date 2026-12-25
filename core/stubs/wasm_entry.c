@@ -47,6 +47,7 @@ EXPORT uint32_t emulator_slice_stop_reason_ffi(void);
 EXPORT double emulator_slice_stop_pc_ffi(void);
 EXPORT void emulator_pause_ffi(void);
 EXPORT void emulator_resume_ffi(void);
+EXPORT void emulator_set_wall_clock_ffi(double posix_seconds);
 EXPORT int emulator_publish_test_frame_ffi(void);
 EXPORT uintptr_t layout_get_ffi(void);
 EXPORT int emulator_load_program_ffi(double size, uint32_t aslr_seed);
@@ -292,6 +293,16 @@ EXPORT void emulator_resume_ffi(void)
 {
   if (g_initialised)
     emulator_resume(&g_emulator);
+}
+
+/* The wall clock for time:u (emulator.h), as Date.now() / 1000. NaN and
+ * values no calendar reaches are ignored. */
+#define FFI_MAX_POSIX_SECONDS 253402300799.0 /* 9999-12-31 23:59:59 UTC */
+
+EXPORT void emulator_set_wall_clock_ffi(double posix_seconds)
+{
+  if (g_initialised && posix_seconds >= 0 && posix_seconds <= FFI_MAX_POSIX_SECONDS)
+    emulator_set_wall_clock(&g_emulator, (int64_t)posix_seconds);
 }
 
 /* Diagnostic: publishes one 1280x720 test frame through the real §6

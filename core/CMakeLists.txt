@@ -27,11 +27,17 @@ set(SWITCH_CORE_SOURCES
   hle/kernel/svc_thread.c
   hle/kernel/event.c
   hle/kernel/transfer_memory.c
+  hle/kernel/shared_memory.c
   hle/kernel/svc_sync.c
   hle/kernel/tls.c
   hle/kernel/thread.c
   hle/kernel/scheduler.c
+  hle/services/service_handles.c
   hle/services/sm/sm.c
+  hle/services/set/set_sys.c
+  hle/services/apm/apm.c
+  hle/services/applet/applet.c
+  hle/services/time/time_service.c
   hle/services/hid/input_region.c
   hle/services/nvdrv/nvdrv.c
   hle/services/nvdrv/syncpoint.c
@@ -99,13 +105,19 @@ set(SWITCH_CORE_PUBLIC_HEADERS
   hle/kernel/address_space.h
   hle/kernel/process.h
   hle/kernel/svc_memory.h
+  hle/kernel/shared_memory.h
   hle/kernel/svc_info.h
   hle/kernel/ipc.h
   hle/kernel/svc_ipc.h
   hle/kernel/tls.h
   hle/kernel/thread.h
   hle/kernel/scheduler.h
+  hle/services/service_handles.h
   hle/services/sm/sm.h
+  hle/services/set/set_sys.h
+  hle/services/apm/apm.h
+  hle/services/applet/applet.h
+  hle/services/time/time_service.h
   hle/services/nvdrv/nvdrv.h
   hle/services/nvdrv/nv_device.h
   hle/services/nvdrv/syncpoint.h

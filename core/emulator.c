@@ -9,7 +9,40 @@
 #include "hle/loader/nro.h"
 #include "hle/kernel/svc_sync.h"
 
+#include <stddef.h>
 #include <string.h>
+
+/* Room for each service's state, wherever the arena has to align it. */
+#define SERVICE_ARENA_BYTES                                                                \
+  (sizeof(Nvdrv_Context) + sizeof(VI_Context) + sizeof(APM_Context) + sizeof(Applet_Context) + \
+   sizeof(Time_Context) + SERVICE_CONTEXT_COUNT * _Alignof(max_align_t))
+#define SERVICE_CONTEXT_COUNT 5u
+
+/* False if the arena could not be made. */
+static bool create_services(Emulator* out) {
+  if (!arena_create(&out->service_arena, SERVICE_ARENA_BYTES)) return false;
+  out->nvdrv = ARENA_ALLOC(&out->service_arena, Nvdrv_Context);
+  out->vi = ARENA_ALLOC(&out->service_arena, VI_Context);
+  out->apm = ARENA_ALLOC(&out->service_arena, APM_Context);
+  out->applet = ARENA_ALLOC(&out->service_arena, Applet_Context);
+  out->time = ARENA_ALLOC(&out->service_arena, Time_Context);
+  if (!out->nvdrv || !out->vi || !out->apm || !out->applet || !out->time) return false;
+
+  nvdrv_init(out->nvdrv, &out->hle);
+  vi_init(out->vi, &out->hle, out->nvdrv);
+  apm_init(out->apm);
+  applet_init(out->applet, &out->hle, out->vi);
+  time_service_init(out->time, &out->hle);
+  const Error registered[] = {
+      nvdrv_register(out->nvdrv, &out->sm),         vi_register(out->vi, &out->sm),
+      apm_register(out->apm, &out->sm),             applet_register(out->applet, &out->sm),
+      time_service_register(out->time, &out->sm),   set_sys_register(&out->sm),
+  };
+  for (size_t i = 0; i < sizeof(registered) / sizeof(registered[0]); i++) {
+    SWITCH_ASSERT_ALWAYS(error_is_ok(registered[i]), "a service did not register with a new sm");
+  }
+  return true;
+}
 
 Error emulator_create(Emulator* out) {
   if (!out) {
@@ -46,16 +79,19 @@ Error emulator_create(Emulator* out) {
     return ERR(RESULT_OUT_OF_MEMORY, "emulator_create: CPU backend failed to init");
   }
 
-  /* 4. Guest physical pages (§4): all of guest RAM, handed out by the
-   * bootstrap and later the memory HLE. */
-  const Error pages_err = page_allocator_init_guest_ram(&out->pages);
-  SWITCH_ASSERT_ALWAYS(error_is_ok(pages_err), "page allocator over guest RAM failed");
+  /* 4. Guest physical pages (§4): the title's part of guest RAM, handed out
+   * by the bootstrap and the memory SVCs, and the shared part, handed out by
+   * services. */
+  Error pages_err = page_allocator_init_title(&out->pages);
+  if (error_is_ok(pages_err)) pages_err = page_allocator_init_shared(&out->shared_pages);
+  SWITCH_ASSERT_ALWAYS(error_is_ok(pages_err), "page allocators over guest RAM failed");
 
   /* 5. HLE context + svc/undefined hooks. `&out->process` is valid
    * before emulator_load_program() populates it - same pattern as
    * `out->cpu_state` above being handed `&out->hle` before
    * hle_context_init() has even run (see hle.h's doc comment). */
   hle_context_init(&out->hle, out->cpu_backend, out->vmm, &out->process, &out->pages);
+  out->hle.shared_pages = &out->shared_pages;
   out->hle.scheduler = &out->scheduler;
   thread_pool_init(&out->threads);
   out->hle.threads = &out->threads;
@@ -68,22 +104,11 @@ Error emulator_create(Emulator* out) {
   sm_context_init(&out->sm);
   out->hle.sm_object = sm_make_service_object(&out->sm);
 
-  /* 7. Services with state of their own (nvdrv.h), registered with sm. */
-  if (arena_create(&out->service_arena,
-                   sizeof(Nvdrv_Context) + sizeof(VI_Context) + _Alignof(VI_Context))) {
-    out->nvdrv = ARENA_ALLOC(&out->service_arena, Nvdrv_Context);
-    out->vi = ARENA_ALLOC(&out->service_arena, VI_Context);
-  }
-  if (!out->nvdrv || !out->vi) {
+  /* 7. Services, registered with sm. */
+  if (!create_services(out)) {
     emulator_destroy(out);
     return ERR(RESULT_OUT_OF_MEMORY, "emulator_create: service arena");
   }
-  nvdrv_init(out->nvdrv, &out->hle);
-  const Error nvdrv_err = nvdrv_register(out->nvdrv, &out->sm);
-  SWITCH_ASSERT_ALWAYS(error_is_ok(nvdrv_err), "nvdrv did not register with an empty sm");
-  vi_init(out->vi, &out->hle, out->nvdrv);
-  const Error vi_err = vi_register(out->vi, &out->sm);
-  SWITCH_ASSERT_ALWAYS(error_is_ok(vi_err), "vi did not register with a nearly empty sm");
 
   log_info("[emulator] created (backend=%s %s)",
            out->cpu_backend->name,
@@ -180,8 +205,9 @@ static Error start_main_thread(Emulator* emulator) {
 
 /* Every per-process thread object and handle goes: the scheduler first
  * (it points into the pool), then the pool (its threads' TLS blocks and
- * CPU states), then vi's state, which refers to nvdrv's, then nvdrv's, then
- * the handle table and the events they held. */
+ * CPU states), then the services' states (vi's before nvdrv's, which it
+ * refers to), then the handle table and the events and shared memory they
+ * held. */
 static void reset_threads(Emulator* emulator) {
   scheduler_reset(&emulator->scheduler);
   const Thread_Env env = {
@@ -191,10 +217,21 @@ static void reset_threads(Emulator* emulator) {
       .hle = &emulator->hle,
   };
   thread_pool_reset(&emulator->threads, &env);
+  applet_reset(emulator->applet);
   vi_reset(emulator->vi);
   nvdrv_reset(emulator->nvdrv);
+  apm_reset(emulator->apm);
+  time_service_reset(emulator->time);
   hle_reset_process_state(&emulator->hle);
   memset(&emulator->main_thread, 0, sizeof(emulator->main_thread));
+}
+
+/* Undoes a bootstrap and everything since. */
+static void release_process(Emulator* emulator) {
+  reset_threads(emulator);
+  process_teardown(&emulator->process, emulator->vmm, &emulator->pages);
+  page_allocator_reset(&emulator->pages);
+  page_allocator_reset(&emulator->shared_pages);
 }
 
 /* Step 4's last move, common to every format: arm the single CPU_State with
@@ -205,9 +242,7 @@ static Error arm_loaded_process(Emulator* emulator) {
       process_enter_main_thread(&emulator->process, emulator->cpu_backend, emulator->cpu_state);
   if (error_is_ok(err)) err = start_main_thread(emulator);
   if (!error_is_ok(err)) {
-    reset_threads(emulator);
-    process_teardown(&emulator->process, emulator->vmm, &emulator->pages);
-    page_allocator_reset(&emulator->pages);
+    release_process(emulator);
     return err;
   }
   emulator->program_loaded = true;
@@ -326,10 +361,13 @@ Error emulator_load_nro(Emulator* emulator, const Byte_Source* nro_source, uint6
 
 void emulator_unload_program(Emulator* emulator) {
   if (!emulator || !emulator->program_loaded) return;
-  reset_threads(emulator);
-  process_teardown(&emulator->process, emulator->vmm, &emulator->pages);
-  page_allocator_reset(&emulator->pages);
+  release_process(emulator);
   emulator->program_loaded = false;
+}
+
+void emulator_set_wall_clock(Emulator* emulator, int64_t posix_seconds) {
+  if (!emulator || !emulator->program_loaded) return;
+  time_service_set_wall_clock(emulator->time, posix_seconds, scheduler_now(&emulator->scheduler));
 }
 
 Scheduler_Slice emulator_run_slice(Emulator* emulator, uint32_t slice_ms, uint64_t host_now_ns) {

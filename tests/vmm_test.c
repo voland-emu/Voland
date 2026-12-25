@@ -399,6 +399,28 @@ static void test_guest_to_host(VMM_Context *vmm)
   CHECK_OK(vmm_unmap(vmm, GVA_A, 3 * VMM_PAGE_SIZE));
 }
 
+static void test_physical_to_host(VMM_Context *vmm)
+{
+  const uint64_t ram = layout_get()->guest_ram_size;
+  uint8_t *host = NULL;
+  CHECK_OK(vmm_physical_to_host(vmm, PA_B, 2 * VMM_PAGE_SIZE, &host));
+  CHECK(host == physical(PA_B));
+  CHECK_OK(vmm_physical_to_host(vmm, ram - 1, 1, &host));
+  CHECK(host == physical(ram - 1));
+  CHECK_OK(vmm_physical_to_host(vmm, 0, ram, &host));
+  CHECK(host == physical(0));
+
+  CHECK_CODE(vmm_physical_to_host(NULL, 0, 1, &host), RESULT_INVALID_ARGUMENT);
+  CHECK_CODE(vmm_physical_to_host(vmm, 0, 1, NULL), RESULT_INVALID_ARGUMENT);
+  CHECK_CODE(vmm_physical_to_host(vmm, 0, 0, &host), RESULT_INVALID_ARGUMENT);
+  CHECK_CODE(vmm_physical_to_host(vmm, ram, 1, &host), RESULT_INVALID_ARGUMENT);
+  CHECK_CODE(vmm_physical_to_host(vmm, ram - 1, 2, &host), RESULT_INVALID_ARGUMENT);
+  CHECK_CODE(vmm_physical_to_host(vmm, 0, ram + 1, &host), RESULT_INVALID_ARGUMENT);
+  CHECK_CODE(vmm_physical_to_host(vmm, UINT64_MAX, 2, &host), RESULT_INVALID_ARGUMENT);
+  CHECK_CODE(vmm_physical_to_host(vmm, 2, UINT64_MAX, &host), RESULT_INVALID_ARGUMENT);
+  CHECK(host == physical(0)); /* untouched by a failure */
+}
+
 static void test_query(VMM_Context *vmm)
 {
   VMM_Region_Info info;
@@ -578,6 +600,7 @@ int main(void)
   test_cross_page_access(vmm);
   test_block_copies(vmm);
   test_guest_to_host(vmm);
+  test_physical_to_host(vmm);
   test_query(vmm);
   test_l2_exhaustion_and_recycling(vmm);
   test_inline_matches_checked(vmm);

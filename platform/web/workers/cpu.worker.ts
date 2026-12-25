@@ -104,6 +104,8 @@ const SOURCE_READ_FAILED = 1;
  * seed arrives with the settings UI. */
 const ASLR_DISABLED = 0;
 
+const MS_PER_SECOND = 1000;
+
 /** Reads a NUL-terminated C string out of linear memory. */
 function readCString(memory: WebAssembly.Memory, ptr: number): string {
   const bytes = new Uint8Array(memory.buffer, ptr, LOAD_ERROR_MESSAGE_BYTES);
@@ -142,6 +144,12 @@ function loadProgram(file: File): LoadOutcome {
   } finally {
     core.volandSource = null;
   }
+}
+
+/** Sets the guest's clocks (core/hle/services/time): the core reads no clock
+ * itself, and its virtual time stands still while paused. */
+function sendWallClock(c: SwitchCoreExports): void {
+  c._emulator_set_wall_clock_ffi(Date.now() / MS_PER_SECOND);
 }
 
 /* ---- §6 driver host -------------------------------------------------- */
@@ -231,6 +239,7 @@ self.addEventListener("message", (event: MessageEvent<MainToCPUMessage>) => {
     /* A running loop picks the new program up at its next slice; the bump
      * ends an idle wait that belonged to the old one. */
     if (outcome.code === ResultCode.Ok && core !== null && control !== null) {
+      sendWallClock(core);
       startDriving(core, control);
       bumpWake();
     }
@@ -240,7 +249,10 @@ self.addEventListener("message", (event: MessageEvent<MainToCPUMessage>) => {
   if (msg.type === "pause" || msg.type === "resume") {
     if (core === null) return;
     if (msg.type === "pause") core._emulator_pause_ffi();
-    else core._emulator_resume_ffi();
+    else {
+      core._emulator_resume_ffi();
+      sendWallClock(core);
+    }
     bumpWake();
     return;
   }

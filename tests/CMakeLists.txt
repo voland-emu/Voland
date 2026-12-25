@@ -174,6 +174,13 @@ foreach(vi_unit_test block_linear_test parcel_test buffer_queue_test)
   add_test(NAME ${vi_unit_test} COMMAND ${vi_unit_test})
 endforeach()
 
+# The services libnx opens before main (§12), and shared memory (§4).
+foreach(startup_test shared_memory_test set_sys_test apm_test applet_test time_test)
+  add_executable(${startup_test} ${startup_test}.c)
+  target_link_libraries(${startup_test} PRIVATE switch_core loader_fixtures)
+  add_test(NAME ${startup_test} COMMAND ${startup_test})
+endforeach()
+
 add_executable(vi_test vi_test.c)
 target_link_libraries(vi_test PRIVATE switch_core loader_fixtures)
 add_test(NAME vi_test COMMAND vi_test)

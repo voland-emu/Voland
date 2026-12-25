@@ -18,6 +18,7 @@ void hle_context_init(HLE_Context *context, const CPU_Backend *backend,
   context->vmm = vmm;
   context->process = process;
   context->pages = pages;
+  context->shared_pages = NULL;
   context->svc_call_count = 0;
   context->scheduler = NULL;
   context->threads = NULL;
@@ -28,6 +29,7 @@ void hle_context_init(HLE_Context *context, const CPU_Backend *backend,
   /* Storage from the caller, not yet ours: nothing in it to release. */
   ipc_session_table_init(&context->sessions);
   transfer_memory_pool_init(&context->transfer_memory);
+  shared_memory_pool_init(&context->shared_memory);
   hle_reset_process_state(context);
 }
 
@@ -37,6 +39,7 @@ void hle_reset_process_state(HLE_Context *context)
   handle_table_init(&context->handles);
   event_pool_init(&context->events);
   svc_release_all_transfer_memory(context);
+  svc_release_all_shared_memory(context);
   context->next_sync_seq = 0;
   ipc_session_table_reset(&context->sessions);
 }
@@ -203,6 +206,12 @@ void hle_on_svc(CPU_State *cpu_state, uint32_t swi, void *userdata)
     break;
   case 0x12:
     hle_svc_clear_event(context, cpu_state);
+    break;
+  case 0x13:
+    hle_svc_map_shared_memory(context, cpu_state);
+    break;
+  case 0x14:
+    hle_svc_unmap_shared_memory(context, cpu_state);
     break;
   case 0x15:
     hle_svc_create_transfer_memory(context, cpu_state);

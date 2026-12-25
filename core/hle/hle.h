@@ -32,6 +32,7 @@
 #include "hle/kernel/ipc.h"
 #include "hle/kernel/page_allocator.h"
 #include "hle/kernel/process.h"
+#include "hle/kernel/shared_memory.h"
 #include "hle/kernel/transfer_memory.h"
 
 /* Switch OS result codes (subset relevant to Phase 0). Horizon Result
@@ -92,6 +93,10 @@ typedef struct HLE_Context
   VMM_Context *vmm;      /* softmmu (§5); the only guest-memory gateway memory SVCs use */
   Process *process;      /* the loaded process (§12); valid once emulator_load_program() has run */
   Page_Allocator *pages; /* guest physical pages (§4), shared with the bootstrap */
+  /* Pages for memory that services own and the guest maps (§4 HLE
+   * carve-out). Bound by the owner (emulator.c), which also resets it on
+   * unload; NULL until then. */
+  Page_Allocator *shared_pages;
   /* The process's handle table (handle_table.h, v3.49): every handle
    * the guest holds, whatever it names. Per-process: emptied by
    * hle_context_init and by hle_reset_process_state, which the program
@@ -107,6 +112,9 @@ typedef struct HLE_Context
   /* Transfer memory objects (transfer_memory.h); named from `handles`.
    * Per-process, like `handles`. */
   Transfer_Memory_Pool transfer_memory;
+  /* Shared memory objects and where the guest maps them (shared_memory.h);
+   * named from `handles`. Per-process, like `handles`. */
+  Shared_Memory_Pool shared_memory;
   /* The order equal-priority mutex and condvar waiters are woken in
    * (svc_sync.c); per-process. */
   uint64_t next_sync_seq;
@@ -134,8 +142,9 @@ void hle_context_init(HLE_Context *context, const CPU_Backend *backend,
                       VMM_Context *vmm, Process *process, Page_Allocator *pages);
 
 /* Drops every per-process HLE object held here (the handle table, the
- * session storage, the events and the transfer memory; the owner resets
- * the thread pool itself).
+ * session storage, the events, the transfer memory and the shared memory,
+ * unmapping what the guest still has mapped; the owner resets the thread
+ * pool itself).
  * Called on program unload; the next program starts with no handles.
  *
  * Releasing transfer memory gives its source ranges their permission back,

@@ -185,6 +185,18 @@ static void debug_record_borrow(VMM_Context *ctx, uint64_t gva, uint64_t size) {
 }
 #endif
 
+Error vmm_physical_to_host(VMM_Context *ctx, uint64_t guest_pa, uint64_t size,
+                           uint8_t **host_ptr) {
+  if (!ctx || !host_ptr || size == 0) {
+    return ERR(RESULT_INVALID_ARGUMENT, "vmm_physical_to_host: NULL or empty argument");
+  }
+  if (guest_pa >= ctx->guest_ram_size || size > ctx->guest_ram_size - guest_pa) {
+    return ERR(RESULT_INVALID_ARGUMENT, "vmm_physical_to_host: range outside guest RAM");
+  }
+  *host_ptr = (uint8_t *)(uintptr_t)(ctx->guest_ram_base + guest_pa);
+  return OK;
+}
+
 void vmm_borrow_scope_begin(VMM_Context *ctx) {
 #ifdef VMM_DEBUG_BORROWS
   SWITCH_ASSERT_ALWAYS(ctx != NULL, "vmm_borrow_scope_begin: ctx is NULL");

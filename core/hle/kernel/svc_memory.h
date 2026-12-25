@@ -1,12 +1,13 @@
 /**
- * Memory SVCs: SetHeapSize, MapMemory, UnmapMemory, QueryMemory and
- * CreateTransferMemory - a thin layer over vmm (§5), the process's address
- * space (address_space.h) and the guest physical page allocator
- * (page_allocator.h). Phase 1, §25 checkbox 5; §12 priority list item 2.
+ * Memory SVCs: SetHeapSize, MapMemory, UnmapMemory, QueryMemory,
+ * CreateTransferMemory, MapSharedMemory and UnmapSharedMemory - a thin
+ * layer over vmm (§5), the process's address space (address_space.h) and
+ * the guest physical page allocator (page_allocator.h). Phase 1, §25 checkbox 5; §12 priority list item 2.
  *
  * Scope. The first four are the ones the checkbox and the priority list
  * both name; CreateTransferMemory (0x15) joined them in Phase 3 because
- * libnx's nvInitialize calls it before nvdrv's own Initialize.
+ * libnx's nvInitialize calls it before nvdrv's own Initialize, and the
+ * shared memory pair (0x13, 0x14) in Phase 4 for hid and time.
  * MapTransferMemory (0x51) and UnmapTransferMemory (0x52) stay
  * HLE_RESULT_NOT_IMPLEMENTED: they are the receiving process's half, libnx
  * marks them privileged, and Voland's services are not guest processes.
@@ -21,7 +22,7 @@
  * rule 2 is about not copying emulator code, and does not reach reading
  * the platform's own published ABI). §12's dispatch table comment says
  * arguments arrive in W0-W7/X0-X7 in C parameter order; that is NOT
- * uniformly true for these five - three of them have an out-pointer as
+ * uniformly true for these seven - three of them have an out-pointer as
  * their first C parameter, and libnx's raw asm stubs shift the real
  * scalar argument down into the register the pointer would have occupied
  * rather than passing the (meaningless, caller-local) pointer to the
@@ -59,6 +60,16 @@
  *                 out: W0 = Result, W1 = handle (untouched on failure)
  *                 (X0 is never read by the kernel, same reasoning as
  *                 SetHeapSize's X0)
+ *
+ *   MapSharedMemory
+ *                 C: Result(Handle handle, void* addr, size_t size, u32 perm)
+ *                 in:  W0 = handle, X1 = addr, X2 = size, W3 = perm
+ *                 out: W0 = Result
+ *
+ *   UnmapSharedMemory
+ *                 C: Result(Handle handle, void* addr, size_t size)
+ *                 in:  W0 = handle, X1 = addr, X2 = size
+ *                 out: W0 = Result
  *
  * MapMemory/UnmapMemory semantics (libnx's doc comment on svcMapMemory,
  * corroborated by the switchbrew SVC page): "Mainly used for adding guard
@@ -124,6 +135,28 @@
  *     was given this way, the object must count that service's reference:
  *     until then the guest may reuse the range at the same time.
  *
+ * MapSharedMemory and UnmapSharedMemory (shared_memory.h; order of checks
+ * from the behavior of Atmosphere's open-source kernel). First failure
+ * wins, nothing changed on any failure:
+ *       addr not page-aligned              HLE_RESULT_INVALID_POINTER
+ *       size 0 or not a page multiple      HLE_RESULT_INVALID_SIZE
+ *       addr + size wraps                  HLE_RESULT_INVALID_MEMORY_STATE
+ *       perm not 1 (R) or 3 (RW)  (Map)    HLE_RESULT_INVALID_NEW_MEMORY_PERMISSION
+ *       not a shared memory handle         HLE_RESULT_INVALID_HANDLE
+ *       range outside address_space.aslr, or touching the alias or heap
+ *         region                           HLE_RESULT_INVALID_MEMORY_RANGE
+ *       size not the object's              HLE_RESULT_INVALID_SIZE
+ *       perm not the object's     (Map)    HLE_RESULT_INVALID_NEW_MEMORY_PERMISSION
+ *       a page already mapped     (Map)    HLE_RESULT_INVALID_MEMORY_STATE
+ *       object not mapped at addr (Unmap)  HLE_RESULT_INVALID_MEMORY_STATE
+ *       SHARED_MEMORY_MAX_MAPPINGS live    HLE_RESULT_OUT_OF_MEMORY
+ *   - A mapping outlives its handle. libnx picks addr at random from the
+ *     whole ASLR region, so it can land in the stack or TLS regions: TLS
+ *     pages step around it (tls.h), and MapMemory already refuses mapped
+ *     pages.
+ *   - QueryMemory reports HLE_MEMTYPE_SHARED with attr 0 and the mapping's
+ *     permission, in every region.
+ *
  * QueryMemory on transfer memory. Inside a locked source range it reports
  * the type the range had before (HLE_MEMTYPE_HEAP or
  * HLE_MEMTYPE_CODE_STATIC: Horizon keeps the source's state, and 0x0D and
@@ -165,6 +198,7 @@ typedef enum HLE_Memory_Type {
   HLE_MEMTYPE_UNMAPPED = 0x00,       /* address_space.h: outside every region, or unmapped within one */
   HLE_MEMTYPE_CODE_STATIC = 0x03,    /* address_space.code */
   HLE_MEMTYPE_HEAP = 0x05,           /* address_space.heap, not currently borrowed out */
+  HLE_MEMTYPE_SHARED = 0x06,         /* a MapSharedMemory mapping, wherever it is */
   HLE_MEMTYPE_WEIRD_MAPPED_MEM = 0x07, /* address_space.heap, borrowed out via MapMemory (Perm_None) */
   HLE_MEMTYPE_MAPPED_MEMORY = 0x0B, /* address_space.stack, a live MapMemory alias */
   HLE_MEMTYPE_THREAD_LOCAL = 0x0C,  /* address_space.tls_io */
@@ -205,6 +239,8 @@ void hle_svc_map_memory(HLE_Context *context, CPU_State *cpu_state);
 void hle_svc_unmap_memory(HLE_Context *context, CPU_State *cpu_state);
 void hle_svc_query_memory(HLE_Context *context, CPU_State *cpu_state);
 void hle_svc_create_transfer_memory(HLE_Context *context, CPU_State *cpu_state);
+void hle_svc_map_shared_memory(HLE_Context *context, CPU_State *cpu_state);
+void hle_svc_unmap_shared_memory(HLE_Context *context, CPU_State *cpu_state);
 
 /* Ends the transfer memory in `slot`: its source range becomes RW again and
  * the slot FREE. For svc_close_handle (svc_thread.c), which has already
@@ -216,5 +252,10 @@ bool svc_release_transfer_memory(HLE_Context *context, uint32_t slot);
  * context->process when no slot is live: hle_context_init runs it, over an
  * emptied pool, before either need exist. */
 void svc_release_all_transfer_memory(HLE_Context *context);
+
+/* Unmaps every shared memory mapping and frees every object, for
+ * hle_reset_process_state. Same rule for an empty pool. The pages go back
+ * when the owner resets context->shared_pages. */
+void svc_release_all_shared_memory(HLE_Context *context);
 
 #endif /* SWITCH_HLE_KERNEL_SVC_MEMORY_H */

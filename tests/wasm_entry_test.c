@@ -152,6 +152,22 @@ static void test_running_pause_resume(void) {
   CHECK(heartbeat() == vt_ms() && heartbeat() > paused_at);
 }
 
+/* Date.now() / 1000 reaches the guest's clocks; what is no time does not. */
+static void test_wall_clock(void) {
+  build_nro(A64_B_SELF, NULL, 0);
+  load_ok();
+  const Time_Context *time = g_emulator.time;
+  CHECK(time->clock.offset == TIME_DEFAULT_EPOCH);
+  emulator_set_wall_clock_ffi(1700000000.75);
+  CHECK(time->clock.offset + time->clock.timestamp.seconds == 1700000000);
+  const int64_t offset = time->clock.offset;
+  static const double k_bad[] = {-1.0, NAN, INFINITY, 1e300};
+  for (size_t i = 0; i < sizeof(k_bad) / sizeof(k_bad[0]); i++) emulator_set_wall_clock_ffi(k_bad[i]);
+  CHECK(time->clock.offset == offset);
+  load_ok(); /* a new program: the worker sends it again */
+  CHECK(time->clock.offset == TIME_DEFAULT_EPOCH);
+}
+
 static void test_fault_reports_pc(void) {
   const uint32_t prog[] = {A64_NOP, A64_NOP, A64_UDF_0};
   build_nro(A64_B_CODE, prog, 3);
@@ -204,6 +220,7 @@ int main(void) {
   test_test_frame();
   test_without_emulator();
   test_running_pause_resume();
+  test_wall_clock();
   test_fault_reports_pc();
   fixture_buffer_free(&g_image);
   puts("[wasm_entry_test] passed");

@@ -14,10 +14,10 @@
  * stays mapped (the physical page could not be returned anyway,
  * page_allocator.h); it is reused by the next allocation.
  *
- * Placement: page n lives at region.base + n * VMM_PAGE_SIZE. The tls_io
- * region is shared with transfer memory later (§12); a region allocator
- * that interleaves the two is that work's business - until then TLS pages
- * grow upward from the region base and nothing else is placed there.
+ * Placement: pages go upward from the region base, each at the next address
+ * that nothing is mapped at. The guest may map shared memory anywhere in
+ * the ASLR region outside alias and heap (svc_memory.h), so also here; a
+ * new page steps over such a mapping, as Horizon's does.
  *
  * Contents: a block is zeroed when allocated, matching the kernel (a
  * fresh thread's IPC buffer is empty). Nothing here reads the block
@@ -62,6 +62,7 @@ typedef struct TLS_Allocator {
   Page_Allocator *pages; /* borrowed; physical pages for new TLS pages */
   Address_Region region; /* the process's tls_io region */
   TLS_Page mapped[TLS_MAX_PAGES];
+  uint64_t next_gva;      /* where to look for the next page's address */
   uint32_t page_count;    /* pages mapped so far */
   uint32_t blocks_in_use; /* across all pages */
 } TLS_Allocator;

@@ -121,6 +121,13 @@ static void check_commit_page(uint64_t guest_pa)
   CHECK(page[0] == 0x5A);
 }
 
+static void check_fresh_bases(uint64_t title, uint64_t shared)
+{
+  CHECK(layout_guest_ram_fresh_base(0) == title);
+  CHECK(layout_guest_ram_fresh_base(LAYOUT_GUEST_RAM_SHARED_BASE_PA - 1) == title);
+  CHECK(layout_guest_ram_fresh_base(LAYOUT_GUEST_RAM_SHARED_BASE_PA) == shared);
+}
+
 static void test_guest_ram_commit(void)
 {
   /* No live layout. */
@@ -148,17 +155,19 @@ static void test_guest_ram_commit(void)
   CHECK(page_state(ram - VMM_PAGE_SIZE) == MEM_RESERVE);
 #endif
 
-  /* The fresh base follows the highest commit and never falls. The rejected
-   * ranges above did not move it. */
-  CHECK(layout_guest_ram_fresh_base() == 0);
+  /* Each part's fresh base follows the highest commit in it and never
+   * falls. The rejected ranges above did not move them. */
+  const uint64_t split = LAYOUT_GUEST_RAM_SHARED_BASE_PA;
+  CHECK(split + LAYOUT_GUEST_RAM_SHARED_SIZE == ram && split > LAYOUT_GUEST_RAM_HLE_CARVEOUT_BASE_PA);
+  check_fresh_bases(0, split);
   check_commit_page(0);
-  CHECK(layout_guest_ram_fresh_base() == VMM_PAGE_SIZE);
+  check_fresh_bases(VMM_PAGE_SIZE, split);
   check_commit_page(LAYOUT_GUEST_RAM_HLE_CARVEOUT_BASE_PA);
-  CHECK(layout_guest_ram_fresh_base() == LAYOUT_GUEST_RAM_HLE_CARVEOUT_BASE_PA + VMM_PAGE_SIZE);
-  check_commit_page(ram - VMM_PAGE_SIZE);
-  CHECK(layout_guest_ram_fresh_base() == ram);
+  check_fresh_bases(LAYOUT_GUEST_RAM_HLE_CARVEOUT_BASE_PA + VMM_PAGE_SIZE, split);
+  check_commit_page(ram - VMM_PAGE_SIZE); /* leaves the title's part alone */
+  check_fresh_bases(LAYOUT_GUEST_RAM_HLE_CARVEOUT_BASE_PA + VMM_PAGE_SIZE, ram);
   CHECK(layout_guest_ram_commit(0, VMM_PAGE_SIZE).code == RESULT_OK);
-  CHECK(layout_guest_ram_fresh_base() == ram);
+  check_fresh_bases(LAYOUT_GUEST_RAM_HLE_CARVEOUT_BASE_PA + VMM_PAGE_SIZE, ram);
 
 #if defined(_WIN32)
   /* Exactly the committed ranges changed state; their neighbors didn't. */
@@ -168,9 +177,12 @@ static void test_guest_ram_commit(void)
 #endif
 
   layout_destroy();
-  CHECK(layout_guest_ram_fresh_base() == 0);
+  CHECK(layout_guest_ram_fresh_base(0) == 0 && layout_guest_ram_fresh_base(split) == 0);
   CHECK(layout_create().code == RESULT_OK); /* a new layout is all fresh again */
-  CHECK(layout_guest_ram_fresh_base() == 0);
+  check_fresh_bases(0, split);
+  /* One commit across the split raises both. */
+  CHECK(layout_guest_ram_commit(split - VMM_PAGE_SIZE, 3 * VMM_PAGE_SIZE).code == RESULT_OK);
+  check_fresh_bases(split, split + 2 * VMM_PAGE_SIZE);
   layout_destroy();
 }
 

@@ -30,12 +30,12 @@ Error page_allocator_init(Page_Allocator *out, uint64_t base_pa, uint64_t size_b
   return OK;
 }
 
-Error page_allocator_init_guest_ram(Page_Allocator *out) {
-  const Memory_Layout *layout = layout_get();
-  if (!layout) {
-    return ERR(RESULT_INVALID_ARGUMENT, "page_allocator_init_guest_ram: no live layout");
-  }
-  return page_allocator_init(out, 0, layout->guest_ram_size);
+Error page_allocator_init_title(Page_Allocator *out) {
+  return page_allocator_init(out, 0, LAYOUT_GUEST_RAM_SHARED_BASE_PA);
+}
+
+Error page_allocator_init_shared(Page_Allocator *out) {
+  return page_allocator_init(out, LAYOUT_GUEST_RAM_SHARED_BASE_PA, LAYOUT_GUEST_RAM_SHARED_SIZE);
 }
 
 Error page_allocator_allocate(Page_Allocator *allocator, uint64_t page_count,
@@ -93,7 +93,7 @@ Error page_allocator_allocate_tracked(Page_Allocator *allocator, uint64_t page_c
     return ERR(RESULT_INVALID_ARGUMENT, "page_allocator_allocate_tracked: NULL argument");
   }
   /* Read first: the allocation's own commit raises it. */
-  const uint64_t fresh_base = layout_guest_ram_fresh_base();
+  const uint64_t fresh_base = layout_guest_ram_fresh_base(allocator ? allocator->base_pa : 0);
   const Error err = page_allocator_allocate(allocator, page_count, out_pa);
   if (!error_is_ok(err)) return err;
   const uint64_t size_bytes = page_count << VMM_PAGE_BITS;

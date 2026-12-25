@@ -50,15 +50,19 @@
  * (3285 MiB in the 4 GB arrangement); the applet and system pools belong
  * to the OS, which Voland's HLE replaces. The carve-out follows the pool
  * and holds guest pages that system services own on hardware (pl:u fonts,
- * hid:, time: and applet shared memory); page_allocator gains the split
- * with its first HLE-owned consumer (hid:, Phase 4). Guest physical
+ * hid:, time: and applet shared memory) in its last
+ * LAYOUT_GUEST_RAM_SHARED_SIZE bytes. The rest of it is slack that title
+ * pages which Horizon does not charge (TLS) may use, so the memory GetInfo
+ * reports free is really allocatable. Guest physical
  * address n is linear-memory offset guest_ram_base + n. Page-aligned per
  * §4/§5. */
 #define LAYOUT_GUEST_RAM_APPLICATION_POOL_SIZE ((uint64_t)3285 * LAYOUT_MIB)
 #define LAYOUT_GUEST_RAM_HLE_CARVEOUT_SIZE ((uint64_t)48 * LAYOUT_MIB)
 #define LAYOUT_GUEST_RAM_HLE_CARVEOUT_BASE_PA LAYOUT_GUEST_RAM_APPLICATION_POOL_SIZE
+#define LAYOUT_GUEST_RAM_SHARED_SIZE ((uint64_t)32 * LAYOUT_MIB)
 #define LAYOUT_GUEST_RAM_SIZE \
   (LAYOUT_GUEST_RAM_APPLICATION_POOL_SIZE + LAYOUT_GUEST_RAM_HLE_CARVEOUT_SIZE) /* 3333 MiB */
+#define LAYOUT_GUEST_RAM_SHARED_BASE_PA (LAYOUT_GUEST_RAM_SIZE - LAYOUT_GUEST_RAM_SHARED_SIZE)
 
 /* Softmmu L1 page table: 8192 entries * 8 bytes (§5). L2 tables are
  * allocated on demand from an arena in Phase 1 and are not part of the
@@ -189,11 +193,15 @@ const Memory_Layout* layout_get(void);
 Error layout_guest_ram_commit(uint64_t guest_pa, uint64_t size);
 
 /* The guest physical address from which guest RAM has never been committed
- * in this layout and still reads as zero. Below it, a page may hold old
+ * in this layout and still reads as zero, for the part of guest RAM that
+ * holds `guest_pa`: the title's or the shared one, split at
+ * LAYOUT_GUEST_RAM_SHARED_BASE_PA. One value for both would make a shared
+ * page at the top mark the whole heap as used, and the next SetHeapSize
+ * clear it all. Below it, a page may hold old
  * bytes. Each commit raises it to the end of the range at least, so read it
- * before committing. Starts at 0, except on Emscripten, where a layout
+ * before committing. Starts at the part's base, except on Emscripten, where a layout
  * placed over reused heap memory starts past the reused part. Conservative:
  * a gap skipped by a commit counts as used. 0 if no layout is live. */
-uint64_t layout_guest_ram_fresh_base(void);
+uint64_t layout_guest_ram_fresh_base(uint64_t guest_pa);
 
 #endif /* SWITCH_COMMON_LAYOUT_H */
