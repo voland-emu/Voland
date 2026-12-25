@@ -264,6 +264,9 @@ voland/
       block_linear.{h,c}     # GOB and block offsets, untiling
       gpu.h  gpu.c
       command_stream.{h,c}   # versioned command records for the GPU ring, and the ring (§13)
+      decoder.{h,c}          # channels' queues: pushbuffers → command records (§13)
+      executor.{h,c}         # carries records out on the CPU until the GPU worker does
+      maxwell.h              # class, method and field numbers
       push_buffer.{h,c}      # GPFIFO entries and method headers
       macro.{h,c}            # the 3D engine's macro processor
       completion.{h,c}       # GPU→CPU completion ring: syncpoints/fences (§13)
@@ -1610,8 +1613,8 @@ Games will not boot past the first frame without these, in order:
    - `/dev/nvmap`: 4096 reference-counted objects over memory the guest supplies. An id and a handle are the same number, since there is one process.
    - `/dev/nvhost-ctrl`: syncpoint reads, the CPU increment, and 64 event slots (§13).
    - `/dev/nvhost-ctrl-gpu`: the Tegra X1's constants, and a GPU clock on virtual time.
-   - `/dev/nvhost-as-gpu`: reservations and mappings, recorded but not translated; Phase 4's `gmmu` builds on them.
-   - `/dev/nvhost-gpu`: channels. A submission completes at once (§13).
+   - `/dev/nvhost-as-gpu`: reservations and mappings, which `core/gpu/memory/gmmu` translates (v3.70).
+   - `/dev/nvhost-gpu`: channels. A submission is queued, and decoded from the next scheduler round on (v3.70, §13).
    - `/dev/nvhost-nvdec` and `/dev/nvhost-vic` (v3.62): one implementation for both. A submission completes at once and nothing is decoded (§13 "Video decode").
 
    *Deviations:* SYNCPT_WAIT and SYNCPT_WAITEX block on hardware; a handler may not (§7), so an unreached fence is an immediate Timeout, logged. Changing the kind of part of a mapping is NotSupported. Mapped memory is not marked DeviceShared. Default GPU address ranges are Voland's own, and the guest reads them through GET_VA_REGIONS. The two references disagree on ALLOC_AS_EX's field order, so whichever field holds a valid page size is taken. *Transfer memory:* Initialize checks only that the handle `nvInitialize` passes is open. It keeps no reference and never touches the memory, so closing the handle unlocks the range (§12 "Handle table"). Not yet tried with a real libnx program.
@@ -1671,15 +1674,21 @@ flowchart LR
 
 Command records reference guest memory (vertex/index/uniform data, textures) by guest physical ranges resolved by the CPU-side decoder; the GPU Worker reads them through its guest-RAM view. Record format is versioned so the two workers can never silently disagree.
 
-*As landed (v3.69), the parts of the decoder that stand alone. Nothing uses them yet: the decoder that connects them to `nvhost-gpu` is next, and submissions still complete unread.*
+*As landed (v3.69), the parts of the decoder that stand alone:*
 - **`core/gpu/command_stream.{h,c}`**: the ring and version 1 of its records, for syncpoints, semaphores, inline writes, copies and color clears ([GPU_COMMAND_STREAM.md](GPU_COMMAND_STREAM.md)). Records vary in size, so this is its own ring, not `common/ring_buffer`. The region has a 64-byte header in front of its 4 MiB (§4), so that the capacity stays a power of two.
 - **`core/gpu/memory/gmmu.{h,c}`**: a GPU address to guest physical ranges, through the mapping table and then the softmmu. *Deviation:* the table is one sorted list of mappings (8192, over all address spaces), not page tables. A lookup happens per segment or surface, not per access, and page tables would cost memory for every 4 KiB page.
 - **`core/gpu/push_buffer.{h,c}`**: GPFIFO entries, and pushbuffer words to method writes. Looking at a word and accepting it are separate steps, so a method that cannot be carried out yet is offered again.
 - **`core/gpu/macro.{h,c}`**: an interpreter for the 3D engine's macros. It can stop at any instruction, for a parameter or a write that was refused, and go on later without repeating a write. A macro is stopped after 2^20 instructions.
 
+*As landed (v3.70), what connects them:*
+- **`core/gpu/decoder.{h,c}`**: each channel has a queue of 4096 items (segments, input fences, output fences), which `nvhost-gpu` fills and the scheduler's round handler works through, 2^18 words or macro instructions a round, channels in turn. A full queue is Busy, which libnx retries. Method writes keep the engines' registers, and those that do something become records: channel and engine semaphores, syncpoint increments, inline uploads, constant buffer updates, copy engine transfers and color clears. A wait stops its channel, and only that one. While decoding is left, idle time passes a round at a time instead of being skipped. When the ring is full, the method is offered again later.
+- **Output fences.** A submission's fence is normally reached by its own commands. If they do not get there, because a segment is not mapped or a method is not known, the decoder issues the rest, so that no program waits forever for work that was skipped. A closed channel's fences are reached too.
+- **`core/gpu/executor.{h,c}`**: carries the records out on the CPU, in the CPU worker, right after decoding. *Deviation:* the GPU worker is meant to drain the ring. It takes over once it has a renderer, and until then the CPU worker is still the completion ring's only producer. Clears support the 8-bit RGBA and BGRA formats, with and without alpha and sRGB, and RGB565. As WebAssembly on an Apple M-series machine, a 1280x720 clear or copy takes about 1.2 ms, and a clear of some channels only about 6 ms.
+- **Not there yet**, each logged once per channel and skipped: draws, compute, 2D blits, depth and stencil clears, copies that rearrange components, semaphore arithmetic, and blocks that are not one GOB wide and deep. Counters read 0. The one firmware call deko3d makes (writing a chip register) reports success and does nothing.
+
 **The reverse path: completions and syncpoints.** The command ring is CPU→GPU; fences need GPU→CPU. Games synchronise on **syncpoints** — u32 counters incremented on GPU work completion, waited on through nvhost-ctrl events. A small **GPU completion ring** (same SPSC discipline, opposite direction, in the §4 layout) carries `(syncpoint_id, value)` records from the GPU Worker back; the CPU Worker drains it at scheduler-tick cadence and signals the corresponding kernel wait objects. Each push also bumps the CPU Worker's wake word, so an idle CPU Worker wakes at once (§6). The vsync event games wait on is the same mechanism driven by the frame pacer.
 
-*As landed (v3.58).* `core/gpu/completion.{h,c}`: a 64-byte header (write index, read index) and 4096 records of 8 bytes. A record means "this syncpoint has reached at least `value`", so a producer facing a full ring can merge records. `syncpoint.{h,c}` holds 192 syncpoints, each with a completed and a submitted count that never go back, even when a syncpoint changes owner. The scheduler's round handler (§7) drains the ring, advances the counts and signals the nvhost-ctrl event slots they reach. A guest wait never blocks in the driver: WAIT_EVENT and WAIT_EVENT_EX arm a slot and answer Timeout, and the thread sleeps on the slot's kernel event. Until the GPU command ring lands, the CPU worker is the ring's producer too: `nvhost-gpu` pushes each submission's completion as it is submitted. Pushbuffers are not read, so semaphores that commands would write stay unwritten and only the channel's own syncpoint advances. A full ring is reported as Busy, which clients retry.
+*As landed (v3.58).* `core/gpu/completion.{h,c}`: a 64-byte header (write index, read index) and 4096 records of 8 bytes. A record means "this syncpoint has reached at least `value`", so a producer facing a full ring can merge records. `syncpoint.{h,c}` holds 192 syncpoints, each with a completed and a submitted count that never go back, even when a syncpoint changes owner. The scheduler's round handler (§7) drains the ring, advances the counts and signals the nvhost-ctrl event slots they reach. A guest wait never blocks in the driver: WAIT_EVENT and WAIT_EVENT_EX arm a slot and answer Timeout, and the thread sleeps on the slot's kernel event. The CPU worker is the ring's producer too (v3.70): the executor pushes a completion for each syncpoint record, and stops at a full ring until it is drained.
 
 **The present path is vi:, not raw framebuffers.** `vi:` + the buffer-queue service (`IHOSBinderDriver`, Android BufferQueue semantics over parcels) is how a game's completed frame reaches the display: the game dequeues a buffer, renders into it via nvdrv, queues it back. Voland's buffer-queue implementation feeds queued buffers into the §6 framebuffer-slot handoff (or, past Phase 4, directly into the GPU Worker's composition). The §6 slots are the *transport*; vi/BufferQueue is the *contract* games program against.
 
@@ -1693,11 +1702,10 @@ Command records reference guest memory (vertex/index/uniform data, textures) by 
 
 The Switch's NVDEC (`/dev/nvhost-nvdec`) decodes H.264/VP8/VP9 cutscene bitstreams; VIC (`/dev/nvhost-vic`) converts/scales the output. **Games wait on syncpoints for decode completion — a stub that signals its syncpoints is mandatory from Phase 4 or cutscene-bearing titles deadlock.**
 
-*As landed (v3.62, a stub: nothing is decoded).* `services/nvdrv/nvhost_host1x.{h,c}` serves both nodes. SUBMIT checks the whole request, then completes its syncpoints through the completion ring, so the guest sees them at the next scheduler round. Each engine has one syncpoint, kept from its first Open until unload. MAP_CMD_BUFFER gives nvmap objects 32-bit device addresses, the same for both engines, counted per engine and dropped when the engine's last file closes. The command buffers are not read, which has these consequences:
+*As landed (v3.62, a stub: nothing is decoded).* `services/nvdrv/nvhost_host1x.{h,c}` serves both nodes. SUBMIT checks the whole request, then completes its syncpoints through the command ring (v3.70), so the guest sees them at the next scheduler round. Each engine has one syncpoint, kept from its first Open until unload. MAP_CMD_BUFFER gives nvmap objects 32-bit device addresses, the same for both engines, counted per engine and dropped when the engine's last file closes. The command buffers are not read, which has these consequences:
 
 - **Deviation: the output is untouched, not black** as this section first asked. Finding the output surface takes the command-buffer parsing that real decode needs, and no guest frame is shown before Phase 4. Zeroed NV12 displays as green, so painting it black is a Phase 4 task (§25).
 - Decode status structures stay unwritten. All zero means "no error" to the one client checked (an FFmpeg port for the Switch); no commercial title has been checked.
-- From Phase 4 the GPU worker is the completion ring's only producer, so these completions then travel through the command ring (item 2 below).
 
 GET_SYNCPOINT returns the syncpoint's id. switchbrew describes a value, but libnx's clients use the answer as an id. The device addresses and the clock rate reported before the guest sets one are Voland's own. `/dev/nvhost-nvjpg`, `-msenc` and `-tsec` do not exist yet.
 
@@ -2973,9 +2981,14 @@ The format of this register is "what could go wrong," not "what will go wrong." 
 
 ---
 
-*Document version: 3.69.0*
+*Document version: 3.70.0*
 *Last updated: December 2026*
 *Maintained by: proxy-alt and Null6598*
+
+### Changelog v3.69 → v3.70 (summary)
+
+- **§13: pushbuffers are decoded and carried out.** Clears, copies, uploads, semaphores and syncpoints work, tested with a guest program whose frame is drawn that way, natively and in the browser. Draws and shaders do not. *Deviation:* the CPU worker drains the command ring for now, so the §25 box stays open for the GPU worker's side.
+- **§12:** `nvhost-gpu` submissions no longer complete unread, and video submissions complete through the command ring.
 
 ### Changelog v3.68 → v3.69 (summary)
 

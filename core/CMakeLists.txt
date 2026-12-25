@@ -16,6 +16,8 @@ set(SWITCH_CORE_SOURCES
   gpu/completion.c
   gpu/block_linear.c
   gpu/command_stream.c
+  gpu/decoder.c
+  gpu/executor.c
   gpu/macro.c
   gpu/memory/gmmu.c
   gpu/push_buffer.c
@@ -109,7 +111,10 @@ set(SWITCH_CORE_PUBLIC_HEADERS
   gpu/completion.h
   gpu/block_linear.h
   gpu/command_stream.h
+  gpu/decoder.h
+  gpu/executor.h
   gpu/macro.h
+  gpu/maxwell.h
   gpu/memory/gmmu.h
   gpu/push_buffer.h
   hle/hle.h

@@ -3,7 +3,7 @@
 #include <string.h>
 
 #include "common/log.h"
-#include "gpu/completion.h"
+#include "gpu/command_stream.h"
 #include "hle/services/nvdrv/nvdrv.h"
 
 /* A syncpoint compares as a signed difference: one step stays below this. */
@@ -153,7 +153,9 @@ static Nv_Error ioctl_submit_stub(Nvdrv_Context *nvdrv, uint32_t instance, Nv_Io
     total += increment.count;
   }
   if (total > MAX_INCREMENTS) return NV_ERROR_BAD_PARAMETER;
-  if (!completion_has_space(args.increment_count)) return NV_ERROR_BUSY;
+  if (!gpu_ring_has_room(args.increment_count, sizeof(Gpu_Command_Syncpoint))) {
+    return NV_ERROR_BUSY;
+  }
 
   for (uint32_t i = 0; i < args.increment_count; i++) {
     Nvhost_Host1x_Increment increment;
@@ -161,8 +163,7 @@ static Nv_Error ioctl_submit_stub(Nvdrv_Context *nvdrv, uint32_t instance, Nv_Io
     const uint32_t threshold =
         syncpoint_reserve(&nvdrv->syncpoints, increment.syncpoint_id, increment.count);
     /* The stub engine: done as soon as it is submitted. */
-    (void)completion_push(
-        (Completion_Record){.syncpoint_id = increment.syncpoint_id, .value = threshold});
+    (void)gpu_decoder_signal(&nvdrv->gpu, increment.syncpoint_id, threshold);
     if (i < args.fence_count) {
       memcpy(ioctl->argument + thresholds_at + i * sizeof threshold, &threshold, sizeof threshold);
     }

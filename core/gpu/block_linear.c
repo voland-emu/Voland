@@ -30,6 +30,10 @@ static uint32_t piece_index(uint32_t column, uint32_t row) {
   return (column & 2u) << 3 | (row & 6u) << 1 | (column & 1u) << 1 | (row & 1u);
 }
 
+uint32_t block_linear_offset_in_gob(uint32_t x, uint32_t y) {
+  return piece_index(x / PIECE_BYTES, y) * PIECE_BYTES + x % PIECE_BYTES;
+}
+
 void block_linear_untile_gob(const uint8_t gob[BLOCK_LINEAR_GOB_BYTES],
                              uint8_t out[BLOCK_LINEAR_GOB_BYTES]) {
   for (uint32_t row = 0; row < BLOCK_LINEAR_GOB_ROWS; row++) {

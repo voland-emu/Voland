@@ -34,12 +34,18 @@ add_executable(command_stream_test command_stream_test.c)
 target_link_libraries(command_stream_test PRIVATE switch_core Threads::Threads)
 add_test(NAME command_stream_test COMMAND command_stream_test)
 
-# The pieces of the GPU command decoder (§13) that stand alone.
-foreach(gpu_test gmmu_test push_buffer_test macro_test)
+# The GPU command decoder, its pieces, and the executor (§13).
+foreach(gpu_test gmmu_test push_buffer_test macro_test decoder_test executor_test)
   add_executable(${gpu_test} ${gpu_test}.c)
   target_link_libraries(${gpu_test} PRIVATE switch_core)
   add_test(NAME ${gpu_test} COMMAND ${gpu_test})
 endforeach()
+if(NOT EMSCRIPTEN)
+  find_library(MATH_LIBRARY m)
+  if(MATH_LIBRARY)
+    target_link_libraries(executor_test PRIVATE ${MATH_LIBRARY}) # pow
+  endif()
+endif()
 
 add_executable(vmm_test vmm_test.c)
 target_link_libraries(vmm_test PRIVATE switch_core)
@@ -70,6 +76,15 @@ foreach(cli_unit_test cli_options_test frame_image_test file_source_test runner_
     $<$<C_COMPILER_ID:MSVC>:_CRT_SECURE_NO_WARNINGS>)
   add_test(NAME ${cli_unit_test} COMMAND ${cli_unit_test})
 endforeach()
+
+# gpu_program.h's program as the browser test reads it (§13). After changing
+# the program: gpu_program_test --write
+add_executable(gpu_program_test gpu_program_test.c)
+target_link_libraries(gpu_program_test PRIVATE switch_core loader_fixtures)
+target_compile_definitions(gpu_program_test PRIVATE
+  GPU_PROGRAM_TEXT="${CMAKE_CURRENT_SOURCE_DIR}/gpu_program.txt"
+  $<$<C_COMPILER_ID:MSVC>:_CRT_SECURE_NO_WARNINGS>)
+add_test(NAME gpu_program_test COMMAND gpu_program_test)
 
 # The same picture through a real WebGPU adapter. Skipped where there is
 # none; CI's native-cli job checks first that its runner has one.

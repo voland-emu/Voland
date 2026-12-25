@@ -5,9 +5,9 @@
  * ioctls, so one implementation serves them.
  *
  * THIS IS A STUB: nothing is decoded. A submission's syncpoints complete at
- * once, through the completion ring, so the guest sees them at the next
- * scheduler round and a program waiting for a frame goes on. The command
- * buffers are not read. Until section 13's real decode:
+ * once, as SYNCPOINT records in the GPU command ring, so the guest sees them
+ * at the next scheduler round and a program waiting for a frame goes on. The
+ * command buffers are not read. Until section 13's real decode:
  *   - output surfaces keep whatever the guest left in them. Zeroed NV12 is
  *     green, not black; painting them black needs the command buffers read;
  *   - decode status structures stay unwritten. All zero means "no error" to
@@ -177,7 +177,7 @@ extern const Nv_Device nvhost_vic_device;
  *                  BAD_PARAMETER for a command buffer handle that names no
  *                  object, a syncpoint that is not allocated, more fences
  *                  than increments, or 2^31 increments or more in all.
- *                  BUSY if the completion ring has no room for every record
+ *                  BUSY if the command ring has no room for every record
  *   GET_SYNCPOINT  BAD_PARAMETER for an index other than 0
  *   MAP*           all or nothing. INVALID_SIZE as above; BAD_PARAMETER for
  *                  a handle that names no object; INVALID_STATE for one

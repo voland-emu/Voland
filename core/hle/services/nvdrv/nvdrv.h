@@ -11,7 +11,7 @@
  *   /dev/nvhost-ctrl      nvhost_ctrl.h      syncpoints and fence events
  *   /dev/nvhost-ctrl-gpu  nvhost_ctrl_gpu.h  GPU properties
  *   /dev/nvhost-as-gpu    nvhost_as_gpu.h    GPU address spaces
- *   /dev/nvhost-gpu       nvhost_gpu.h       channels and submission (stub)
+ *   /dev/nvhost-gpu       nvhost_gpu.h       channels and submission
  *   /dev/nvhost-nvdec     nvhost_host1x.h    video decoder (stub)
  *   /dev/nvhost-vic       nvhost_host1x.h    video image compositor (stub)
  *
@@ -43,6 +43,7 @@
 #include <stdint.h>
 
 #include "common/result.h"
+#include "gpu/decoder.h"
 #include "hle/hle.h"
 #include "hle/services/nvdrv/nv_device.h"
 #include "hle/services/nvdrv/nvhost_as_gpu.h"
@@ -90,6 +91,7 @@ struct Nvdrv_Context {
   Nvhost_As_Table address_spaces;
   Nvhost_Channel_Table channels;
   Nvhost_Host1x host1x;
+  Gpu_Decoder gpu; /* what channels and address spaces feed */
   /* The argument of the ioctl being handled; 16 KiB is too much stack. One
    * is enough: a handler never yields. */
   uint64_t argument[NV_IOCTL_MAX_ARGUMENT_BYTES / sizeof(uint64_t)];
@@ -98,19 +100,26 @@ struct Nvdrv_Context {
 /* `hle` must outlive the context. */
 void nvdrv_init(Nvdrv_Context *nvdrv, HLE_Context *hle);
 
-/* Everything back to its state after nvdrv_init, and the completion ring
- * empty. Called on program unload, BEFORE hle_reset_process_state, which
- * then drops the kernel events nvdrv held. */
+/* Everything back to its state after nvdrv_init, and both GPU rings empty.
+ * Called on program unload, BEFORE hle_reset_process_state, which then drops
+ * the kernel events nvdrv held. */
 void nvdrv_reset(Nvdrv_Context *nvdrv);
 
 /* Registers the four names. sm_register_service's errors. */
 Error nvdrv_register(Nvdrv_Context *nvdrv, SM_Context *sm);
 
-/* Applies every record in the completion ring: advances the syncpoint,
- * then signals the fence events it reached. The scheduler's round handler
- * (scheduler.h) calls this. A record with an id out of range is logged and
- * dropped. */
-void nvdrv_drain_completions(Nvdrv_Context *nvdrv);
+/* The scheduler's round handler (scheduler.h) calls this. In turn, until
+ * nothing moves or the round's share of decoding is used up:
+ *   - decode queued pushbuffers (gpu/decoder.h);
+ *   - carry out the records (gpu/executor.h);
+ *   - apply the completion ring: advance each syncpoint, then signal the
+ *     fence events it reached. An id out of range is logged and dropped.
+ * `now` is virtual time, for semaphore timestamps. */
+void nvdrv_update(Nvdrv_Context *nvdrv, uint64_t now);
+/* One scheduler round after `now` if a channel has decoding left to do,
+ * UINT64_MAX if not. For the scheduler's deadline handler: idle time passes
+ * while the GPU works, a round's share at a time. */
+uint64_t nvdrv_next_deadline(const Nvdrv_Context *nvdrv, uint64_t now);
 
 /* The instance behind `file` if it is open on `device`. For ioctls that
  * name another file (BIND_CHANNEL, SET_NVMAP_FD). */

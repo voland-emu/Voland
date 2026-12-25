@@ -136,7 +136,7 @@ void vi_reset(VI_Context *vi);
 Error vi_register(VI_Context *vi, SM_Context *sm);
 
 /* Runs the vsync that is due at virtual time `now`, if there is one. From
- * the scheduler's round handler, after nvdrv_drain_completions. If several
+ * the scheduler's round handler, after nvdrv_update. If several
  * have passed, it runs once and the count catches up. */
 void vi_update(VI_Context *vi, uint64_t now);
 /* When the next vsync that matters is due: SCHEDULER_NO_DEADLINE unless a

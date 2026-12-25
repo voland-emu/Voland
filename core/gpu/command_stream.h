@@ -170,6 +170,8 @@ void *gpu_ring_reserve(Gpu_Command_Type type, uint32_t bytes);
 /* Whether `count` reservations of `bytes` each would all succeed. A true
  * answer stays true until then: only the consumer frees space. */
 bool gpu_ring_has_room(uint32_t count, uint32_t bytes);
+/* Whether the consumer is done with every record. */
+bool gpu_ring_is_empty(void);
 /* Publishes the reserved record and, on web, wakes whoever waits on the
  * write index. */
 void gpu_ring_commit(void);
