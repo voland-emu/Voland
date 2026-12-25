@@ -152,11 +152,14 @@ EXPORT uintptr_t layout_get_ffi(void)
  * linear memory. Offsets and sizes cross as doubles (exact below 2^53, far
  * beyond any title) so the call needs no BigInt. The JS side sets
  * Module.volandSource = { read(offset, outPtr, size) -> 0 on success }
- * before calling emulator_load_program_ffi. */
+ * before calling emulator_load_program_ffi, and leaves it there until the
+ * next load: a program reads its RomFS from the file as it runs (§15). */
 #ifdef __EMSCRIPTEN__
+/* `>>> 0`: a pointer arrives as a signed i32, and the heap lies above guest
+ * RAM, past 2 GiB (§4), where it would be negative. */
 EM_JS(int, voland_source_read, (double offset, void *out, double size), {
   try {
-    return Module.volandSource.read(offset, out, size);
+    return Module.volandSource.read(offset, out >>> 0, size);
   } catch (e) {
     return 1;
   }
@@ -199,11 +202,13 @@ EXPORT int emulator_load_program_ffi(double size, uint32_t aslr_seed)
   g_last_error[0] = '\0';
   if (!g_initialised)
     return (int)RESULT_INVALID_ARGUMENT;
-  if (!(size > 0))
-    return (int)RESULT_INVALID_ARGUMENT;
+  /* First, whatever comes of the new file: the worker has already put it in
+   * the place of the old one, which a running program still reads (§15). */
   if (g_emulator.program_loaded)
     emulator_unload_program(&g_emulator);
   memset(&g_last_slice, 0, sizeof g_last_slice); /* its stop_thread is gone */
+  if (!(size > 0))
+    return (int)RESULT_INVALID_ARGUMENT;
   const Byte_Source source = {.user = NULL, .size = (uint64_t)size, .read = web_source_read};
   const Error err = emulator_load_program(&g_emulator, &source, aslr_seed);
   if (err.code != RESULT_OK && err.message)

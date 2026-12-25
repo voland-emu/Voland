@@ -168,6 +168,23 @@ static void test_output_round_trip(void) {
   }
 }
 
+/* The same literals as in platform/web/tests/unit/input_region.test.ts. */
+static void test_button_axis_and_style_values(void) {
+  static const uint32_t k_buttons[16] = {
+      INPUT_BUTTON_A,    INPUT_BUTTON_B,     INPUT_BUTTON_X,    INPUT_BUTTON_Y,
+      INPUT_BUTTON_STICK_L, INPUT_BUTTON_STICK_R, INPUT_BUTTON_L, INPUT_BUTTON_R,
+      INPUT_BUTTON_ZL,   INPUT_BUTTON_ZR,    INPUT_BUTTON_PLUS, INPUT_BUTTON_MINUS,
+      INPUT_BUTTON_LEFT, INPUT_BUTTON_UP,    INPUT_BUTTON_RIGHT, INPUT_BUTTON_DOWN,
+  };
+  for (uint32_t bit = 0; bit < 16; bit++) CHECK(k_buttons[bit] == 1u << bit);
+  CHECK(INPUT_AXIS_LEFT_X == 0 && INPUT_AXIS_LEFT_Y == 1);
+  CHECK(INPUT_AXIS_RIGHT_X == 2 && INPUT_AXIS_RIGHT_Y == 3);
+  CHECK(INPUT_STYLE_AUTO == 0 && INPUT_STYLE_PRO == 1 && INPUT_STYLE_HANDHELD == 2);
+  CHECK(INPUT_STYLE_JOY_DUAL == 3 && INPUT_STYLE_JOY_LEFT == 4 && INPUT_STYLE_JOY_RIGHT == 5);
+  CHECK((INPUT_FLAG_CONNECTED | (uint32_t)INPUT_STYLE_JOY_RIGHT << INPUT_FLAG_STYLE_SHIFT) == 0xBu);
+  CHECK(INPUT_FLAG_STYLE_MASK == 0xEu && INPUT_FLAG_PROFILE_SHIFT == 8);
+}
+
 static void test_bounds_and_arguments(void) {
   Input_Pad pad = make_pad(0);
   bool ok;
@@ -251,6 +268,7 @@ int main(void) {
   test_torn_read_rejected();
   test_touch_round_trip_and_clamp();
   test_output_round_trip();
+  test_button_axis_and_style_values();
   test_bounds_and_arguments();
   test_slots_do_not_bleed();
 #if defined(HAVE_PTHREADS)

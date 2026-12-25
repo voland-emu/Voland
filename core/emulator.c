@@ -19,6 +19,8 @@ typedef struct Service_Contexts {
   APM_Context apm;
   Applet_Context applet;
   Time_Context time;
+  Hid_Context hid;
+  FSP_Context fsp;
 } Service_Contexts;
 
 /* False if the arena could not be made. */
@@ -29,17 +31,25 @@ static bool create_services(Emulator* out) {
   out->apm = ARENA_ALLOC(&out->service_arena, APM_Context);
   out->applet = ARENA_ALLOC(&out->service_arena, Applet_Context);
   out->time = ARENA_ALLOC(&out->service_arena, Time_Context);
-  if (!out->nvdrv || !out->vi || !out->apm || !out->applet || !out->time) return false;
+  out->hid = ARENA_ALLOC(&out->service_arena, Hid_Context);
+  out->fsp = ARENA_ALLOC(&out->service_arena, FSP_Context);
+  if (!out->nvdrv || !out->vi || !out->apm || !out->applet || !out->time || !out->hid ||
+      !out->fsp) {
+    return false;
+  }
 
   nvdrv_init(out->nvdrv, &out->hle);
   vi_init(out->vi, &out->hle, out->nvdrv);
   apm_init(out->apm);
   applet_init(out->applet, &out->hle, out->vi);
   time_service_init(out->time, &out->hle);
+  hid_init(out->hid, &out->hle);
+  fsp_init(out->fsp, &out->hle);
   const Error registered[] = {
       nvdrv_register(out->nvdrv, &out->sm),         vi_register(out->vi, &out->sm),
       apm_register(out->apm, &out->sm),             applet_register(out->applet, &out->sm),
       time_service_register(out->time, &out->sm),   set_sys_register(&out->sm),
+      hid_register(out->hid, &out->sm),             fsp_register(out->fsp, &out->sm),
   };
   for (size_t i = 0; i < sizeof(registered) / sizeof(registered[0]); i++) {
     SWITCH_ASSERT_ALWAYS(error_is_ok(registered[i]), "a service did not register with a new sm");
@@ -145,16 +155,21 @@ static uint64_t program_core_mask(const NPDM* npdm) {
 }
 
 /* Scheduler_Round_Handler (§13): finished GPU work reaches the guest, then
- * the vsync, which may be waiting for that work. */
+ * the vsync, which may be waiting for that work, then the controllers. */
 static void run_devices(Scheduler* sched, void* userdata) {
   Emulator* emulator = userdata;
   nvdrv_drain_completions(emulator->nvdrv);
   vi_update(emulator->vi, scheduler_now(sched));
+  hid_update(emulator->hid, scheduler_now(sched));
 }
 
-/* Scheduler_Deadline_Handler: idle time is not skipped past a vsync. */
+/* Scheduler_Deadline_Handler: idle time is not skipped past a vsync, nor
+ * past a controller sample that something waits for. */
 static uint64_t next_device_deadline(const Scheduler* sched, void* userdata) {
-  return vi_next_deadline(((const Emulator*)userdata)->vi, scheduler_now(sched));
+  const Emulator* emulator = userdata;
+  const uint64_t vsync = vi_next_deadline(emulator->vi, scheduler_now(sched));
+  const uint64_t sample = hid_next_deadline(emulator->hid, scheduler_now(sched));
+  return vsync < sample ? vsync : sample;
 }
 
 /* §7: a scheduler for the program's cores, with the main thread (the
@@ -210,7 +225,7 @@ static Error start_main_thread(Emulator* emulator) {
  * (it points into the pool), then the pool (its threads' TLS blocks and
  * CPU states), then the services' states (vi's before nvdrv's, which it
  * refers to), then the handle table and the events and shared memory they
- * held. */
+ * held, then fsp-srv, whose open storages went with the sessions. */
 static void reset_threads(Emulator* emulator) {
   scheduler_reset(&emulator->scheduler);
   const Thread_Env env = {
@@ -225,8 +240,15 @@ static void reset_threads(Emulator* emulator) {
   nvdrv_reset(emulator->nvdrv);
   apm_reset(emulator->apm);
   time_service_reset(emulator->time);
+  hid_reset(emulator->hid);
   hle_reset_process_state(&emulator->hle);
+  fsp_reset(emulator->fsp);
   memset(&emulator->main_thread, 0, sizeof(emulator->main_thread));
+}
+
+/* Lets go of the program's file. */
+static void forget_content(Emulator* emulator) {
+  memset(&emulator->content, 0, sizeof(emulator->content));
 }
 
 /* Undoes a bootstrap and everything since. */
@@ -235,12 +257,42 @@ static void release_process(Emulator* emulator) {
   process_teardown(&emulator->process, emulator->vmm, &emulator->pages);
   page_allocator_reset(&emulator->pages);
   page_allocator_reset(&emulator->shared_pages);
+  forget_content(emulator);
+}
+
+/* The NCA's RomFS section, or NULL if the title has none this build can read.
+ * A section that is still encrypted fails the load (§1.6). */
+static Error find_nca_romfs(const NCA_File* nca, const Byte_Source** out) {
+  *out = NULL;
+  const int index = nca_find_section(nca, NCA_FS_ROMFS);
+  if (index < 0) return OK;
+  const Error err = nca_probe_section(nca, (uint32_t)index);
+  if (err.code == RESULT_NOT_IMPLEMENTED) {
+    log_warn("[emulator] the program's RomFS is not readable: %s", err.message);
+    return OK;
+  }
+  if (error_is_ok(err)) *out = nca_section_source(nca, (uint32_t)index);
+  return err;
+}
+
+/* The same for an NRO's asset section. A malformed one costs the program its
+ * RomFS, not its start: nothing before main needs it. */
+static Error find_nro_romfs(const NRO* nro, Byte_Source_Slice* slice, const Byte_Source** out) {
+  *out = NULL;
+  const Error err = nro_open_romfs(nro, slice);
+  if (err.code == RESULT_IO_ERROR) return err;
+  if (err.code == RESULT_INVALID_ARGUMENT) {
+    log_warn("[emulator] the program's RomFS is ignored: %s", err.message);
+  }
+  if (error_is_ok(err)) *out = &slice->source;
+  return OK;
 }
 
 /* Step 4's last move, common to every format: arm the single CPU_State with
  * the main thread's entry state, hand it to the scheduler and mark the
  * program loaded. */
 static Error arm_loaded_process(Emulator* emulator) {
+  fsp_set_romfs(emulator->fsp, emulator->content.romfs);
   Error err =
       process_enter_main_thread(&emulator->process, emulator->cpu_backend, emulator->cpu_state);
   if (error_is_ok(err)) err = start_main_thread(emulator);
@@ -253,6 +305,9 @@ static Error arm_loaded_process(Emulator* emulator) {
            emulator->process.npdm.name, (unsigned long long)emulator->process.entry_point);
   return OK;
 }
+
+static Error load_nca(Emulator* emulator, uint64_t aslr_seed);
+static Error load_nro(Emulator* emulator, uint64_t aslr_seed);
 
 /* §12 "what load a game actually does", step 1 through 4, with the §1.6
  * encrypted-input diagnosis surfaced before any structural parse. */
@@ -270,18 +325,28 @@ Error emulator_load_program(Emulator* emulator, const Byte_Source* nca_source,
    * file picker behind it) serves both formats. */
   if (nro_probe(nca_source)) return emulator_load_nro(emulator, nca_source, aslr_seed);
 
-  /* Step 1: NCA -> ExeFS -> npdm. */
-  NCA_File nca;
-  Error err = nca_open(nca_source, &nca);
+  emulator->content.source = *nca_source;
+  const Error err = load_nca(emulator, aslr_seed);
+  if (!error_is_ok(err)) forget_content(emulator);
+  return err;
+}
+
+/* From emulator->content.source. */
+static Error load_nca(Emulator* emulator, uint64_t aslr_seed) {
+  /* Step 1: NCA -> ExeFS -> npdm. The parsed NCA stays: the RomFS section
+   * is read through it for as long as the program runs. */
+  NCA_File* nca = &emulator->content.nca;
+  Error err = nca_open(&emulator->content.source, nca);
   if (!error_is_ok(err)) return err;
-  if (nca.header.content_type != NCA_CONTENT_PROGRAM) {
+  if (nca->header.content_type != NCA_CONTENT_PROGRAM) {
     return ERR(RESULT_INVALID_ARGUMENT, "emulator_load_program: not a PROGRAM NCA");
   }
-  const int exefs_index = nca_find_section(&nca, NCA_FS_PARTITION_FS);
+  const int exefs_index = nca_find_section(nca, NCA_FS_PARTITION_FS);
   if (exefs_index < 0) {
     return ERR(RESULT_INVALID_ARGUMENT, "emulator_load_program: PROGRAM NCA has no ExeFS");
   }
-  err = nca_probe_section(&nca, (uint32_t)exefs_index);
+  err = nca_probe_section(nca, (uint32_t)exefs_index);
+  if (error_is_ok(err)) err = find_nca_romfs(nca, &emulator->content.romfs);
   if (!error_is_ok(err)) return err;
 
   /* The loader arena lives for this call only: ExeFS directory, the npdm
@@ -293,7 +358,7 @@ Error emulator_load_program(Emulator* emulator, const Byte_Source* nca_source,
 
   ExeFS exefs;
   NPDM npdm;
-  err = exefs_open(nca_section_source(&nca, (uint32_t)exefs_index), &scratch, &exefs);
+  err = exefs_open(nca_section_source(nca, (uint32_t)exefs_index), &scratch, &exefs);
   if (error_is_ok(err)) {
     const ExeFS_Entry* npdm_entry = exefs_find(&exefs, EXEFS_FILE_NPDM);
     if (!npdm_entry) {
@@ -344,8 +409,18 @@ Error emulator_load_nro(Emulator* emulator, const Byte_Source* nro_source, uint6
     return ERR(RESULT_INVALID_ARGUMENT,
                "emulator_load_nro: a program is already loaded; unload it first");
   }
+  emulator->content.source = *nro_source;
+  const Error err = load_nro(emulator, aslr_seed);
+  if (!error_is_ok(err)) forget_content(emulator);
+  return err;
+}
+
+/* From emulator->content.source. */
+static Error load_nro(Emulator* emulator, uint64_t aslr_seed) {
+  Program_Content* content = &emulator->content;
   NRO nro;
-  Error err = nro_open(nro_source, &nro);
+  Error err = nro_open(&content->source, &nro);
+  if (error_is_ok(err)) err = find_nro_romfs(&nro, &content->nro_romfs, &content->romfs);
   if (!error_is_ok(err)) return err;
 
   const Process_Bootstrap_NRO_Params params = {

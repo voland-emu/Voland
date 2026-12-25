@@ -20,8 +20,11 @@
 #include "hle/kernel/scheduler.h"
 #include "hle/kernel/thread.h"
 #include "hle/loader/byte_source.h"
+#include "hle/loader/nca_parse.h"
 #include "hle/services/apm/apm.h"
 #include "hle/services/applet/applet.h"
+#include "hle/services/fsp/fsp_srv.h"
+#include "hle/services/hid/hid.h"
 #include "hle/services/nvdrv/nvdrv.h"
 #include "hle/services/set/set_sys.h"
 #include "hle/services/sm/sm.h"
@@ -33,6 +36,16 @@
  * `main` .text compresses to ~50-60MB; created for the duration of
  * emulator_load_program() only, then freed. */
 #define EMULATOR_LOADER_ARENA_BYTES ((size_t)96 * 1024 * 1024)
+
+/* The file the loaded program came from, kept for what it reads while it
+ * runs (fsp-srv). The sections point at `source`, so this does not move. */
+typedef struct Program_Content
+{
+  Byte_Source source;          /* a copy of the caller's struct */
+  NCA_File nca;                /* for an NCA */
+  Byte_Source_Slice nro_romfs; /* for an NRO with a RomFS in its assets */
+  const Byte_Source *romfs;    /* into one of the two; NULL: none */
+} Program_Content;
 
 typedef struct Emulator
 {
@@ -56,21 +69,25 @@ typedef struct Emulator
   /* The services with state, registered with `sm` (set:sys has none).
    * Several hundred KiB, so they live in an arena made at emulator_create()
    * rather than in this struct, which callers put on the stack. Reset on
-   * unload. The scheduler's round handler drains nvdrv's completions, then
-   * runs vi's vsync. */
+   * unload. The scheduler's round handler drains nvdrv's completions, runs
+   * vi's vsync, then takes hid's samples; its deadline handler answers the
+   * earlier of vi's and hid's deadlines. */
   Arena service_arena;
   Nvdrv_Context *nvdrv;
   VI_Context *vi;
   APM_Context *apm;
   Applet_Context *applet;
+  Hid_Context *hid;
   Time_Context *time;
+  FSP_Context *fsp;
 
   /* Guest physical pages (§4): the title's, and those services own and it
-   * maps (hle.shared_pages). Then the loaded process (§12), valid
-   * only while `program_loaded` is true. */
+   * maps (hle.shared_pages). Then the loaded process (§12) and its file,
+   * valid only while `program_loaded` is true. */
   Page_Allocator pages;
   Page_Allocator shared_pages;
   Process process;
+  Program_Content content;
   bool program_loaded;
 
   /* Guest threads (§7). Configured per program from its npdm by
@@ -103,9 +120,9 @@ void emulator_destroy(Emulator *emulator);
  * docs/DUMP.md) - or, when the source begins like an NRO (nro_probe), loads
  * it as homebrew through emulator_load_nro() - bootstraps the process (process.h) and arms `cpu_state`
  * with the main thread's entry state. `aslr_seed` 0 disables ASLR. The
- * source must stay readable for the duration of the call only: every
- * byte the guest needs is in guest RAM afterwards (RomFS access is
- * fsp-srv's business, Phase 4, and re-opens the NCA). One program per
+ * Byte_Source struct is copied, but what its `user` points at must stay
+ * readable until emulator_unload_program(), or until this fails: fsp-srv
+ * reads the RomFS from it while the program runs. One program per
  * Emulator: a second call fails with RESULT_INVALID_ARGUMENT until
  * emulator_unload_program(). */
 Error emulator_load_program(Emulator *emulator, const Byte_Source *nca, uint64_t aslr_seed);

@@ -215,6 +215,45 @@ static void test_test_frame(void) {
   emulator_destroy_ffi();
 }
 
+static uint32_t g_reads;
+static Error counting_read(void *user, uint64_t offset, void *out, uint64_t size) {
+  (void)user;
+  g_reads++;
+  return g_source.read(g_source.user, offset, out, size);
+}
+
+/* The program reads its RomFS from the file after the load, and any next
+ * load, even one that is refused, lets go of it (§15). */
+static void test_file_stays_readable(void) {
+  static const char k_romfs[] = "the RomFS image";
+  CHECK(emulator_create_ffi() == 1);
+  Fixture_NRO_Params p;
+  memset(&p, 0, sizeof(p));
+  p.text = g_text;
+  p.text_size = sizeof(g_text);
+  p.append_assets = true;
+  p.romfs = k_romfs;
+  p.romfs_size = sizeof k_romfs;
+  fixture_buffer_free(&g_image);
+  fixture_build_nro(&p, &g_image);
+  g_source = byte_source_from_memory(g_image.bytes, g_image.size);
+  const Byte_Source counting = {.size = g_image.size, .read = counting_read};
+  g_test_source = &counting;
+  load_ok();
+  const uint32_t reads = g_reads;
+  char got[sizeof k_romfs];
+  CHECK(g_emulator.content.romfs != NULL);
+  CHECK(error_is_ok(byte_source_read(g_emulator.content.romfs, 0, got, sizeof got)));
+  CHECK(memcmp(got, k_romfs, sizeof got) == 0 && g_reads > reads);
+  CHECK(emulator_load_program_ffi(0, 0) == RESULT_INVALID_ARGUMENT);
+  CHECK(!g_emulator.program_loaded && g_emulator.content.romfs == NULL);
+  load_ok();
+  g_test_source = NULL; /* a file that cannot be read */
+  CHECK(emulator_load_program_ffi((double)g_image.size, 0) == RESULT_IO_ERROR);
+  CHECK(!g_emulator.program_loaded && g_emulator.content.romfs == NULL);
+  emulator_destroy_ffi();
+}
+
 int main(void) {
   test_abi_values();
   test_test_frame();
@@ -222,6 +261,7 @@ int main(void) {
   test_running_pause_resume();
   test_wall_clock();
   test_fault_reports_pc();
+  test_file_stays_readable();
   fixture_buffer_free(&g_image);
   puts("[wasm_entry_test] passed");
   return 0;

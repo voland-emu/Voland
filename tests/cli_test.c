@@ -5,7 +5,7 @@
 
 #include "cli.h"
 #include "cli_programs.h"
-#include "frame_program.h"
+#include "startup_program.h"
 #include "cpu/cpu.h"
 #include "frame_image.h"
 #include "offscreen.h"
@@ -24,6 +24,7 @@
 
 static char g_out[TEXT_BYTES];
 static char g_err[TEXT_BYTES];
+static char g_frame_hash[80]; /* test_frame's " hash=...", for test_startup */
 
 static void read_all(FILE *file, char text[TEXT_BYTES]) {
   rewind(file);
@@ -165,6 +166,8 @@ static void test_frame(void) {
   CHECK(reports("outcome=frame-goal frames=1 virtual_ms="));
   char *hash = strstr(g_out, " hash=");
   CHECK(hash != NULL);
+  CHECK(strlen(hash) < sizeof g_frame_hash);
+  memcpy(g_frame_hash, hash, strlen(hash) + 1);
   char expected[65];
   memcpy(expected, hash + 6, 64);
   expected[64] = '\0';
@@ -188,6 +191,29 @@ static void test_frame(void) {
   CHECK(RUN("run", PROGRAM_PATH, "--frames", "2") == CLI_EXIT_GOAL_MISSED);
 }
 
+/* The same picture by way of everything libnx starts first (§12), with a
+ * RomFS that is read from the file while the program runs. */
+static void test_startup(void) {
+  static uint8_t data[0x3000];
+  for (uint32_t i = 0; i < sizeof data; i++) data[i] = (uint8_t)(i * 7 + (i >> 8) * 13);
+  const Fixture_RomFS_Entry entries[] = {{"/data.bin", false, data, sizeof data}};
+  Fixture_Buffer romfs, image;
+  fixture_build_romfs(entries, 1, 0, &romfs);
+  build_startup_program(romfs.bytes, romfs.size, &image);
+  save(image.bytes, image.size);
+  CHECK(RUN("run", PROGRAM_PATH, "--frames", "1") == CLI_EXIT_OK);
+  CHECK(reports("outcome=frame-goal frames=1 virtual_ms="));
+  CHECK(strstr(g_out, " hash=") && strcmp(strstr(g_out, " hash="), g_frame_hash) == 0);
+  CHECK(RUN("run", PROGRAM_PATH) == CLI_EXIT_OK && reports("outcome=exited frames=1 virtual_ms="));
+
+  /* The program does check: with one byte of its file changed it stops. */
+  image.bytes[image.size - 1] ^= 1;
+  save(image.bytes, image.size);
+  CHECK(RUN("run", PROGRAM_PATH) == CLI_EXIT_GUEST_STOPPED && strstr(g_out, "reason=breakpoint"));
+  fixture_buffer_free(&image);
+  fixture_buffer_free(&romfs);
+}
+
 int main(void) {
   test_usage();
   test_test_frame();
@@ -195,6 +221,7 @@ int main(void) {
   if (strcmp(cpu_get_active_backend()->name, "interpreter") == 0) {
     test_runs();
     test_frame();
+    test_startup();
   } else {
     printf("[" CHECK_NAME "] this backend does not execute; the runs are skipped\n");
   }

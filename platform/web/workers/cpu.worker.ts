@@ -122,7 +122,9 @@ function postLoadResult(outcome: LoadOutcome): void {
 }
 
 /** Hands the selected File to the core as a Byte_Source (§15): synchronous
- * FileReaderSync reads of File.slice() copied straight into linear memory. */
+ * FileReaderSync reads of File.slice() copied straight into linear memory.
+ * It stays after a successful load, since fsp-srv reads the program's RomFS
+ * through it, and goes with the next load. */
 function loadProgram(file: File): LoadOutcome {
   if (core === null || coreMemory === null) {
     return { code: ResultCode.InvalidArgument, message: "the core is not running yet" };
@@ -137,12 +139,13 @@ function loadProgram(file: File): LoadOutcome {
       return SOURCE_READ_OK;
     },
   };
+  let loaded = false;
   try {
     const code = core._emulator_load_program_ffi(file.size, ASLR_DISABLED);
-    const message = code === ResultCode.Ok ? "" : readCString(memory, core._emulator_last_error_ffi() >>> 0);
-    return { code, message };
+    loaded = code === ResultCode.Ok;
+    return { code, message: loaded ? "" : readCString(memory, core._emulator_last_error_ffi() >>> 0) };
   } finally {
-    core.volandSource = null;
+    if (!loaded) core.volandSource = null;
   }
 }
 

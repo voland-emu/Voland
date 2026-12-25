@@ -505,7 +505,15 @@ void fixture_build_nro(const Fixture_NRO_Params *p, Fixture_Buffer *out) {
     uint8_t asset[FIXTURE_NRO_ASSET_HEADER_SIZE];
     memset(asset, 0, sizeof(asset));
     memcpy(asset, "ASET", 4);
+    if (p->romfs_size > 0) {
+      fixture_put_le64(asset + FIXTURE_NRO_ASSET_OFFSET_ROMFS, FIXTURE_NRO_ROMFS_OFFSET);
+      fixture_put_le64(asset + FIXTURE_NRO_ASSET_OFFSET_ROMFS + 8, p->romfs_size);
+    }
     fixture_append(out, asset, sizeof(asset));
+    if (p->romfs_size > 0) {
+      fixture_append_zeros(out, FIXTURE_NRO_ROMFS_OFFSET - FIXTURE_NRO_ASSET_HEADER_SIZE);
+      fixture_append(out, p->romfs, p->romfs_size);
+    }
   }
 
   uint8_t *header = out->bytes;

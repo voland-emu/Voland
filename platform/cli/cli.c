@@ -148,11 +148,11 @@ static Cli_Exit command_run(Session *session) {
   }
   emulator.deterministic_time = true;
   error = emulator_load_program(&emulator, &file.source, options->aslr_seed);
-  file_source_close(&file);
   const Cli_Exit code =
       error_is_ok(error) ? run_loaded(session, &emulator)
                          : fail(session, CLI_EXIT_LOAD_FAILED, options->input_path, error.message);
   emulator_destroy(&emulator);
+  file_source_close(&file); /* the program read it while it ran */
   return code;
 }
 

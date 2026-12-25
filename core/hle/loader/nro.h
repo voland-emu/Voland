@@ -128,6 +128,19 @@ Error nro_open(const Byte_Source *source, NRO *out);
  * A zero-size segment succeeds and writes nothing. */
 Error nro_read_segment(const NRO *nro, NRO_Segment_Kind kind, uint8_t *out, uint64_t out_size);
 
+/* The asset section's header, NRO_ASSET_HEADER_SIZE bytes at asset_offset:
+ *   0x00 magic NRO_ASSET_MAGIC   0x04 version (0)
+ *   0x08 icon   0x18 NACP   0x28 RomFS: each {u64 offset, u64 size},
+ *        offsets from the start of the asset section */
+#define NRO_ASSET_HEADER_SIZE ((uint64_t)0x38)
+
+/* The RomFS image in the asset section, as a window onto nro->source.
+ *   RESULT_NOT_FOUND        no asset section, or its RomFS size is 0
+ *   RESULT_INVALID_ARGUMENT NULL; version not 0; the section's header or
+ *                           the RomFS range outside the source
+ *   RESULT_IO_ERROR         propagated */
+Error nro_open_romfs(const NRO *nro, Byte_Source_Slice *out);
+
 /* Lower-case hex rendering of module_id (the §19 buildId form). `out`
  * must hold NRO_MODULE_ID_SIZE * 2 + 1 bytes. RESULT_INVALID_ARGUMENT on
  * NULL. Pure. */

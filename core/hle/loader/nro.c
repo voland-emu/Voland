@@ -21,8 +21,11 @@
 /* Segment header: memory offset, size - 4 bytes each. */
 #define NRO_SEGMENT_HEADER_OFFSET_SIZE ((uint64_t)0x4)
 
-/* The asset section's magic is the only thing read from it. */
+/* What nro_open reads of the asset section; nro_open_romfs reads the rest. */
 #define NRO_ASSET_MAGIC_BYTES ((uint64_t)4)
+#define NRO_ASSET_OFFSET_VERSION ((uint64_t)0x04)
+#define NRO_ASSET_OFFSET_ROMFS ((uint64_t)0x28)
+#define NRO_ASSET_VERSION ((uint32_t)0)
 
 static const uint64_t k_segment_header_offsets[NRO_SEGMENT_COUNT] = {
     NRO_OFFSET_TEXT_SEGMENT, NRO_OFFSET_RODATA_SEGMENT, NRO_OFFSET_DATA_SEGMENT};
@@ -138,6 +141,31 @@ Error nro_read_segment(const NRO *nro, NRO_Segment_Kind kind, uint8_t *out, uint
     return ERR(RESULT_INVALID_ARGUMENT, "nro_read_segment: output smaller than segment");
   }
   return byte_source_read(nro->source, segment->memory_offset, out, segment->size);
+}
+
+Error nro_open_romfs(const NRO *nro, Byte_Source_Slice *out) {
+  if (!nro || !nro->source || !out) {
+    return ERR(RESULT_INVALID_ARGUMENT, "nro_open_romfs: NULL argument");
+  }
+  if (!nro->has_assets) return ERR(RESULT_NOT_FOUND, "nro: no asset section");
+  /* nro_open found the magic there, so the offset is inside the source. */
+  const uint64_t available = nro->source->size - nro->asset_offset;
+  if (available < NRO_ASSET_HEADER_SIZE) {
+    return ERR(RESULT_INVALID_ARGUMENT, "nro: asset section shorter than its header");
+  }
+  uint8_t header[NRO_ASSET_HEADER_SIZE];
+  const Error err = byte_source_read(nro->source, nro->asset_offset, header, sizeof(header));
+  if (!error_is_ok(err)) return err;
+  if (byte_source_le32(header + NRO_ASSET_OFFSET_VERSION) != NRO_ASSET_VERSION) {
+    return ERR(RESULT_INVALID_ARGUMENT, "nro: unsupported asset section version");
+  }
+  const uint64_t offset = byte_source_le64(header + NRO_ASSET_OFFSET_ROMFS);
+  const uint64_t size = byte_source_le64(header + NRO_ASSET_OFFSET_ROMFS + sizeof(uint64_t));
+  if (size == 0) return ERR(RESULT_NOT_FOUND, "nro: no RomFS in the asset section");
+  if (offset > available || size > available - offset) {
+    return ERR(RESULT_INVALID_ARGUMENT, "nro: RomFS range outside source");
+  }
+  return byte_source_slice(nro->source, nro->asset_offset + offset, size, out);
 }
 
 Error nro_module_id_hex(const NRO *nro, char *out) {
