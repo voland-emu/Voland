@@ -11,19 +11,26 @@
 #include "gpu_program.h"
 
 #define LINE_BYTES 32u
+#define OFFSET_CHARS 6 /* five digits and a space */
 #define TEXT_CAPACITY 0x20000u
 
 static char g_expected[TEXT_CAPACITY];
 static char g_actual[TEXT_CAPACITY];
 
 static size_t add_line(size_t used, const uint8_t *bytes, size_t offset) {
-  used += (size_t)snprintf(g_expected + used, TEXT_CAPACITY - used, "%05x ", (unsigned)offset);
+  static const char k_digits[] = "0123456789abcdef";
+  char line[OFFSET_CHARS + 2u * LINE_BYTES + 2u];
+  CHECK(snprintf(line, sizeof line, "%05x ", (unsigned)offset) == OFFSET_CHARS);
+  char *at = line + OFFSET_CHARS;
   for (uint32_t i = 0; i < LINE_BYTES; i++) {
-    used += (size_t)snprintf(g_expected + used, TEXT_CAPACITY - used, "%02x", bytes[i]);
+    *at++ = k_digits[bytes[i] >> 4];
+    *at++ = k_digits[bytes[i] & 0xFu];
   }
-  used += (size_t)snprintf(g_expected + used, TEXT_CAPACITY - used, "\n");
-  CHECK(used < TEXT_CAPACITY - 1);
-  return used;
+  *at++ = '\n';
+  const size_t size = (size_t)(at - line);
+  CHECK(size < TEXT_CAPACITY - used);
+  memcpy(g_expected + used, line, size);
+  return used + size;
 }
 
 int main(int argc, char **argv) {
