@@ -337,7 +337,9 @@ static void test_wait_synchronization(Test_Env *env) {
   Worker b = spawn(env, 40);
   const Event_Handles e = create_event(env);
 
-  CHECK(wait_sync(env, a.thread, &e.readable, THREAD_MAX_WAIT_OBJECTS + 1, 0) ==
+  uint32_t too_many[THREAD_MAX_WAIT_OBJECTS + 1];
+  for (uint32_t i = 0; i < THREAD_MAX_WAIT_OBJECTS + 1; i++) too_many[i] = e.readable;
+  CHECK(wait_sync(env, a.thread, too_many, THREAD_MAX_WAIT_OBJECTS + 1, 0) ==
         EXPECT_OUT_OF_RANGE);
   CPU_Register_File *r = regs(env, a.thread);
   r->x[1] = 0; /* unmapped */
