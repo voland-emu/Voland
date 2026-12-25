@@ -2914,9 +2914,13 @@ The format of this register is "what could go wrong," not "what will go wrong." 
 
 ---
 
-*Document version: 3.62.0*
+*Document version: 3.63.0*
 *Last updated: December 2026*
 *Maintained by: proxy-alt and Null6598*
+
+### Changelog v3.62 → v3.63 (summary)
+
+- **§25: Phase 3 closes and Phase 4 opens.** Every Phase 3 box is ticked. No guest frame reaches the screen yet, so the first Phase 4 task is `vi:` and the buffer queue. No design changes.
 
 ### Changelog v3.61 → v3.62 (summary)
 
