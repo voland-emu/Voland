@@ -124,6 +124,8 @@ jobs:
           path: |
             build/web/core/switch_core.js
             build/web/core/switch_core.wasm
+            build/web/core/switch_renderer.js
+            build/web/core/switch_renderer.wasm
           if-no-files-found: error
 
   web-platform:

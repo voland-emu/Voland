@@ -23,8 +23,7 @@ async function run(steps: ReadonlyArray<(publish: (count: number) => void) => vo
   const host: PresenterHost = {
     readPublish: () => publish,
     readConsume: () => consume,
-    storeConsume: (published) => { consume = published; events.push(`consume ${published}`); },
-    present: (published) => { events.push(`present ${published}`); },
+    present: () => { consume = publish; events.push(`present ${publish}`); },
     waitForPublish: () => advance("wait"),
     nextRefresh: () => advance("refresh"),
   };
@@ -33,19 +32,19 @@ async function run(steps: ReadonlyArray<(publish: (count: number) => void) => vo
   return events;
 }
 
-test("waits, presents a published frame, then frees its slot", async () => {
+test("waits, presents a published frame, then waits again", async () => {
   const events = await run([(publish) => publish(1), () => undefined]);
-  assert.deepEqual(events, ["wait", "present 1", "consume 1", "refresh", "wait"]);
+  assert.deepEqual(events, ["wait", "present 1", "refresh", "wait"]);
 });
 
 test("shows only the newest frame, once, when several were published", async () => {
   const events = await run([(publish) => publish(2), () => undefined]);
-  assert.deepEqual(events, ["wait", "present 2", "consume 2", "refresh", "wait"]);
+  assert.deepEqual(events, ["wait", "present 2", "refresh", "wait"]);
 });
 
 test("a frame published while waiting for the refresh is shown next", async () => {
   const events = await run([(publish) => publish(1), (publish) => publish(1), () => undefined]);
-  assert.deepEqual(events, ["wait", "present 1", "consume 1", "refresh", "present 2", "consume 2", "refresh", "wait"]);
+  assert.deepEqual(events, ["wait", "present 1", "refresh", "present 2", "refresh", "wait"]);
 });
 
 test("an early wake with nothing published goes back to waiting", async () => {
@@ -54,21 +53,18 @@ test("an early wake with nothing published goes back to waiting", async () => {
 
 test("keeps going across the counter's sign change and wrap", async () => {
   assert.deepEqual(await run([(publish) => publish(1), () => undefined], 0x7fffffff),
-    ["wait", "present -2147483648", "consume -2147483648", "refresh", "wait"]);
+    ["wait", "present -2147483648", "refresh", "wait"]);
   assert.deepEqual(await run([(publish) => publish(1), () => undefined], -1),
-    ["wait", "present 0", "consume 0", "refresh", "wait"]);
+    ["wait", "present 0", "refresh", "wait"]);
 });
 
-test("a failing present rejects done and leaves the slot taken", async () => {
-  let consumed = false;
+test("a failing present rejects done", async () => {
   const presenter = startPresenter({
     readPublish: () => 1,
     readConsume: () => 0,
-    storeConsume: () => { consumed = true; },
     present: () => { throw new Error("device lost"); },
     waitForPublish: () => Promise.resolve(),
     nextRefresh: () => Promise.resolve(),
   });
   await assert.rejects(presenter.done, /device lost/);
-  assert.equal(consumed, false);
 });

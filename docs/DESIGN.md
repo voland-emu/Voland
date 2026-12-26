@@ -477,6 +477,8 @@ This is forced, not chosen. Emscripten-compiled C can only dereference addresses
   | vmm L2 tables | 32 MiB | §5 |
   | Everything else | ≈709 MiB | Emscripten static data and stacks; the malloc heap (HLE state, loader staging); predecoded records and the JIT emission buffer (§11); the renderer's heap (§13 gate 3) |
 
+  The renderer's part of the last row is fixed at 64 MiB, at the bottom of the memory (`LAYOUT_RENDERER_BASE` to `LAYOUT_RENDERER_END`, v3.71, §13). It uses little of that so far. Its `malloc` fails at the end of the range instead of growing into the core.
+
   Every consumer in the last row gets a cap, and a defined behavior at the cap, when its subsystem lands. Caches evict: predecoded records and regions go through the invalidation path (§11). Everything else fails with an `Error`. Running out is never a surprise out-of-memory later. Compiled region code, textures, pipelines and shader modules live in the engine and the GPU process, outside linear memory, so they don't count.
 - **memory64 is the Switch 2 path, not a second build.** Switch 2's 12 GB doesn't fit in wasm32. When Switch 2 work starts (a non-goal today, §1.5), memory64 returns with its costs: explicit bounds checks (roughly 5–15% on memory-heavy code, engine-dependent), a browser cap of about 16 GB per memory (12 GB of guest RAM plus host overhead barely fits, so the sparse-commit VMM has to earn its keep), and whatever Safari has shipped by then (27.2 constructs shared `i64` memory, §16; whether its loads and stores perform has not been measured). Until then there is one web build. Under application-pool sizing, memory64 gives a Switch 1 guest nothing, and a second build would double the core, renderer, JIT, PTC and e2e matrices. `wasm_jit` keeps the address width inside one emitter helper (WASM_JIT.md J7.3), so the change stays local. **Multi-memory** remains the named alternative: guest RAM in a second memory addressed only by JIT-emitted code. It is blocked because Clang and Emscripten give C no way to touch a second memory, which would gut the softmmu's one-implementation property. Cheap to write down, expensive to rediscover.
 - **Memory size is fixed at boot: `initial === maximum`, growth disabled.** Growing a shared memory doesn't detach existing views; it leaves them short, still ending at the old size. Every worker would have to notice and rebuild its views, and Emscripten pays for the same problem with growable-heap wrappers on every JS heap access. Fixing the size removes that class of bug. The Switch's memory needs are known at boot; nothing legitimate requires growth.
@@ -496,7 +498,8 @@ This is forced, not chosen. Emscripten-compiled C can only dereference addresses
 ```
 WebAssembly.Memory (shared, wasm32, initial == maximum == 65535 pages ≈ 4 GiB)
 
-  0x0000_0000  Emscripten static data, stacks, malloc heap: the host budget (≈709 MiB)
+  0x0000_0400  the renderer module: its static data, stack and heap (64 MiB, §13)
+  0x0400_0000  Emscripten static data, stacks, malloc heap: with the above, the host budget (≈709 MiB)
                ├─ per-guest-thread register files (A64_State)
                ├─ page tables (L1 + on-demand L2s, §5)
                ├─ predecoded records + JIT emission buffer (§11)
@@ -774,7 +777,7 @@ If the GPU falls behind, the newest-slot rule means it presents the latest frame
 **As landed (v3.56).**
 
 - **Core:** `core/gpu/framebuffer.{h,c}`. A producer calls `framebuffer_begin()`, which returns NULL while both slots are taken, writes linear RGBA8 pixels, then calls `framebuffer_publish()`. The core wakes the GPU worker itself with `memory.atomic.notify`, so publishing needs no call into JS. The header also has the consumer half, for native frontends and the tests.
-- **GPU worker:** `src/presenter.ts` is the loop and `src/blit-renderer.ts` draws. After each frame the loop waits for the next display refresh. That skips stale frames when the guest outruns the display, and it keeps the worker's event loop running: a loop that never awaits anything pending would starve it.
+- **GPU worker:** `src/presenter.ts` is the loop and the renderer module draws and frees the slot (§13, v3.71). After each frame the loop waits for the next display refresh. That skips stale frames when the guest outruns the display, and it keeps the worker's event loop running: a loop that never awaits anything pending would starve it.
 - **Scaling:** the canvas takes the frame's size, and CSS (`object-fit: contain`) scales it to the window. The `resize` message is not used by this path.
 - **Shell:** the opaque UI shell covers the canvas, so the GPU worker posts one `presenting` message with its first frame and the shell hides. It returns when the guest stops or halts. An in-game menu comes with the settings UI.
 - **Test frame:** `emulator_publish_test_frame_ffi` publishes a diagnostic frame through the real handoff, with no guest program involved. `e2e/framebuffer.spec.ts` publishes five and checks the colours in a screenshot.
@@ -1790,7 +1793,7 @@ Three gates before renderer C is written (Phase 3 spike; clean fallback = the TS
 
    Either way, the renderer's heap is a line in §4's host budget.
 
-*Spike result (v3.61): the shared C renderer goes ahead, as a separate module at a fixed address range below the core. Gates 1 and 3 pass in Chromium, Firefox and WebKit, gate 1 with one binding replaced; gate 2 passes on condition that the renderer filters redundant state, because of Firefox.* A throwaway C renderer ran in a GPU worker beside the real core in a CPU worker, in the one 65535-page shared memory. Built with Emscripten 6.0.9 and the `emdawnwebgpu` of Dawn v20261223.164059 (the release `platform/cli/Dawn.cmake` pins), on an Apple M5, in Playwright's Chromium 153, Firefox 155 and WebKit 26.6. Headless Firefox offered no adapter there ("disabled by blocklist"), so Firefox ran with a window.
+*Spike result (v3.61): the shared C renderer goes ahead, as a separate module at a fixed address range below the core. Gates 1 and 3 pass in Chromium, Firefox and WebKit, gate 1 with one binding replaced; gate 2 passes on condition that the renderer filters redundant state, because of Firefox.* A throwaway C renderer ran in a GPU worker beside the real core in a CPU worker, in the one 65535-page shared memory. Built with Emscripten 6.0.9 and the `emdawnwebgpu` of Dawn v20261223.164059 (the release `cmake/Dawn.cmake` pins), on an Apple M5, in Playwright's Chromium 153, Firefox 155 and WebKit 26.6. Headless Firefox offered no adapter there ("disabled by blocklist"), so Firefox ran with a window.
 
 1. **Pointers above 2 GiB: pass, with one binding replaced.** `writeBuffer`, `writeTexture` and mapped ranges returned the right bytes from sources below, across and above 2 GiB and near the end of guest RAM; so did the core's test frame read from its slot, dynamic bind-group offsets, and error strings. It also passed with the renderer's own stack, heap and static data at 3.5 GiB.
    - **`SetBindGroup` with dynamic offsets fails in Firefox as shipped.** On all three encoders `emdawnwebgpu` passes the whole `HEAPU32` plus an index, and Firefox rejects a view larger than 2 GB, wherever the pointer is. The renderer calls its own small `EM_JS` binding instead, which passes only the offsets (`HEAPU32.subarray`); with it, every check passes in all three browsers. A `--js-library` override did not replace the packaged function.
@@ -1812,7 +1815,15 @@ Three gates before renderer C is written (Phase 3 spike; clean fallback = the TS
    - The rule above holds as written: no WebGPU bindings in the core module.
    - The binding has a C++ part, so the renderer links with `-sDEFAULT_TO_CXX=1`. Its own source stays C11.
 
-   Still open, for the renderer's header review: the size of its range, which comes out of §4's host budget. The core's build does not change before the renderer lands (Phase 4), and that change brings a test with data above 2 GiB in every CI browser that offers an adapter, dynamic offsets included.
+   The renderer's range is 64 MiB (v3.71), out of §4's host budget.
+
+*As landed (v3.71), the renderer module.* `core/gpu/renderer/`: `renderer.{h,c}` over `webgpu.h`, and `web_module.{h,c}`, its exports on web.
+
+- **What it does:** it takes the newest frame from the §6 slots, draws it, and frees the slot. That replaces both earlier blits, the web's TypeScript one and `voland-cli`'s. It does not read the command ring yet and draws no guest geometry.
+- **The device comes from outside.** The GPU worker makes it with the browser's API and imports it with the canvas's view; `voland-cli` makes it through `webgpu.h`. The renderer waits for nothing.
+- **Sharing the layout:** each module has its own copy of `layout.c`'s state, so the renderer adopts the core's `Memory_Layout` (`layout_adopt`). It refuses one that lies inside its own range, which means a core built without the reservation. The service worker's wasm cache is versioned for the same reason: an older core must not be served beside the renderer.
+- **`e2e/renderer.spec.ts`** loads both modules into one memory, fills the renderer's heap to the end and checks that nothing of the core's below guest RAM changed. It needs no adapter, so every engine runs it.
+- **Deviation:** the spike asked for a test with data above 2 GiB and dynamic offsets when the renderer lands. Nothing uses either yet, since the frame slots are in low memory. The test comes with the draws, and so does the replacement for `SetBindGroup`.
 
 WebGPU-in-worker (transferred OffscreenCanvas, `getContext("webgpu")`, adapter/device, render pass inside a DedicatedWorker) is verified working on current Chromium, Firefox, and Safari 26; the Playwright matrix is meant to assert it per engine as a regression guard (since v3.56 `e2e/framebuffer.spec.ts` draws a frame wherever the engine offers an adapter, which in CI is Chromium with its software adapter; §16 browser table), since worker-context capabilities have shifted across Safari point releases before.
 
@@ -2311,8 +2322,8 @@ The desktop core ships first as a CLI with **zero Qt dependency** — because th
 - **`run <file>`** loads a decrypted NCA or an NRO and calls `emulator_run_slice` one quantum at a time in deterministic mode, until the frame goal, the program's end, a stop, a deadlock or the virtual time limit (`runner.h`). The same file and options give the same result on every host.
 - **`test-frame`** publishes the core's diagnostic frame (§6) and takes it down the same path. `run --frames` has only synthesized programs in its tests; since v3.64 one of them shows its frame the way homebrew does, through `sm:`, `nvdrv` and `vi:` (`tests/frame_program.h`).
 - **Hash:** SHA-256 over the frame as a binary PPM, alpha left out. `--dump-frame` writes those exact bytes, so `sha256sum` on the dump gives the reported hash.
-- **`--renderer webgpu`** draws the frame into a texture and reads it back (`offscreen.h`). The colours must equal the published frame's exactly, on every adapter. This blit belongs to the CLI and is not the start of the Tier 1 renderer, which waits for the Phase 3 renderer spike (§13); that renderer replaces it in Phase 4.
-- **Dawn** is one release of `github.com/google/dawn`, pinned by tag, commit and SHA-256 in `platform/cli/Dawn.cmake`, used unmodified and downloaded only by the `native-cli` preset (§24). The code uses the standard `webgpu.h` and waits only with `wgpuInstanceProcessEvents`, to keep wgpu-native viable; it has not been built against wgpu-native.
+- **`--renderer webgpu`** draws the frame into a texture and reads it back (`offscreen.h`). The colours must equal the published frame's exactly, on every adapter. Since v3.71 the drawing is the shared renderer's (§13), fed through the framebuffer slots as on the web; the CLI makes the device and reads the result back.
+- **Dawn** is one release of `github.com/google/dawn`, pinned by tag, commit and SHA-256 in `cmake/Dawn.cmake`, used unmodified and downloaded only by the `native-cli` preset (§24). The code uses the standard `webgpu.h` and waits only with `wgpuInstanceProcessEvents`, to keep wgpu-native viable; it has not been built against wgpu-native.
 - **No binary linked with Dawn is distributed yet.** Voland's licence is GPL-2.0 without "or later". Dawn is BSD, but it contains Apache-2.0 code (Abseil, SPIRV-Tools), which the FSF considers incompatible with GPLv2 alone. The maintainers settle this before any such binary ships; the native apps above have the same question.
 - **Deviations:** one `platform/cli/` directory for all native hosts, not `platform/{windows,linux}/`; no host thread yet (§6); only `run`, `test-frame` and `help`, the other subcommands wait for the subsystems behind them.
 
@@ -2729,24 +2740,29 @@ if(EMSCRIPTEN)
                                   # the maximum
     -sALLOW_MEMORY_GROWTH=0       # fixed at boot (§4); never enable
     -sMODULARIZE=1                # a factory function, not a self-executing script
-    -sEXPORT_ES6=1                # ...as an ES module, so cpu.worker.ts can import() it
+    -sEXPORT_ES6=1                # ...as an ES module, so a worker can import() it
+    -sENVIRONMENT=worker          # only ever instantiated inside a worker
+  )
+  # One list per module (v3.71): the core's, core/CMakeLists.txt ...
+  set(VOLAND_CORE_MODULE_LINK_FLAGS
+    -sGLOBAL_BASE=67108864        # LAYOUT_RENDERER_END: above the renderer's range (§13)
     -sEXPORT_NAME=createVolandCoreModule
-    -sENVIRONMENT=worker          # only ever instantiated inside cpu.worker.ts
-    "-sEXPORTED_FUNCTIONS=['_emulator_create_ffi','_emulator_destroy_ffi',
-                            '_emulator_run_ffi','_emulator_step_ffi',
-                            '_layout_get_ffi','_cpu_backend_id_ffi',
-                            '_cpu_get_reg_ffi','_cpu_set_reg_ffi','_cpu_get_pc_ffi',
-                            '_emulator_load_program_ffi','_emulator_last_error_ffi',
-                            '_emulator_run_slice_ffi','_emulator_slice_timeout_ms_ffi',
-                            '_emulator_slice_stop_reason_ffi','_emulator_slice_stop_pc_ffi',
-                            '_emulator_pause_ffi','_emulator_resume_ffi',
-                            '_emulator_publish_test_frame_ffi']"
+    "-sEXPORTED_FUNCTIONS=[...]"  # the _ffi functions of core/stubs/wasm_entry.c
     "-sEXPORTED_RUNTIME_METHODS=['ccall','cwrap']"
+  )
+  # ... and the renderer's, core/gpu/renderer/CMakeLists.txt
+  set(VOLAND_RENDERER_MODULE_LINK_FLAGS
+    -sGLOBAL_BASE=1024            # LAYOUT_RENDERER_BASE
+    -sEXPORT_NAME=createVolandRendererModule
+    -sABORTING_MALLOC=0           # its heap has an end: malloc returns NULL there
+    -sDEFAULT_TO_CXX=1            # emdawnwebgpu has a C++ part
+    "-sEXPORTED_FUNCTIONS=[...]"  # core/gpu/renderer/web_module.h, and malloc for the heap test
+    "-sEXPORTED_RUNTIME_METHODS=['WebGPU']"
   )
 endif()
 ```
 
-`CMakeLists.txt` matches the block above since the §25 Phase 1 wasm32 task (v3.31): wasm32, `INITIAL_MEMORY=4294901760`, and no `PTHREAD_POOL_SIZE` (default 0), because the core creates no threads (§7); it stays 0, because §13 gate 3 keeps the renderer a separate module (v3.61). When the renderer lands, the core gains a `-sGLOBAL_BASE` above the renderer's range. The memory size is stated in three places, `-sINITIAL_MEMORY`, `TOTAL_MEMORY_PAGES` (`platform/web/src/memory.ts`) and `LAYOUT_LINEAR_MEMORY_PAGES` (`layout.h`), and `platform/web/tests/unit/memory.test.ts` checks that they agree and that no `-m64` crept back. Raw i32 export results are signed in JS, so a pointer at or above 2 GiB comes back negative; the bindings normalise pointer returns with `>>> 0`.
+`CMakeLists.txt` matches the block above since the §25 Phase 1 wasm32 task (v3.31): wasm32, `INITIAL_MEMORY=4294901760`, and no `PTHREAD_POOL_SIZE` (default 0), because the core creates no threads (§7); it stays 0, because §13 gate 3 keeps the renderer a separate module (v3.61). Since v3.71 the build has two modules, `switch_core` and `switch_renderer`, side by side in `build/web/core/`. Each has its own `-sGLOBAL_BASE`; `platform/web/tests/unit/renderer.test.ts` checks both against `layout.h`. The renderer also takes Dawn's `emdawnwebgpu` as an Emscripten port, for compiling and linking; the first configure downloads it (`cmake/Dawn.cmake`, pinned by SHA-256). The memory size is stated in three places, `-sINITIAL_MEMORY`, `TOTAL_MEMORY_PAGES` (`platform/web/src/memory.ts`) and `LAYOUT_LINEAR_MEMORY_PAGES` (`layout.h`), and `platform/web/tests/unit/memory.test.ts` checks that they agree and that no `-m64` crept back. Raw i32 export results are signed in JS, so a pointer at or above 2 GiB comes back negative; the bindings normalise pointer returns with `>>> 0`.
 
 Flag spellings are pinned to what Emscripten 6.0.9 accepts without `-Wdeprecated`. The following are **deliberately absent** and must not be reintroduced:
 
@@ -2826,7 +2842,7 @@ Build-verified: both the `native-noop` and `web` presets configure, compile, and
 - [x] Minimal nvdrv stub (nvmap + channel submit) + **syncpoint skeleton over the GPU completion ring**. *v3.58: `core/hle/services/nvdrv/` (§12 item 6, as landed) and `core/gpu/completion.{h,c}` (§13, as landed), with the address-space and GPU-property nodes that libnx opens on the way to a channel. Nothing is drawn, and no real libnx program has been tried against it.*
 - [x] NVDEC/VIC **syncpoint-signalling stub** (cutscene titles deadlock without it, §13). *v3.62: `nvhost_host1x.{h,c}` (§13, as landed). Submissions complete; black output moved to Phase 4. Not tried with a real program.*
 - [x] Framebuffer-blit path: double-buffered slots + publish counters (§6). *v3.56: `core/gpu/framebuffer.{h,c}` and `bindings/framebuffer.ts` (§6 "As landed").*
-- [x] WebGPU renderer (texture upload + fullscreen quad), `Atomics.waitAsync` consumer. *v3.56: `src/presenter.ts` and `src/blit-renderer.ts` in the GPU worker. It shows the core's diagnostic frame, and guest frames since v3.64.*
+- [x] WebGPU renderer (texture upload + fullscreen quad), `Atomics.waitAsync` consumer. *v3.56: `src/presenter.ts` and `src/blit-renderer.ts` in the GPU worker. It shows the core's diagnostic frame, and guest frames since v3.64. v3.71: the drawing moved to the C renderer module (§13).*
 - [x] Renderer spike against §13's three gates (pointers above 2 GiB, per-call marshalling, two modules in one memory). *v3.61: go, checked in Chromium, Firefox and WebKit. Firefox needs one binding replaced and makes state filtering a requirement. The renderer is a separate module in a fixed range below the core (§13, spike result).*
 - [x] **voland-cli headless runner** (Dawn offscreen, golden-image hashing) — the native test harness (§17). *v3.59: `platform/cli/` (§17, as landed). Its golden image is the core's diagnostic frame.*
 
@@ -2969,9 +2985,14 @@ The format of this register is "what could go wrong," not "what will go wrong." 
 
 ---
 
-*Document version: 3.70.0*
+*Document version: 3.71.0*
 *Last updated: December 2026*
 *Maintained by: proxy-alt and Null6598*
+
+### Changelog v3.70 → v3.71 (summary)
+
+- **§13: the shared C renderer exists.** One module for web and `voland-cli`, which shows frames; the two earlier blits are gone. *Deviation:* the test with data above 2 GiB waits for the draws.
+- **§4, §24:** the web build has two modules in one memory. The renderer has the lowest 64 MiB, out of the host budget. The web build downloads `emdawnwebgpu`, whose files carry the MIT/NCSA and BSD-3-Clause licences.
 
 ### Changelog v3.69 → v3.70 (summary)
 

@@ -11,6 +11,8 @@
 #include <webgpu/webgpu.h>
 
 #include "common/layout.h"
+#include "gpu/framebuffer.h"
+#include "gpu/renderer/renderer.h"
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -25,26 +27,14 @@
 #define MS_PER_SECOND 1000
 #define BYTES_PER_PIXEL ((uint32_t)LAYOUT_FRAMEBUFFER_BYTES_PER_PIXEL)
 #define ROW_ALIGNMENT 256u /* WebGPU: bytesPerRow of a texture-to-buffer copy */
-#define VERTEX_COUNT 3u
 #define FORMAT WGPUTextureFormat_RGBA8Unorm
-
-/* blit-renderer.ts's shader. */
-static const char k_shader[] =
-    "@group(0) @binding(0) var frame: texture_2d<f32>;\n"
-    "@vertex fn vertex(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {\n"
-    "  let corner = vec2f(f32((index << 1u) & 2u), f32(index & 2u));\n"
-    "  return vec4f(corner * 2.0 - 1.0, 0.0, 1.0);\n"
-    "}\n"
-    "@fragment fn fragment(@builtin(position) position: vec4f) -> @location(0) vec4f {\n"
-    "  return vec4f(textureLoad(frame, vec2u(position.xy), 0).rgb, 1.0);\n"
-    "}\n";
 
 struct Offscreen {
   WGPUInstance instance;
   WGPUAdapter adapter;
   WGPUDevice device;
   WGPUQueue queue;
-  WGPURenderPipeline pipeline;
+  Renderer *renderer; /* from the first render on: it needs a live layout */
   /* Written by callbacks. They live here, not on a caller's stack, because
    * an operation that timed out may still call back later. */
   bool done;
@@ -204,31 +194,6 @@ static bool request_device(Offscreen *o) {
   return true;
 }
 
-static bool create_pipeline(Offscreen *o) {
-  wgpuDevicePushErrorScope(o->device, WGPUErrorFilter_Validation);
-  WGPUShaderSourceWGSL source = WGPU_SHADER_SOURCE_WGSL_INIT;
-  source.code = view_of(k_shader);
-  WGPUShaderModuleDescriptor module_descriptor = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
-  module_descriptor.nextInChain = &source.chain;
-  WGPUShaderModule module = wgpuDeviceCreateShaderModule(o->device, &module_descriptor);
-
-  WGPUColorTargetState target = WGPU_COLOR_TARGET_STATE_INIT;
-  target.format = FORMAT;
-  WGPUFragmentState fragment = WGPU_FRAGMENT_STATE_INIT;
-  fragment.module = module;
-  fragment.entryPoint = view_of("fragment");
-  fragment.targetCount = 1;
-  fragment.targets = &target;
-  WGPURenderPipelineDescriptor descriptor = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
-  descriptor.vertex.module = module;
-  descriptor.vertex.entryPoint = view_of("vertex");
-  descriptor.primitive.topology = WGPUPrimitiveTopology_TriangleList;
-  descriptor.fragment = &fragment;
-  o->pipeline = wgpuDeviceCreateRenderPipeline(o->device, &descriptor);
-  wgpuShaderModuleRelease(module);
-  return scope_was_clean(o);
-}
-
 bool offscreen_available(void) { return true; }
 
 Error offscreen_create(const Offscreen_Config *config, Offscreen **out) {
@@ -244,7 +209,7 @@ Error offscreen_create(const Offscreen_Config *config, Offscreen **out) {
     error = ERR(RESULT_IO_ERROR, "offscreen_create: no WebGPU instance");
   } else if (!request_adapter(o, config)) {
     error = ERR(RESULT_NOT_FOUND, g_message);
-  } else if (!request_device(o) || !create_pipeline(o)) {
+  } else if (!request_device(o)) {
     error = ERR(RESULT_IO_ERROR, g_message);
   }
   if (!error_is_ok(error)) {
@@ -258,7 +223,7 @@ Error offscreen_create(const Offscreen_Config *config, Offscreen **out) {
 
 void offscreen_destroy(Offscreen *o) {
   if (!o) return;
-  if (o->pipeline) wgpuRenderPipelineRelease(o->pipeline);
+  renderer_destroy(o->renderer);
   if (o->queue) wgpuQueueRelease(o->queue);
   if (o->device) wgpuDeviceRelease(o->device);
   if (o->adapter) wgpuAdapterRelease(o->adapter);
@@ -270,7 +235,6 @@ void offscreen_destroy(Offscreen *o) {
 const char *offscreen_adapter_name(const Offscreen *o) { return o ? o->adapter_name : "none"; }
 
 typedef struct Targets {
-  WGPUTexture frame;
   WGPUTexture target;
   WGPUBuffer readback;
   uint32_t row_bytes; /* in `readback` */
@@ -286,7 +250,6 @@ static WGPUTexture create_texture(const Offscreen *o, uint32_t width, uint32_t h
 }
 
 static void create_targets(const Offscreen *o, uint32_t width, uint32_t height, Targets *out) {
-  out->frame = create_texture(o, width, height, WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst);
   out->target = create_texture(o, width, height, WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_CopySrc);
   out->row_bytes = (width * BYTES_PER_PIXEL + ROW_ALIGNMENT - 1u) / ROW_ALIGNMENT * ROW_ALIGNMENT;
   WGPUBufferDescriptor buffer = WGPU_BUFFER_DESCRIPTOR_INIT;
@@ -298,46 +261,41 @@ static void create_targets(const Offscreen *o, uint32_t width, uint32_t height, 
 static void release_targets(Targets *targets) {
   if (targets->readback) wgpuBufferRelease(targets->readback);
   if (targets->target) wgpuTextureRelease(targets->target);
-  if (targets->frame) wgpuTextureRelease(targets->frame);
 }
 
-static void upload(const Offscreen *o, const Targets *targets, uint32_t width, uint32_t height,
-                   const uint8_t *pixels) {
-  const WGPUTexelCopyTextureInfo destination = {.texture = targets->frame,
-                                                .aspect = WGPUTextureAspect_All};
-  const WGPUTexelCopyBufferLayout layout = {.bytesPerRow = width * BYTES_PER_PIXEL,
-                                            .rowsPerImage = height};
-  const WGPUExtent3D size = {.width = width, .height = height, .depthOrArrayLayers = 1};
-  wgpuQueueWriteTexture(o->queue, &destination, pixels, (size_t)width * height * BYTES_PER_PIXEL,
-                        &layout, &size);
+/* Publishes the pixels as the newest frame. A frame nobody took is dropped
+ * first, so there is a free slot; it is never the one `pixels` may be in. */
+static Error publish(uint32_t width, uint32_t height, const uint8_t *pixels) {
+  Framebuffer_Info info;
+  const uint8_t *stale = NULL;
+  uint32_t ticket = 0;
+  if (framebuffer_acquire(&info, &stale, &ticket)) framebuffer_consume(ticket);
+  uint8_t *slot = framebuffer_begin();
+  if (!slot) return ERR(RESULT_INVALID_ARGUMENT, "offscreen_render: no live layout");
+  memcpy(slot, pixels, (size_t)width * height * BYTES_PER_PIXEL);
+  info = (Framebuffer_Info){.width = width, .height = height, .format = FRAMEBUFFER_FORMAT_RGBA8};
+  return framebuffer_publish(&info);
 }
 
-static void draw_and_copy(const Offscreen *o, const Targets *targets, uint32_t width, uint32_t height) {
-  WGPUTextureView frame_view = wgpuTextureCreateView(targets->frame, NULL);
-  WGPUTextureView target_view = wgpuTextureCreateView(targets->target, NULL);
-  WGPUBindGroupLayout group_layout = wgpuRenderPipelineGetBindGroupLayout(o->pipeline, 0);
-  WGPUBindGroupEntry entry = WGPU_BIND_GROUP_ENTRY_INIT;
-  entry.textureView = frame_view;
-  WGPUBindGroupDescriptor group_descriptor = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-  group_descriptor.layout = group_layout;
-  group_descriptor.entryCount = 1;
-  group_descriptor.entries = &entry;
-  WGPUBindGroup group = wgpuDeviceCreateBindGroup(o->device, &group_descriptor);
+/* The renderer's part: the published frame, drawn into the target. */
+static Error draw(Offscreen *o, const Targets *targets) {
+  if (!o->renderer) {
+    const Renderer_Config config = {.device = o->device, .target_format = FORMAT};
+    const Error created = renderer_create(&config, &o->renderer);
+    if (!error_is_ok(created)) return created;
+  }
+  Renderer_Frame frame;
+  if (!renderer_next_frame(o->renderer, &frame)) {
+    return ERR(RESULT_IO_ERROR, "offscreen_render: the renderer found no frame");
+  }
+  WGPUTextureView view = wgpuTextureCreateView(targets->target, NULL);
+  const Error error = renderer_draw_frame(o->renderer, &frame, view);
+  wgpuTextureViewRelease(view);
+  return error;
+}
 
+static void copy_out(const Offscreen *o, const Targets *targets, uint32_t width, uint32_t height) {
   WGPUCommandEncoder encoder = wgpuDeviceCreateCommandEncoder(o->device, NULL);
-  WGPURenderPassColorAttachment attachment = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
-  attachment.view = target_view;
-  attachment.loadOp = WGPULoadOp_Clear;
-  attachment.storeOp = WGPUStoreOp_Store;
-  WGPURenderPassDescriptor pass_descriptor = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
-  pass_descriptor.colorAttachmentCount = 1;
-  pass_descriptor.colorAttachments = &attachment;
-  WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(encoder, &pass_descriptor);
-  wgpuRenderPassEncoderSetPipeline(pass, o->pipeline);
-  wgpuRenderPassEncoderSetBindGroup(pass, 0, group, 0, NULL);
-  wgpuRenderPassEncoderDraw(pass, VERTEX_COUNT, 1, 0, 0);
-  wgpuRenderPassEncoderEnd(pass);
-
   const WGPUTexelCopyTextureInfo source = {.texture = targets->target, .aspect = WGPUTextureAspect_All};
   const WGPUTexelCopyBufferInfo destination = {
       .layout = {.bytesPerRow = targets->row_bytes, .rowsPerImage = height},
@@ -348,12 +306,7 @@ static void draw_and_copy(const Offscreen *o, const Targets *targets, uint32_t w
   wgpuQueueSubmit(o->queue, 1, &commands);
 
   wgpuCommandBufferRelease(commands);
-  wgpuRenderPassEncoderRelease(pass);
   wgpuCommandEncoderRelease(encoder);
-  wgpuBindGroupRelease(group);
-  wgpuBindGroupLayoutRelease(group_layout);
-  wgpuTextureViewRelease(target_view);
-  wgpuTextureViewRelease(frame_view);
 }
 
 /* Maps the copied rows and packs them into o->pixels. */
@@ -400,16 +353,20 @@ Error offscreen_render(Offscreen *o, uint32_t width, uint32_t height, const uint
   if (!reserve_pixels(o, (size_t)width * height * BYTES_PER_PIXEL)) {
     return ERR(RESULT_OUT_OF_MEMORY, "offscreen_render: out of memory");
   }
+  const Error published = publish(width, height, pixels);
+  if (!error_is_ok(published)) return published;
   Targets targets = {0};
   wgpuDevicePushErrorScope(o->device, WGPUErrorFilter_Validation);
   create_targets(o, width, height, &targets);
-  upload(o, &targets, width, height, pixels);
-  draw_and_copy(o, &targets, width, height);
-  const bool drawn = scope_was_clean(o) && read_back(o, &targets, width, height);
+  Error error = draw(o, &targets);
+  copy_out(o, &targets, width, height);
+  if (!scope_was_clean(o) || (error_is_ok(error) && !read_back(o, &targets, width, height))) {
+    error = ERR(RESULT_IO_ERROR, g_message);
+  }
   release_targets(&targets);
-  if (!drawn) {
+  if (!error_is_ok(error)) {
     o->broken = true;
-    return ERR(RESULT_IO_ERROR, g_message);
+    return error;
   }
   *out_pixels = o->pixels;
   return OK;

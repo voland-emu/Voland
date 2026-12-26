@@ -10,8 +10,9 @@ project(Voland
 set(CPU_BACKEND "noop" CACHE STRING "CPU backend: noop|interpreter|ballistic")
 set_property(CACHE CPU_BACKEND PROPERTY STRINGS noop interpreter ballistic)
 
-# webgpu links a pinned Dawn into voland-cli (platform/cli/Dawn.cmake). auto
-# has no native renderer yet and downloads nothing.
+# webgpu links the renderer and a pinned Dawn into voland-cli
+# (cmake/Dawn.cmake). auto has no native renderer and downloads nothing. The
+# web build has the renderer whatever this says.
 set(GPU_BACKEND "auto" CACHE STRING "GPU backend: webgpu|vulkan|metal|d3d12|auto")
 set_property(CACHE GPU_BACKEND PROPERTY STRINGS webgpu vulkan metal d3d12 auto)
 
@@ -91,9 +92,16 @@ if(EMSCRIPTEN)
                                   # MAXIMUM_MEMORY - views never go stale
     -sALLOW_MEMORY_GROWTH=0       # fixed at boot (§4); never enable
     -sMODULARIZE=1             # emits a factory function, not a self-executing script
-    -sEXPORT_ES6=1             # ...as an ES module, so cpu.worker.ts can `import()` it
+    -sEXPORT_ES6=1             # ...as an ES module, so a worker can `import()` it
+    -sENVIRONMENT=worker       # only ever instantiated inside a worker
+  )
+  # What only the core module gets (core/CMakeLists.txt). The renderer is a
+  # second module in the same memory, and has the 64 MiB below the core's
+  # static data to itself (§13): GLOBAL_BASE is LAYOUT_RENDERER_END of
+  # core/common/layout.h.
+  set(VOLAND_CORE_MODULE_LINK_FLAGS
+    -sGLOBAL_BASE=67108864
     -sEXPORT_NAME=createVolandCoreModule
-    -sENVIRONMENT=worker       # only ever instantiated inside cpu.worker.ts
     "-sEXPORTED_FUNCTIONS=['_emulator_create_ffi','_emulator_destroy_ffi',
                             '_emulator_run_ffi','_emulator_step_ffi',
                             '_layout_get_ffi','_cpu_backend_id_ffi',
@@ -105,16 +113,35 @@ if(EMSCRIPTEN)
                             '_emulator_publish_test_frame_ffi']"
     "-sEXPORTED_RUNTIME_METHODS=['ccall','cwrap']"
   )
+  # The renderer module's (core/gpu/renderer/CMakeLists.txt): from
+  # LAYOUT_RENDERER_BASE up.
+  set(VOLAND_RENDERER_MODULE_LINK_FLAGS
+    -sGLOBAL_BASE=1024
+    -sEXPORT_NAME=createVolandRendererModule
+    -sABORTING_MALLOC=0        # its heap has an end: malloc returns NULL there
+    -sDEFAULT_TO_CXX=1         # emdawnwebgpu has a C++ part
+    "-sEXPORTED_FUNCTIONS=['_renderer_create_ffi','_renderer_next_frame_ffi',
+                            '_renderer_draw_frame_ffi','_renderer_heap_left_ffi',
+                            '_malloc']"
+    "-sEXPORTED_RUNTIME_METHODS=['WebGPU']"
+  )
 endif()
 
 add_subdirectory(core)
 
-# voland-cli, the native headless runner (section 17). Dawn is a C++ library,
-# so linking it needs a C++ compiler; Voland has no C++ source.
-if(NOT EMSCRIPTEN)
-  if(GPU_BACKEND STREQUAL "webgpu")
+# The renderer (section 13): always on the web, natively with
+# GPU_BACKEND=webgpu. Dawn is a C++ library, so linking it needs a C++
+# compiler; Voland has no C++ source.
+if(EMSCRIPTEN OR GPU_BACKEND STREQUAL "webgpu")
+  if(NOT EMSCRIPTEN)
     enable_language(CXX)
   endif()
+  include(cmake/Dawn.cmake)
+  add_subdirectory(core/gpu/renderer)
+endif()
+
+# voland-cli, the native headless runner (section 17).
+if(NOT EMSCRIPTEN)
   add_subdirectory(platform/cli)
 endif()
 

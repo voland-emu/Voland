@@ -45,7 +45,6 @@ static void expect_random_drawn(Offscreen *offscreen, uint32_t width, uint32_t h
 }
 
 static void test_test_frame(Offscreen *offscreen) {
-  CHECK_OK(layout_create());
   CHECK_OK(framebuffer_publish_test_frame());
   Framebuffer_Info info;
   const uint8_t *pixels = NULL;
@@ -53,13 +52,13 @@ static void test_test_frame(Offscreen *offscreen) {
   CHECK(framebuffer_acquire(&info, &pixels, &ticket));
   expect_drawn(offscreen, info.width, info.height, pixels);
   framebuffer_consume(ticket);
-  layout_destroy();
 }
 
 static void test_sizes(Offscreen *offscreen) {
   expect_random_drawn(offscreen, 1, 1);
   expect_random_drawn(offscreen, 64, 3);  /* a row of exactly 256 bytes */
   expect_random_drawn(offscreen, 65, 3);  /* one pixel more: padded rows */
+  expect_random_drawn(offscreen, 65, 7);  /* only the height changes */
   expect_random_drawn(offscreen, 3, 200);
   expect_random_drawn(offscreen, 1366, 768);
   expect_random_drawn(offscreen, (uint32_t)LAYOUT_FRAMEBUFFER_MAX_WIDTH,
@@ -103,6 +102,10 @@ int main(void) {
   CHECK_OK(error);
   CHECK(offscreen_adapter_name(offscreen)[0] != '\0');
   printf("[" CHECK_NAME "] drawing on %s\n", offscreen_adapter_name(offscreen));
+  fill_random(4, 1);
+  const uint8_t *drawn = NULL;
+  CHECK_CODE(offscreen_render(offscreen, 1, 1, g_pixels, &drawn), RESULT_INVALID_ARGUMENT);
+  CHECK_OK(layout_create()); /* and that broke nothing */
   test_test_frame(offscreen);
   test_sizes(offscreen);
   test_rejected(offscreen);
@@ -110,6 +113,7 @@ int main(void) {
   CHECK_OK(offscreen_create(&config, &offscreen));
   expect_random_drawn(offscreen, 17, 9);
   offscreen_destroy(offscreen);
+  layout_destroy();
   free(g_pixels);
   printf("[" CHECK_NAME "] ok\n");
   return 0;

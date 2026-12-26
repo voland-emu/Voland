@@ -45,6 +45,14 @@
 #define LAYOUT_LINEAR_MEMORY_PAGES ((uint64_t)65535)
 #define LAYOUT_LINEAR_MEMORY_BYTES (LAYOUT_LINEAR_MEMORY_PAGES * LAYOUT_WASM_PAGE_BYTES)
 
+/* The renderer module's part of the web build's memory (gpu/renderer/
+ * web_module.h, §13): its static data, stack and heap, and nothing of the
+ * core's. It comes out of §4's host budget. The base is Emscripten's default
+ * GLOBAL_BASE; the core's own is LAYOUT_RENDERER_END. Both mirror linker
+ * flags (CMakeLists.txt), which a unit test compares. */
+#define LAYOUT_RENDERER_BASE ((uint64_t)1024)
+#define LAYOUT_RENDERER_END ((uint64_t)64 * LAYOUT_MIB)
+
 /* Guest RAM: the application pool plus the HLE carve-out (§4), not the
  * console's whole 4 GB. Horizon gives a retail title the application pool
  * (3285 MiB in the 4 GB arrangement); the applet and system pools belong
@@ -173,6 +181,15 @@ Error layout_create(void);
 
 /* Releases every region. Safe to call when no layout is live. */
 void layout_destroy(void);
+
+/* For a second module on the same memory, which has its own copy of this
+ * file's state: makes `layout`, which the core created, the live one. It is
+ * copied; nothing is allocated, layout_destroy() then only forgets it, and
+ * layout_guest_ram_commit() refuses: committing stays the core's.
+ * RESULT_INVALID_ARGUMENT for NULL, a zero base, or a guest RAM size that is
+ * not LAYOUT_GUEST_RAM_SIZE (the two modules come from different builds);
+ * RESULT_ALREADY_EXISTS if a layout is live. */
+Error layout_adopt(const Memory_Layout* layout);
 
 /* Returns the live layout, or NULL if layout_create() has not been called
  * (or has been destroyed). */

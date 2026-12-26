@@ -186,6 +186,47 @@ static void test_guest_ram_commit(void)
   layout_destroy();
 }
 
+/* layout_adopt: another module's layout, as if this were the renderer's. */
+static void test_adopt(void)
+{
+  CHECK(layout_create().code == RESULT_OK);
+  Memory_Layout theirs = *layout_get();
+  CHECK(layout_adopt(&theirs).code == RESULT_ALREADY_EXISTS);
+  CHECK(memcmp(layout_get(), &theirs, sizeof theirs) == 0);
+  layout_destroy();
+
+  /* Addresses nobody may touch: adopting reads and frees none of them. */
+  uint64_t *const words = (uint64_t *)&theirs;
+  const size_t count = sizeof theirs / sizeof(uint64_t);
+  for (size_t i = 0; i < count; i++) words[i] = 0x1000 * (i + 1);
+  theirs.guest_ram_size = LAYOUT_GUEST_RAM_SIZE;
+
+  CHECK(layout_adopt(NULL).code == RESULT_INVALID_ARGUMENT);
+  for (size_t i = 0; i < count; i++)
+  {
+    Memory_Layout broken = theirs;
+    ((uint64_t *)&broken)[i] = 0; /* a base, or the size of guest RAM */
+    CHECK(layout_adopt(&broken).code == RESULT_INVALID_ARGUMENT);
+    CHECK(layout_get() == NULL);
+  }
+  Memory_Layout other_build = theirs;
+  other_build.guest_ram_size += LAYOUT_MIB;
+  CHECK(layout_adopt(&other_build).code == RESULT_INVALID_ARGUMENT);
+
+  CHECK(layout_adopt(&theirs).code == RESULT_OK);
+  CHECK(layout_get() != &theirs && memcmp(layout_get(), &theirs, sizeof theirs) == 0);
+  CHECK(layout_adopt(&theirs).code == RESULT_ALREADY_EXISTS);
+  CHECK(layout_guest_ram_commit(0, 4096).code == RESULT_INVALID_ARGUMENT);
+  layout_destroy();
+  CHECK(layout_get() == NULL);
+
+  /* And a layout of our own works as before. */
+  CHECK(layout_create().code == RESULT_OK);
+  CHECK(layout_guest_ram_commit(0, 4096).code == RESULT_OK);
+  memset((void *)(uintptr_t)layout_get()->guest_ram_base, 1, 4096);
+  layout_destroy();
+}
+
 int main(void)
 {
   /* wasm32 sizing (§4): the application pool plus the HLE carve-out,
@@ -240,6 +281,7 @@ int main(void)
 
   test_guest_ram_commit();
 
+  test_adopt();
   printf("[layout_test] OK\n");
   return 0;
 }

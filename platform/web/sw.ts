@@ -18,7 +18,9 @@
 const sw: ServiceWorkerGlobalScope = globalThis as unknown as ServiceWorkerGlobalScope;
 
 const SHELL_CACHE = "voland-shell-v1";
-const WASM_CACHE = "voland-wasm-v1";
+/* v2: the core moved up to make room for the renderer module (§13). A cached
+ * older core beside a new renderer would share addresses with it. */
+const WASM_CACHE = "voland-wasm-v2";
 const SHELL_URL = "/index.html";
 
 /* COOP must be strict "same-origin" - "same-origin-allow-popups" never
@@ -70,7 +72,12 @@ sw.addEventListener("install", () => {
 });
 
 sw.addEventListener("activate", (event: ExtendableEvent) => {
-  event.waitUntil(sw.clients.claim());
+  event.waitUntil((async () => {
+    const current: ReadonlyArray<string> = [SHELL_CACHE, WASM_CACHE];
+    const stale = (await sw.caches.keys()).filter(name => name.startsWith("voland-") && !current.includes(name));
+    await Promise.all(stale.map(name => sw.caches.delete(name)));
+    await sw.clients.claim();
+  })());
 });
 
 sw.addEventListener("fetch", (event: FetchEvent) => {

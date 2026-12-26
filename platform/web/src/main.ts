@@ -197,7 +197,7 @@ async function boot(): Promise<BootResult | null> {
           () => cpuWorker.postMessage({ type: "test-frame" } satisfies MainToCPUMessage),
         );
         gpuWorker.postMessage(
-          { type: "init", canvas: offscreen, memory, layout } satisfies MainToGPUMessage,
+          { type: "init", canvas: offscreen, memory, layout, layoutPtr: msg.layoutPtr } satisfies MainToGPUMessage,
           [offscreen],
         );
         return;

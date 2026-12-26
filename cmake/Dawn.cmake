@@ -1,17 +1,40 @@
-# Dawn (docs/DESIGN.md section 13, Tier 1; section 17), used unmodified:
-# one release of github.com/google/dawn, pinned by tag, commit and SHA-256.
-# Downloaded only with GPU_BACKEND=webgpu. To use a copy already on disk, set
-# FETCHCONTENT_SOURCE_DIR_DAWN_PREBUILT to its unpacked folder.
+# webgpu.h for the renderer (docs/DESIGN.md section 13, Tier 1; section 17),
+# used unmodified: one release of github.com/google/dawn, pinned by tag,
+# commit and SHA-256.
 #
-# Built and tested against only: do not distribute a voland-cli linked with
-# Dawn before the maintainer has settled the licence question in section 17.
+#   native   the prebuilt library, target dawn::webgpu_dawn. Downloaded only
+#            with GPU_BACKEND=webgpu
+#   web      emdawnwebgpu, Dawn's binding to the browser's WebGPU, as an
+#            Emscripten port: VOLAND_EMDAWNWEBGPU_PORT is its flag, for
+#            compiling and linking. Always downloaded. MIT/NCSA and BSD-3-Clause
 #
-# To update: change the three values below and the four hashes (the release
-# page lists them), then run the native-cli tests.
+# To use a copy already on disk, set FETCHCONTENT_SOURCE_DIR_DAWN_PREBUILT or
+# FETCHCONTENT_SOURCE_DIR_EMDAWNWEBGPU to its unpacked folder.
+#
+# The native library is for building and testing only: do not distribute a
+# voland-cli linked with it before the maintainer has settled the licence
+# question in section 17.
+#
+# To update: change the tag, the commit and the five hashes (the release page
+# lists them), then run the native-cli and the browser tests.
 include(FetchContent)
 
 set(VOLAND_DAWN_TAG v20261223.164059)
 set(VOLAND_DAWN_COMMIT 5f44e9a4bbf8a56a2829486be47347f532fe0df6)
+
+if(EMSCRIPTEN)
+  FetchContent_Declare(emdawnwebgpu
+    URL https://github.com/google/dawn/releases/download/${VOLAND_DAWN_TAG}/emdawnwebgpu_pkg-${VOLAND_DAWN_TAG}.zip
+    URL_HASH SHA256=a3ab78aca0360f4f06bdf50d43a9faa6787db3705668a381f7cfa94cffeb7a9e
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    INACTIVITY_TIMEOUT 30 # seconds; see below
+  )
+  FetchContent_MakeAvailable(emdawnwebgpu)
+  # Voland is C: the C++ bindings stay out.
+  set(VOLAND_EMDAWNWEBGPU_PORT
+    "--use-port=${emdawnwebgpu_SOURCE_DIR}/emdawnwebgpu.port.py:cpp_bindings=false")
+  return()
+endif()
 
 if(WIN32)
   set(dawn_host windows-latest)
