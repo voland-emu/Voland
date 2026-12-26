@@ -47,7 +47,8 @@ static void test_table(void) {
   CHECK_CODE(gmmu_map(g, 1, 0x1F000, 0x9000, GVA), RESULT_INVALID_ARGUMENT);
   CHECK_OK(gmmu_map(g, 1, 0x1F000, 0x1000, GVA + 0x1F000));
   CHECK_OK(gmmu_map(g, 1, 0x23000, 0x1000, GVA + 0x23000));
-  CHECK(gmmu_find(g, 1, 0x1FFFF)->gpu_va == 0x1F000 && gmmu_find(g, 1, 0x20000)->gpu_va == 0x20000 &&
+  CHECK(gmmu_find(g, 1, 0x1FFFF)->gpu_va == 0x1F000 &&
+        gmmu_find(g, 1, 0x20000)->gpu_va == 0x20000 &&
         gmmu_find(g, 1, 0x23000)->gpu_va == 0x23000);
 
   CHECK(!gmmu_unmap(g, 1, 0x21000)); /* not a start */

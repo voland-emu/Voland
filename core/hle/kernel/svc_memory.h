@@ -1,13 +1,14 @@
 /**
  * Memory SVCs: SetHeapSize, SetMemoryPermission, SetMemoryAttribute,
- * MapMemory, UnmapMemory, QueryMemory, CreateTransferMemory, MapSharedMemory and UnmapSharedMemory - a thin
- * layer over vmm (§5), the process's address space (address_space.h) and
- * the guest physical page allocator (page_allocator.h). Phase 1, §25 checkbox 5; §12 priority list item 2.
+ * MapMemory, UnmapMemory, QueryMemory, CreateTransferMemory, MapSharedMemory
+ * and UnmapSharedMemory - a thin layer over vmm (§5), the process's address
+ * space (address_space.h) and the guest physical page allocator
+ * (page_allocator.h). Phase 1, §25 checkbox 5; §12 priority list item 2.
  *
- * Scope. SetHeapSize, MapMemory, UnmapMemory and QueryMemory are the ones the checkbox and the priority list
- * both name; CreateTransferMemory (0x15) joined them in Phase 3 because
- * libnx's nvInitialize calls it before nvdrv's own Initialize, and the
- * shared memory pair (0x13, 0x14) in Phase 4 for hid and time.
+ * Scope. SetHeapSize, MapMemory, UnmapMemory and QueryMemory are the ones
+ * the checkbox and the priority list both name; CreateTransferMemory (0x15)
+ * joined them in Phase 3 because libnx's nvInitialize calls it before
+ * nvdrv's own Initialize, and the shared memory pair (0x13, 0x14) in Phase 4 for hid and time.
  * MapTransferMemory (0x51) and UnmapTransferMemory (0x52) stay
  * HLE_RESULT_NOT_IMPLEMENTED: they are the receiving process's half, libnx
  * marks them privileged, and Voland's services are not guest processes.
