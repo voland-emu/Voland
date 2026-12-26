@@ -5,9 +5,11 @@
 
 #include "common/log.h"
 #include "gpu/maxwell.h"
+#include "gpu/memory/address_map.h"
 #include "gpu/shader/backends/wgsl.h"
 #include "gpu/shader/decompiler.h"
 #include "gpu/surface.h"
+#include "gpu/texture/decode.h"
 
 #if defined(__EMSCRIPTEN__)
 #include <emscripten/em_js.h>
@@ -26,6 +28,7 @@
 
 #define STAGES ((uint32_t)GPU_DRAW_STAGE_COUNT)
 #define GROUPS (1u + STAGES) /* the environment, then each stage's constants */
+#define MAX_GROUPS (GROUPS + 1u) /* and textures, if there are any */
 #define NOTHING UINT32_MAX
 #define DEPTH_FORMAT WGPUTextureFormat_Depth32Float
 
@@ -35,6 +38,13 @@
 #define PROGRAM_POOL_BYTES (512u * 1024u)
 #define PIPELINE_SLOTS (2u * GUEST_DRAW_PIPELINE_CAPACITY) /* open addressing */
 #define INDEX_CHUNK 256u
+#define TEXTURE_BUCKETS GUEST_DRAW_TEXTURE_CAPACITY
+#define TEXTURE_GROUP_SLOTS 256u
+#define LOD_UNITS 256.0f /* in one level */
+/* A texture's part of a pipeline key: components, 3 bits each, then the bias. */
+#define KEY_SWIZZLE_BITS 3u
+#define KEY_SWIZZLE_MASK 7u
+#define KEY_BIAS_SHIFT 12u
 #define LOG_TEXT_BYTES 200
 /* What a program's float arithmetic for a depth range can be off by. */
 #define DEPTH_ROUNDING (1.0f / (float)(1u << 20))
@@ -66,7 +76,14 @@ typedef enum Reason {
   REASON_DEPTH_TEST,
   REASON_BLEND,
   REASON_TEXTURE,
+  REASON_SAMPLER,
+  REASON_HANDLE,
+  REASON_TEXTURE_MEMORY,
+  REASON_TEXTURE_DEVICE,
+  REASON_ADDRESS_MAP,
+  REASON_COUNT,
 } Reason;
+_Static_assert(REASON_COUNT <= 32, "a bit each");
 
 /* A program in guest memory, known by its bytes in the pool. */
 typedef struct Program {
@@ -74,11 +91,13 @@ typedef struct Program {
   uint32_t pool_offset, bytes;
   bool whole_window; /* `bytes` is all there was: no end was found */
   bool usable; /* false: it could not be translated, and was logged */
-  bool reads_vertex_index, reads_depth, has_color, samples;
+  bool reads_vertex_index, reads_depth, has_color;
   uint32_t inputs; /* bit per attribute */
   uint32_t constant_buffers;
   uint32_t constant_bytes[SHADER_CONSTANT_BUFFER_COUNT];
   uint8_t interpolation[SHADER_GENERIC_COUNT];
+  uint32_t texture_count;
+  uint32_t textures[SHADER_TEXTURE_COUNT]; /* where their handles are */
   /* Compiled for one interface; another one replaces it. */
   WGPUShaderModule module;
   Wgsl_Interface shape;
@@ -108,6 +127,7 @@ typedef struct Pipeline_Key {
   Key_Attribute attributes[WGSL_MAX_LOCATIONS]; /* by location */
   uint8_t input_types[WGSL_MAX_LOCATIONS];      /* Wgsl_Input_Type */
   uint16_t strides[MAX_VERTEX_BUFFERS];
+  uint32_t textures[GPU_DRAW_STAGE_COUNT][SHADER_TEXTURE_COUNT]; /* what the text does to them */
 } Pipeline_Key;
 
 typedef struct Pipeline {
@@ -115,7 +135,43 @@ typedef struct Pipeline {
   Pipeline_Key key;
   WGPURenderPipeline pipeline; /* NULL: it cannot be made */
   WGPUBindGroup constants[GPU_DRAW_STAGE_COUNT];
+  WGPUBindGroupLayout textures; /* NULL: no program has any */
 } Pipeline;
+
+/* A texture in guest memory and its copy in WebGPU. */
+typedef struct Texture {
+  /* Which one it is. Without components and bias, which are the shader's. */
+  Texture_Info info;
+  uint32_t space;
+  uint32_t next;   /* in its bucket */
+  uint32_t serial; /* never given to another one; 0: free */
+  WGPUTexture texture;
+  WGPUTextureView view;
+  uint64_t gpu_bytes;
+  uint64_t hash;       /* of its memory, as it was uploaded */
+  uint64_t first, end; /* no byte of it is outside, in guest physical memory */
+  uint64_t checked;    /* Guest_Draw.epoch then; another one: it may have changed */
+  uint64_t used;       /* Guest_Draw.adding, the last time */
+  uint64_t pass;       /* Guest_Draw.pass_number of the last pass that uses it */
+} Texture;
+
+typedef struct Sampler {
+  Texture_Sampler info; /* without what is the shader's */
+  uint32_t serial;
+  WGPUSampler sampler;
+} Sampler;
+
+/* What a draw's textures and samplers are, by serial. */
+typedef struct Texture_Group_Key {
+  uint32_t counts[GPU_DRAW_STAGE_COUNT];
+  uint32_t serials[GPU_DRAW_STAGE_COUNT][SHADER_TEXTURE_COUNT][2];
+} Texture_Group_Key;
+
+typedef struct Texture_Group {
+  Texture_Group_Key key;
+  uint32_t serial; /* 0: free */
+  WGPUBindGroup group;
+} Texture_Group;
 
 /* Bytes in the stream buffer. */
 typedef struct Slice {
@@ -126,6 +182,7 @@ typedef struct Slice {
 typedef struct Pass_State {
   const Pipeline *pipeline;
   uint32_t offsets[GROUPS][MAX_UNIFORM_BUFFERS];
+  uint32_t texture_group; /* serial */
   Slice vertices[MAX_VERTEX_BUFFERS];
   Slice indices;
   uint32_t index_bytes;
@@ -188,6 +245,20 @@ struct Guest_Draw {
   uint32_t pipeline_count;
   Shader_Program *translated;
   char *text;
+
+  Address_Map addresses;
+  Gpu_Range *texture_ranges; /* GPU_COMMAND_MAX_RANGES: of the texture at hand */
+  bool has_bc;
+  Texture *textures; /* GUEST_DRAW_TEXTURE_CAPACITY */
+  uint32_t texture_count;
+  uint32_t *texture_buckets; /* the first of each, or NOTHING */
+  Sampler *samplers;
+  uint32_t sampler_count;
+  Texture_Group *texture_groups; /* by hash; a new one replaces the old */
+  uint32_t last_serial;
+  uint64_t epoch;  /* counts the moments when any guest memory may have changed */
+  uint64_t adding; /* counts draws, also those that come again */
+  uint64_t pass_number;
 
   bool open; /* a pass is under way */
   bool has_depth, depth_written; /* that pass */
@@ -320,6 +391,26 @@ static WGPUBindGroupLayout create_group(const Guest_Draw *g, WGPUShaderStage sta
   return layout;
 }
 
+static bool create_texture_cache(Guest_Draw *g, Arena *arena) {
+  Address_Map_Entry *entries =
+      ARENA_ALLOC_ARRAY(arena, Address_Map_Entry, GUEST_DRAW_ADDRESS_CAPACITY);
+  g->texture_ranges = ARENA_ALLOC_ARRAY(arena, Gpu_Range, GPU_COMMAND_MAX_RANGES);
+  g->textures = ARENA_ALLOC_ARRAY(arena, Texture, GUEST_DRAW_TEXTURE_CAPACITY);
+  g->texture_buckets = ARENA_ALLOC_ARRAY(arena, uint32_t, TEXTURE_BUCKETS);
+  g->samplers = ARENA_ALLOC_ARRAY(arena, Sampler, GUEST_DRAW_SAMPLER_CAPACITY);
+  g->texture_groups = ARENA_ALLOC_ARRAY(arena, Texture_Group, TEXTURE_GROUP_SLOTS);
+  if (!entries || !g->texture_ranges || !g->textures || !g->texture_buckets || !g->samplers ||
+      !g->texture_groups) {
+    return false;
+  }
+  address_map_init(&g->addresses, entries, GUEST_DRAW_ADDRESS_CAPACITY);
+  memset(g->textures, 0, GUEST_DRAW_TEXTURE_CAPACITY * sizeof *g->textures);
+  memset(g->texture_groups, 0, TEXTURE_GROUP_SLOTS * sizeof *g->texture_groups);
+  for (uint32_t i = 0; i < TEXTURE_BUCKETS; i++) g->texture_buckets[i] = NOTHING;
+  g->epoch = 1; /* `checked` of a new texture is 0 */
+  return true;
+}
+
 Error guest_draw_create(WGPUDevice device, WGPUQueue queue, WGPUCallbackMode callback_mode,
                         Arena *arena, Guest_Draw **out) {
   if (!out) return ERR(RESULT_INVALID_ARGUMENT, "guest_draw_create: NULL argument");
@@ -343,7 +434,11 @@ Error guest_draw_create(WGPUDevice device, WGPUQueue queue, WGPUCallbackMode cal
       !g->translated || !g->text || !g->color.ranges || !g->depth.ranges) {
     return ERR(RESULT_OUT_OF_MEMORY, "guest_draw_create: arena too small");
   }
+  if (!create_texture_cache(g, arena)) {
+    return ERR(RESULT_OUT_OF_MEMORY, "guest_draw_create: arena too small");
+  }
   memset(g->pipelines, 0, PIPELINE_SLOTS * sizeof *g->pipelines);
+  g->has_bc = wgpuDeviceHasFeature(device, WGPUFeatureName_TextureCompressionBC) != 0;
   g->last_program[GPU_DRAW_STAGE_VERTEX] = g->last_program[GPU_DRAW_STAGE_FRAGMENT] = NOTHING;
   g->device = device;
   g->queue = queue;
@@ -377,6 +472,7 @@ static void forget_pipelines(Guest_Draw *g) {
     for (uint32_t stage = 0; stage < STAGES; stage++) {
       if (pipeline->constants[stage]) wgpuBindGroupRelease(pipeline->constants[stage]);
     }
+    if (pipeline->textures) wgpuBindGroupLayoutRelease(pipeline->textures);
   }
   memset(g->pipelines, 0, PIPELINE_SLOTS * sizeof *g->pipelines);
   g->pipeline_count = 0;
@@ -399,6 +495,35 @@ static void release_texture(WGPUTexture *texture) {
   wgpuTextureDestroy(*texture); /* not left to the garbage collector */
   wgpuTextureRelease(*texture);
   *texture = NULL;
+}
+
+static void forget_texture_groups(Guest_Draw *g) {
+  for (uint32_t i = 0; i < TEXTURE_GROUP_SLOTS; i++) {
+    if (g->texture_groups[i].group) wgpuBindGroupRelease(g->texture_groups[i].group);
+  }
+  memset(g->texture_groups, 0, TEXTURE_GROUP_SLOTS * sizeof *g->texture_groups);
+}
+
+static void forget_samplers(Guest_Draw *g) {
+  for (uint32_t i = 0; i < g->sampler_count; i++) wgpuSamplerRelease(g->samplers[i].sampler);
+  g->sampler_count = 0;
+}
+
+static uint32_t *bucket_of(const Guest_Draw *g, const Texture_Info *info) {
+  return &g->texture_buckets[texture_hash(0, (const uint8_t *)info, sizeof *info) %
+                             TEXTURE_BUCKETS];
+}
+
+static void forget_texture(Guest_Draw *g, Texture *texture) {
+  const uint32_t slot = (uint32_t)(texture - g->textures);
+  uint32_t *link = bucket_of(g, &texture->info);
+  while (*link != slot) link = &g->textures[*link].next;
+  *link = texture->next;
+  if (texture->view) wgpuTextureViewRelease(texture->view);
+  release_texture(&texture->texture);
+  g->counters.texture_bytes -= texture->gpu_bytes;
+  g->texture_count--;
+  memset(texture, 0, sizeof *texture);
 }
 
 static void release_target(Target *target) {
@@ -436,6 +561,11 @@ void guest_draw_destroy(Guest_Draw *g) {
   release_pass(g);
   release_targets(g);
   forget_programs(g);
+  forget_texture_groups(g);
+  forget_samplers(g);
+  for (uint32_t i = 0; i < GUEST_DRAW_TEXTURE_CAPACITY; i++) {
+    if (g->textures[i].serial != 0) forget_texture(g, &g->textures[i]);
+  }
   if (g->depth_loader) wgpuRenderPipelineRelease(g->depth_loader);
   if (g->depth_upload_layout) wgpuBindGroupLayoutRelease(g->depth_upload_layout);
   if (g->environment) wgpuBindGroupRelease(g->environment);
@@ -550,6 +680,8 @@ typedef struct Plan {
   float blend_constant[4];
   float depth_range[2];               /* WebGPU's viewport: in order, in [0, 1] */
   Shader_Environment environment;
+  Texture *textures[GPU_DRAW_STAGE_COUNT][SHADER_TEXTURE_COUNT];
+  const Sampler *samplers[GPU_DRAW_STAGE_COUNT][SHADER_TEXTURE_COUNT];
 } Plan;
 
 static bool memory_is_valid(const Gpu_Command_Draw *record, const Gpu_Memory *memory) {
@@ -627,7 +759,8 @@ static bool refuse(Guest_Draw *g, Reason reason, const char *what, uint32_t deta
 static void describe_program(Program *program, const Shader_Program *translated) {
   program->reads_vertex_index = translated->reads_vertex_index;
   program->has_color = translated->color_outputs != 0;
-  program->samples = translated->texture_count != 0;
+  program->texture_count = translated->texture_count;
+  memcpy(program->textures, translated->textures, sizeof program->textures);
   program->constant_buffers = translated->constant_buffers;
   memcpy(program->constant_bytes, translated->constant_bytes, sizeof program->constant_bytes);
   memcpy(program->interpolation, translated->interpolation, sizeof program->interpolation);
@@ -919,9 +1052,6 @@ static bool plan_viewport(Guest_Draw *g, const Gpu_Command_Draw *record, Plan *p
 
 static bool plan_programs(Guest_Draw *g, const Gpu_Command_Draw *record, const Plan *plan) {
   const Program *fragment = plan->programs[GPU_DRAW_STAGE_FRAGMENT];
-  for (uint32_t i = 0; i < STAGES; i++) {
-    if (plan->programs[i]->samples) return refuse(g, REASON_TEXTURE, "a program with textures", i);
-  }
   for (uint32_t i = 0; i < SHADER_GENERIC_COUNT; i++) {
     if (fragment->interpolation[i] == SHADER_INTERPOLATION_FLAT && record->flat_takes_last &&
         record->topology != MAXWELL_TOPOLOGY_POINTS) {
@@ -1186,6 +1316,13 @@ static void shape_of(const Plan *plan, uint32_t stage, Wgsl_Interface *out) {
   memcpy(out->varyings, plan->programs[GPU_DRAW_STAGE_FRAGMENT]->interpolation,
          sizeof out->varyings);
   memcpy(out->constant_bytes, plan->key.constant_bytes[stage], sizeof out->constant_bytes);
+  for (uint32_t i = 0; i < SHADER_TEXTURE_COUNT; i++) {
+    const uint32_t key = plan->key.textures[stage][i];
+    for (uint32_t k = 0; k < 4; k++) {
+      out->textures[i].swizzle[k] = key >> k * KEY_SWIZZLE_BITS & KEY_SWIZZLE_MASK;
+    }
+    out->textures[i].lod_bias = (int32_t)key >> KEY_BIAS_SHIFT;
+  }
   if (stage != GPU_DRAW_STAGE_VERTEX) return;
   out->inputs = plan->key.inputs;
   uint32_t location = 0;
@@ -1316,18 +1453,49 @@ static WGPURenderPipeline create_pipeline(const Guest_Draw *g, const Plan *plan,
   return wgpuDeviceCreateRenderPipeline(g->device, &descriptor);
 }
 
+/* Texture and sampler n of a stage have the bindings of wgsl.h. */
+static WGPUBindGroupLayout create_texture_layout(const Guest_Draw *g, const Plan *plan) {
+  const WGPUBindGroupLayoutEntry entry_init = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+  WGPUBindGroupLayoutEntry entries[2u * GPU_DRAW_STAGE_COUNT * SHADER_TEXTURE_COUNT];
+  uint32_t count = 0;
+  for (uint32_t stage = 0; stage < STAGES; stage++) {
+    const WGPUShaderStage visibility =
+        stage == GPU_DRAW_STAGE_VERTEX ? WGPUShaderStage_Vertex : WGPUShaderStage_Fragment;
+    for (uint32_t i = 0; i < plan->programs[stage]->texture_count; i++) {
+      WGPUBindGroupLayoutEntry *texture = &entries[count++];
+      *texture = entry_init;
+      texture->binding = WGSL_TEXTURE_BINDING(stage, i);
+      texture->visibility = visibility;
+      texture->texture.sampleType = WGPUTextureSampleType_Float;
+      texture->texture.viewDimension = WGPUTextureViewDimension_2D;
+      WGPUBindGroupLayoutEntry *sampler = &entries[count++];
+      *sampler = entry_init;
+      sampler->binding = WGSL_SAMPLER_BINDING(stage, i);
+      sampler->visibility = visibility;
+      sampler->sampler.type = WGPUSamplerBindingType_Filtering;
+    }
+  }
+  if (count == 0) return NULL;
+  WGPUBindGroupLayoutDescriptor descriptor = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+  descriptor.entryCount = count;
+  descriptor.entries = entries;
+  return wgpuDeviceCreateBindGroupLayout(g->device, &descriptor);
+}
+
 static void fill_pipeline(Guest_Draw *g, const Plan *plan, Pipeline *out) {
   static const WGPUShaderStage k_stages[] = {WGPUShaderStage_Vertex, WGPUShaderStage_Fragment};
   for (uint32_t stage = 0; stage < STAGES; stage++) {
     if (!compile_program(g, plan, stage)) return;
   }
-  WGPUBindGroupLayout layouts[GROUPS] = {g->environment_layout};
+  WGPUBindGroupLayout layouts[MAX_GROUPS] = {g->environment_layout};
   for (uint32_t stage = 0; stage < STAGES; stage++) {
     layouts[1u + stage] = create_group(g, k_stages[stage], plan->key.constant_bytes[stage],
                                        SHADER_CONSTANT_BUFFER_COUNT, &out->constants[stage]);
   }
   WGPUPipelineLayoutDescriptor descriptor = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
-  descriptor.bindGroupLayoutCount = GROUPS;
+  _Static_assert(WGSL_TEXTURE_GROUP == GROUPS, "behind the constants");
+  layouts[GROUPS] = out->textures = create_texture_layout(g, plan);
+  descriptor.bindGroupLayoutCount = out->textures ? MAX_GROUPS : GROUPS;
   descriptor.bindGroupLayouts = layouts;
   WGPUPipelineLayout layout = wgpuDeviceCreatePipelineLayout(g->device, &descriptor);
   out->pipeline = create_pipeline(g, plan, layout);
@@ -1425,6 +1593,479 @@ static bool reads_target(const Guest_Draw *g, const Parts *parts) {
     if (touches_target(g, parts->ranges + memory->first_range, memory->range_count)) return true;
   }
   return false;
+}
+
+/* ------------------------------------------------------------------ */
+/* Textures.                                                            */
+/* ------------------------------------------------------------------ */
+
+typedef enum Texture_State {
+  TEXTURE_READY = 0,
+  TEXTURE_REFUSED,
+  TEXTURE_STORE_FIRST, /* the open pass has to be over first */
+} Texture_State;
+
+static WGPUTextureFormat host_format(const Texture_Info *info) {
+  static const struct {
+    WGPUTextureFormat linear, srgb;
+  } k_formats[TEXTURE_FORMAT_COUNT] = {
+      [TEXTURE_FORMAT_R8_UNORM] = {WGPUTextureFormat_R8Unorm, WGPUTextureFormat_Undefined},
+      [TEXTURE_FORMAT_R8_SNORM] = {WGPUTextureFormat_R8Snorm, WGPUTextureFormat_Undefined},
+      [TEXTURE_FORMAT_RG8_UNORM] = {WGPUTextureFormat_RG8Unorm, WGPUTextureFormat_Undefined},
+      [TEXTURE_FORMAT_RG8_SNORM] = {WGPUTextureFormat_RG8Snorm, WGPUTextureFormat_Undefined},
+      [TEXTURE_FORMAT_RGBA8_UNORM] = {WGPUTextureFormat_RGBA8Unorm,
+                                      WGPUTextureFormat_RGBA8UnormSrgb},
+      [TEXTURE_FORMAT_RGBA8_SNORM] = {WGPUTextureFormat_RGBA8Snorm, WGPUTextureFormat_Undefined},
+      [TEXTURE_FORMAT_RGB10A2_UNORM] = {WGPUTextureFormat_RGB10A2Unorm,
+                                        WGPUTextureFormat_Undefined},
+      [TEXTURE_FORMAT_RG11B10_FLOAT] = {WGPUTextureFormat_RG11B10Ufloat,
+                                        WGPUTextureFormat_Undefined},
+      [TEXTURE_FORMAT_RGB9E5_FLOAT] = {WGPUTextureFormat_RGB9E5Ufloat,
+                                       WGPUTextureFormat_Undefined},
+      [TEXTURE_FORMAT_R16_FLOAT] = {WGPUTextureFormat_R16Float, WGPUTextureFormat_Undefined},
+      [TEXTURE_FORMAT_RG16_FLOAT] = {WGPUTextureFormat_RG16Float, WGPUTextureFormat_Undefined},
+      [TEXTURE_FORMAT_RGBA16_FLOAT] = {WGPUTextureFormat_RGBA16Float, WGPUTextureFormat_Undefined},
+      [TEXTURE_FORMAT_BC1_UNORM] = {WGPUTextureFormat_BC1RGBAUnorm,
+                                    WGPUTextureFormat_BC1RGBAUnormSrgb},
+      [TEXTURE_FORMAT_BC2_UNORM] = {WGPUTextureFormat_BC2RGBAUnorm,
+                                    WGPUTextureFormat_BC2RGBAUnormSrgb},
+      [TEXTURE_FORMAT_BC3_UNORM] = {WGPUTextureFormat_BC3RGBAUnorm,
+                                    WGPUTextureFormat_BC3RGBAUnormSrgb},
+      [TEXTURE_FORMAT_BC4_UNORM] = {WGPUTextureFormat_BC4RUnorm, WGPUTextureFormat_Undefined},
+      [TEXTURE_FORMAT_BC4_SNORM] = {WGPUTextureFormat_BC4RSnorm, WGPUTextureFormat_Undefined},
+      [TEXTURE_FORMAT_BC5_UNORM] = {WGPUTextureFormat_BC5RGUnorm, WGPUTextureFormat_Undefined},
+      [TEXTURE_FORMAT_BC5_SNORM] = {WGPUTextureFormat_BC5RGSnorm, WGPUTextureFormat_Undefined},
+      [TEXTURE_FORMAT_BC6H_FLOAT] = {WGPUTextureFormat_BC6HRGBFloat, WGPUTextureFormat_Undefined},
+      [TEXTURE_FORMAT_BC6H_UFLOAT] = {WGPUTextureFormat_BC6HRGBUfloat,
+                                      WGPUTextureFormat_Undefined},
+      [TEXTURE_FORMAT_BC7_UNORM] = {WGPUTextureFormat_BC7RGBAUnorm,
+                                    WGPUTextureFormat_BC7RGBAUnormSrgb},
+  };
+  return info->is_srgb ? k_formats[info->format].srgb : k_formats[info->format].linear;
+}
+
+/* The texture's memory, from the first level the program can see to the last,
+ * into texture_ranges. False: it is not all mapped. */
+static bool find_texture_memory(Guest_Draw *g, const Texture_Info *info, uint32_t space,
+                                uint32_t *out_count) {
+  Texture_Level first, last;
+  texture_level(info, info->first_level, &first);
+  texture_level(info, info->first_level + info->level_count - 1u, &last);
+  uint64_t end = last.offset + last.bytes;
+  if (info->pitch != 0) end -= last.pitch - last.row_bytes; /* the last row's padding */
+  const Error error =
+      address_map_translate(&g->addresses, space, info->gpu_va + first.offset, end - first.offset,
+                            g->texture_ranges, GPU_COMMAND_MAX_RANGES, out_count);
+  if (error_is_ok(error)) return true;
+  return refuse(g, REASON_TEXTURE_MEMORY,
+                error.code == RESULT_NOT_CONTIGUOUS ? "texture in too many pieces"
+                                                    : "texture outside mapped memory",
+                (uint32_t)(info->gpu_va >> 8));
+}
+
+static uint64_t hash_memory(const Gpu_Range *ranges, uint32_t count) {
+  uint64_t hash = 0;
+  for (uint32_t i = 0; i < count; i++) {
+    uint8_t *host = NULL; /* the address map holds nothing but guest RAM */
+    if (vmm_layout_physical_to_host(ranges[i].guest_pa, ranges[i].size, &host).code == RESULT_OK) {
+      hash = texture_hash(hash, host, ranges[i].size);
+    }
+  }
+  return hash;
+}
+
+/* The part of `count` ranges from `offset` on, in place. */
+static void skip_ranges(Gpu_Range *ranges, uint32_t *count, uint64_t offset) {
+  uint32_t skipped = 0;
+  while (skipped < *count && offset >= ranges[skipped].size) offset -= ranges[skipped++].size;
+  *count -= skipped;
+  memmove(ranges, ranges + skipped, *count * sizeof *ranges);
+  if (*count == 0) return;
+  ranges[0].guest_pa += offset;
+  ranges[0].size -= offset;
+}
+
+/* texture_ranges into the texture. Uses them up, and the window. */
+static bool upload_texture(Guest_Draw *g, const Texture *texture, uint32_t range_count) {
+  const Texture_Info *info = &texture->info;
+  const uint32_t block = texture_format_block_size((Texture_Format)info->format);
+  upload_window(g);
+  uint64_t offset = 0;
+  for (uint32_t i = 0; i < info->level_count; i++) {
+    Texture_Level level;
+    texture_level(info, info->first_level + i, &level);
+    if (i > 0) skip_ranges(g->texture_ranges, &range_count, level.offset - offset);
+    offset = level.offset;
+    const Gpu_Surface surface = {
+        .layout = info->pitch != 0 ? GPU_SURFACE_PITCH : GPU_SURFACE_BLOCK_LINEAR,
+        .range_count = range_count,
+        .pitch = (int32_t)level.pitch,
+        .rows = level.rows,
+        .block_height_log2 = level.block_height_log2,
+    };
+    const Gpu_Rect all = {0, 0, level.row_bytes, level.rows};
+    Gpu_Surface_View view;
+    if (!gpu_surface_open(&surface, g->texture_ranges, range_count, &view) ||
+        !gpu_surface_contains(&view, &all)) {
+      return false;
+    }
+    WGPUTexelCopyTextureInfo to = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+    to.texture = texture->texture;
+    to.mipLevel = i;
+    WGPUTexelCopyBufferLayout layout = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
+    layout.bytesPerRow = level.row_bytes;
+    const uint32_t rows_at_once = WINDOW_BYTES / level.row_bytes;
+    for (uint32_t y = 0; y < level.rows; y += rows_at_once) {
+      const uint32_t left = level.rows - y;
+      const uint32_t rows = left < rows_at_once ? left : rows_at_once;
+      for (uint32_t row = 0; row < rows; row++) {
+        gpu_surface_read(&view, 0, y + row, g->window + (size_t)row * level.row_bytes,
+                         level.row_bytes);
+      }
+      to.origin.y = y * block;
+      const WGPUExtent3D size = {.width = align_up(level.width, block),
+                                 .height = rows * block,
+                                 .depthOrArrayLayers = 1};
+      wgpuQueueWriteTexture(g->queue, &to, g->window, (size_t)rows * level.row_bytes, &layout,
+                            &size);
+    }
+  }
+  g->counters.texture_uploads++;
+  return true;
+}
+
+static uint64_t gpu_bytes_of(const Texture_Info *info) {
+  uint64_t bytes = 0;
+  for (uint32_t i = 0; i < info->level_count; i++) {
+    Texture_Level level;
+    texture_level(info, info->first_level + i, &level);
+    bytes += (uint64_t)level.row_bytes * level.rows;
+  }
+  return bytes;
+}
+
+static bool is_in_use(const Guest_Draw *g, const Texture *texture) {
+  return texture->used == g->adding || (g->open && texture->pass == g->pass_number);
+}
+
+/* Room for one more texture of that size. */
+static Texture_State make_texture_room(Guest_Draw *g, uint64_t bytes) {
+  if (bytes > GUEST_DRAW_TEXTURE_BYTES) {
+    (void)refuse(g, REASON_TEXTURE_MEMORY, "texture larger than the cache", (uint32_t)bytes);
+    return TEXTURE_REFUSED;
+  }
+  while (g->texture_count == GUEST_DRAW_TEXTURE_CAPACITY ||
+         g->counters.texture_bytes + bytes > GUEST_DRAW_TEXTURE_BYTES) {
+    Texture *oldest = NULL;
+    for (uint32_t i = 0; i < GUEST_DRAW_TEXTURE_CAPACITY; i++) {
+      Texture *texture = &g->textures[i];
+      if (texture->serial == 0 || is_in_use(g, texture)) continue;
+      if (!oldest || texture->used < oldest->used) oldest = texture;
+    }
+    if (oldest) {
+      forget_texture(g, oldest);
+    } else if (g->open) {
+      return TEXTURE_STORE_FIRST;
+    } else {
+      (void)refuse(g, REASON_TEXTURE_MEMORY, "textures of one draw larger than the cache",
+                   (uint32_t)bytes);
+      return TEXTURE_REFUSED;
+    }
+  }
+  return TEXTURE_READY;
+}
+
+/* A texture that is not in the cache yet; without its pixels. */
+static Texture_State add_texture(Guest_Draw *g, const Texture_Info *info, uint32_t space,
+                                 Texture **out) {
+  const WGPUTextureFormat format = host_format(info);
+  Texture_Level level;
+  texture_level(info, info->first_level, &level);
+  const uint32_t block = texture_format_block_size((Texture_Format)info->format);
+  if (block > 1 && (!g->has_bc || level.width % block != 0 || level.height % block != 0)) {
+    (void)refuse(g, REASON_TEXTURE_DEVICE, "BC texture that this device does not take",
+                 level.width << 16 | level.height);
+    return TEXTURE_REFUSED;
+  }
+  const uint64_t bytes = gpu_bytes_of(info);
+  const Texture_State room = make_texture_room(g, bytes);
+  if (room != TEXTURE_READY) return room;
+  WGPUTextureDescriptor descriptor = WGPU_TEXTURE_DESCRIPTOR_INIT;
+  descriptor.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
+  descriptor.size = (WGPUExtent3D){level.width, level.height, 1};
+  descriptor.format = format;
+  descriptor.mipLevelCount = info->level_count;
+  WGPUTexture texture = wgpuDeviceCreateTexture(g->device, &descriptor);
+  WGPUTextureView view = texture ? wgpuTextureCreateView(texture, NULL) : NULL;
+  if (!view) {
+    release_texture(&texture);
+    (void)refuse(g, REASON_DEVICE, "WebGPU gave no texture", level.width);
+    return TEXTURE_REFUSED;
+  }
+  uint32_t slot = 0;
+  while (g->textures[slot].serial != 0) slot++;
+  uint32_t *bucket = bucket_of(g, info);
+  g->textures[slot] = (Texture){.info = *info,
+                                .space = space,
+                                .next = *bucket,
+                                .serial = ++g->last_serial,
+                                .texture = texture,
+                                .view = view,
+                                .gpu_bytes = bytes};
+  *bucket = slot;
+  g->texture_count++;
+  g->counters.texture_bytes += bytes;
+  *out = &g->textures[slot];
+  return TEXTURE_READY;
+}
+
+static Texture *lookup_texture(const Guest_Draw *g, const Texture_Info *info, uint32_t space) {
+  for (uint32_t i = *bucket_of(g, info); i != NOTHING; i = g->textures[i].next) {
+    Texture *texture = &g->textures[i];
+    if (texture->space == space && memcmp(&texture->info, info, sizeof *info) == 0) return texture;
+  }
+  return NULL;
+}
+
+static bool may_touch(const Target *target, const Texture *texture) {
+  return texture->first < target->end && target->first < texture->end;
+}
+
+/* The WebGPU texture, with the pixels that are in guest memory now. */
+static Texture_State find_texture(Guest_Draw *g, const Texture_Info *info, uint32_t space,
+                                  Texture **out) {
+  Texture *texture = lookup_texture(g, info, space);
+  const bool is_checked = texture && texture->checked == g->epoch;
+  if (is_checked &&
+      !(g->open && (may_touch(&g->color, texture) ||
+                    (g->has_depth && may_touch(&g->depth, texture))))) {
+    *out = texture;
+    return TEXTURE_READY;
+  }
+  uint32_t range_count = 0;
+  if (!find_texture_memory(g, info, space, &range_count)) return TEXTURE_REFUSED;
+  if (g->open && touches_target(g, g->texture_ranges, range_count)) return TEXTURE_STORE_FIRST;
+  if (!is_checked) {
+    const bool is_new = texture == NULL;
+    if (is_new) {
+      const Texture_State added = add_texture(g, info, space, &texture);
+      if (added != TEXTURE_READY) return added;
+    }
+    /* First the hash, then the pixels: what changes in between is noticed. */
+    const uint64_t hash = hash_memory(g->texture_ranges, range_count);
+    g->counters.texture_checks++;
+    const bool has_changed = is_new || texture->hash != hash;
+    if (has_changed && g->open && texture->pass == g->pass_number) return TEXTURE_STORE_FIRST;
+    texture->hash = hash;
+    texture->first = UINT64_MAX;
+    texture->end = 0;
+    for (uint32_t i = 0; i < range_count; i++) {
+      const Gpu_Range *range = &g->texture_ranges[i];
+      const uint64_t end = range->guest_pa + range->size;
+      if (range->guest_pa < texture->first) texture->first = range->guest_pa;
+      if (end > texture->end) texture->end = end;
+    }
+    if (has_changed && !upload_texture(g, texture, range_count)) {
+      forget_texture(g, texture);
+      (void)refuse(g, REASON_TEXTURE_MEMORY, "texture outside its memory", info->width);
+      return TEXTURE_REFUSED;
+    }
+    texture->checked = g->epoch;
+  }
+  *out = texture;
+  return TEXTURE_READY;
+}
+
+static WGPUSampler create_sampler(const Guest_Draw *g, const Texture_Sampler *info) {
+  static const WGPUAddressMode k_wraps[] = {
+      [TEXTURE_WRAP_REPEAT] = WGPUAddressMode_Repeat,
+      [TEXTURE_WRAP_MIRRORED_REPEAT] = WGPUAddressMode_MirrorRepeat,
+      [TEXTURE_WRAP_CLAMP_TO_EDGE] = WGPUAddressMode_ClampToEdge,
+  };
+  WGPUSamplerDescriptor descriptor = WGPU_SAMPLER_DESCRIPTOR_INIT;
+  descriptor.addressModeU = k_wraps[info->wrap_u];
+  descriptor.addressModeV = k_wraps[info->wrap_v];
+  descriptor.magFilter = info->magnify_linear ? WGPUFilterMode_Linear : WGPUFilterMode_Nearest;
+  descriptor.minFilter = info->minify_linear ? WGPUFilterMode_Linear : WGPUFilterMode_Nearest;
+  descriptor.mipmapFilter =
+      info->levels_linear ? WGPUMipmapFilterMode_Linear : WGPUMipmapFilterMode_Nearest;
+  descriptor.lodMinClamp = (float)info->lod_minimum / LOD_UNITS;
+  descriptor.lodMaxClamp = (float)info->lod_maximum / LOD_UNITS;
+  if (!info->has_levels) {
+    /* Above 0, so that small pictures still take the filter for them. */
+    descriptor.lodMinClamp = 0.0f;
+    descriptor.lodMaxClamp = 0.25f;
+  }
+  const bool all_linear = info->magnify_linear && info->minify_linear && info->levels_linear;
+  descriptor.maxAnisotropy = all_linear ? info->max_anisotropy : 1; /* WebGPU's condition */
+  return wgpuDeviceCreateSampler(g->device, &descriptor);
+}
+
+static const Sampler *find_sampler(Guest_Draw *g, const Texture_Sampler *info) {
+  for (uint32_t i = 0; i < g->sampler_count; i++) {
+    if (memcmp(&g->samplers[i].info, info, sizeof *info) == 0) return &g->samplers[i];
+  }
+  if (g->sampler_count == GUEST_DRAW_SAMPLER_CAPACITY) return NULL;
+  WGPUSampler sampler = create_sampler(g, info);
+  if (!sampler) return NULL;
+  g->samplers[g->sampler_count] = (Sampler){*info, ++g->last_serial, sampler};
+  return &g->samplers[g->sampler_count++];
+}
+
+/* An entry of a pool. */
+static Texture_State read_descriptor(Guest_Draw *g, const Gpu_Draw_Textures *textures,
+                                     uint64_t pool, uint32_t index, uint32_t last,
+                                     uint32_t out[TEXTURE_DESCRIPTOR_WORDS]) {
+  const uint32_t bytes = TEXTURE_DESCRIPTOR_WORDS * WORD;
+  Gpu_Range ranges[2];
+  uint32_t count = 0;
+  if (index > last ||
+      !error_is_ok(address_map_translate(&g->addresses, textures->space,
+                                         pool + (uint64_t)index * bytes, bytes, ranges, 2,
+                                         &count))) {
+    (void)refuse(g, REASON_HANDLE, "texture handle outside its pool", index);
+    return TEXTURE_REFUSED;
+  }
+  if (g->open && touches_target(g, ranges, count)) return TEXTURE_STORE_FIRST;
+  (void)gpu_ranges_read(ranges, count, 0, out, bytes);
+  return TEXTURE_READY;
+}
+
+static Texture_State plan_texture(Guest_Draw *g, const Parts *parts, Plan *plan, uint32_t stage,
+                                  uint32_t number, const Gpu_Memory *handles) {
+  const Gpu_Draw_Textures *textures = &parts->record->textures;
+  const uint32_t offset = plan->programs[stage]->textures[number];
+  uint32_t handle = 0;
+  if (!handles || (uint64_t)offset + sizeof handle > handles->size) {
+    (void)refuse(g, REASON_HANDLE, "texture handle outside its constant buffer", offset);
+    return TEXTURE_REFUSED;
+  }
+  (void)gpu_ranges_read(parts->ranges + handles->first_range, handles->range_count, offset,
+                        &handle, sizeof handle);
+  const uint32_t header_index = handle & TEXTURE_HANDLE_HEADER_MASK;
+  const uint32_t sampler_index =
+      textures->sampler_is_header ? header_index : handle >> TEXTURE_HANDLE_SAMPLER_SHIFT;
+  uint32_t words[TEXTURE_DESCRIPTOR_WORDS];
+  uint32_t failed = 0;
+  Texture_State state = read_descriptor(g, textures, textures->header_pool, header_index,
+                                        textures->header_last, words);
+  if (state != TEXTURE_READY) return state;
+  Texture_Info info;
+  Error error = texture_decode_header(words, &info, &failed);
+  if (!error_is_ok(error)) {
+    (void)refuse(g, REASON_TEXTURE, error.message, failed);
+    return TEXTURE_REFUSED;
+  }
+  state = read_descriptor(g, textures, textures->sampler_pool, sampler_index,
+                          textures->sampler_last, words);
+  if (state != TEXTURE_READY) return state;
+  Texture_Sampler sampler;
+  error = texture_decode_sampler(words, &sampler, &failed);
+  if (error_is_ok(error) && info.is_srgb && !sampler.converts_srgb) {
+    error = ERR(RESULT_NOT_IMPLEMENTED, "sRGB texture read as it is stored");
+  }
+  if (!error_is_ok(error)) {
+    (void)refuse(g, REASON_SAMPLER, error.message, failed);
+    return TEXTURE_REFUSED;
+  }
+
+  /* What WebGPU has no words for goes into the shader. */
+  uint32_t key = (uint32_t)(info.lod_bias + sampler.lod_bias) << KEY_BIAS_SHIFT;
+  for (uint32_t i = 0; i < 4; i++) key |= (uint32_t)info.swizzle[i] << i * KEY_SWIZZLE_BITS;
+  plan->key.textures[stage][number] = key;
+  memset(info.swizzle, 0, sizeof info.swizzle);
+  info.lod_bias = sampler.lod_bias = 0;
+  sampler.converts_srgb = 0;
+
+  plan->samplers[stage][number] = find_sampler(g, &sampler);
+  if (!plan->samplers[stage][number]) {
+    (void)refuse(g, REASON_DEVICE, "WebGPU gave no sampler", g->sampler_count);
+    return TEXTURE_REFUSED;
+  }
+  state = find_texture(g, &info, textures->space, &plan->textures[stage][number]);
+  if (state == TEXTURE_READY) plan->textures[stage][number]->used = g->adding;
+  return state;
+}
+
+static Texture_State plan_textures(Guest_Draw *g, const Parts *parts, Plan *plan) {
+  const Gpu_Command_Draw *record = parts->record;
+  g->adding++;
+  /* While no draw holds one: there is room for all that this one needs. */
+  if (g->sampler_count + 2u * SHADER_TEXTURE_COUNT > GUEST_DRAW_SAMPLER_CAPACITY) {
+    forget_texture_groups(g);
+    forget_samplers(g);
+  }
+  for (uint32_t stage = 0; stage < STAGES; stage++) {
+    if (plan->programs[stage]->texture_count == 0) continue;
+    const Gpu_Memory *handles = NULL;
+    for (uint32_t i = 0; i < record->constant_count; i++) {
+      const Gpu_Draw_Constant *constant = &parts->constants[i];
+      if (constant->stage == stage && constant->slot == record->textures.constant_slot) {
+        handles = &constant->memory;
+      }
+    }
+    for (uint32_t i = 0; i < plan->programs[stage]->texture_count; i++) {
+      const Texture_State state = plan_texture(g, parts, plan, stage, i, handles);
+      if (state != TEXTURE_READY) return state;
+    }
+  }
+  return TEXTURE_READY;
+}
+
+/* The bind group of the draw's textures, made anew if it is not the one kept
+ * in its slot. NULL if WebGPU gives none. */
+static const Texture_Group *find_texture_group(Guest_Draw *g, const Plan *plan,
+                                               const Pipeline *pipeline) {
+  Texture_Group_Key key;
+  memset(&key, 0, sizeof key);
+  const WGPUBindGroupEntry entry_init = WGPU_BIND_GROUP_ENTRY_INIT;
+  WGPUBindGroupEntry entries[2u * GPU_DRAW_STAGE_COUNT * SHADER_TEXTURE_COUNT];
+  uint32_t count = 0;
+  for (uint32_t stage = 0; stage < STAGES; stage++) {
+    key.counts[stage] = plan->programs[stage]->texture_count;
+    for (uint32_t i = 0; i < key.counts[stage]; i++) {
+      const Texture *texture = plan->textures[stage][i];
+      const Sampler *sampler = plan->samplers[stage][i];
+      key.serials[stage][i][0] = texture->serial;
+      key.serials[stage][i][1] = sampler->serial;
+      entries[count] = entry_init;
+      entries[count].binding = WGSL_TEXTURE_BINDING(stage, i);
+      entries[count++].textureView = texture->view;
+      entries[count] = entry_init;
+      entries[count].binding = WGSL_SAMPLER_BINDING(stage, i);
+      entries[count++].sampler = sampler->sampler;
+    }
+  }
+  Texture_Group *slot =
+      &g->texture_groups[texture_hash(0, (const uint8_t *)&key, sizeof key) % TEXTURE_GROUP_SLOTS];
+  if (slot->serial != 0 && memcmp(&slot->key, &key, sizeof key) == 0) return slot;
+  if (slot->group) wgpuBindGroupRelease(slot->group); /* a pass that uses it keeps it */
+  WGPUBindGroupDescriptor descriptor = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+  descriptor.layout = pipeline->textures;
+  descriptor.entryCount = count;
+  descriptor.entries = entries;
+  *slot = (Texture_Group){.key = key, .serial = ++g->last_serial};
+  slot->group = wgpuDeviceCreateBindGroup(g->device, &descriptor);
+  if (slot->group) return slot;
+  slot->serial = 0;
+  return NULL;
+}
+
+/* Every texture that has some of these ranges is looked at again. */
+static void distrust_textures(Guest_Draw *g, const Gpu_Range *ranges, uint32_t count) {
+  uint32_t left = g->texture_count;
+  for (uint32_t i = 0; left > 0; i++) {
+    Texture *texture = &g->textures[i];
+    if (texture->serial == 0) continue;
+    left--;
+    for (uint32_t k = 0; k < count && texture->checked == g->epoch; k++) {
+      if (ranges[k].guest_pa < texture->end &&
+          (ranges[k].guest_pa >= texture->first ||
+           texture->first - ranges[k].guest_pa < ranges[k].size)) {
+        texture->checked = 0;
+      }
+    }
+  }
 }
 
 /* The target in guest memory, for the pixels that the color target has: a
@@ -1671,6 +2312,7 @@ static bool open_pass(Guest_Draw *g, const Gpu_Command_Draw *record, WGPUTexture
     return refuse(g, REASON_DEVICE, "WebGPU gave no pass", 0);
   }
   memset(&g->state, 0, sizeof g->state);
+  g->pass_number++;
   g->left = record->width;
   g->top = record->height;
   g->right = g->bottom = 0;
@@ -1760,9 +2402,18 @@ static void bind_indices(Guest_Draw *g, const Parts *parts, const Plan *plan) {
 }
 
 static void encode_draw(Guest_Draw *g, const Parts *parts, const Plan *plan,
-                        const Pipeline *pipeline) {
+                        const Pipeline *pipeline, const Texture_Group *textures) {
   const Gpu_Command_Draw *record = parts->record;
   bind_constants(g, parts, plan, pipeline);
+  if (textures && textures->serial != g->state.texture_group) {
+    g->state.texture_group = textures->serial;
+    set_bind_group(g->pass, WGSL_TEXTURE_GROUP, textures->group, 0, NULL);
+  }
+  for (uint32_t stage = 0; stage < STAGES; stage++) {
+    for (uint32_t i = 0; i < plan->programs[stage]->texture_count; i++) {
+      plan->textures[stage][i]->pass = g->pass_number;
+    }
+  }
   if (g->state.pipeline != pipeline) {
     wgpuRenderPassEncoderSetPipeline(g->pass, pipeline->pipeline);
     g->state.pipeline = pipeline;
@@ -1836,6 +2487,9 @@ Guest_Draw_Result guest_draw_add(Guest_Draw *g, const Gpu_Command_Draw *record) 
     memset(&plan.key.blend_alpha, 0, sizeof plan.key.blend_alpha);
   }
   if (plan.key.color_mask == 0 && !writes_depth(record)) return skipped(g); /* nothing to see */
+  const Texture_State textures = plan_textures(g, &parts, &plan);
+  if (textures == TEXTURE_STORE_FIRST) return GUEST_DRAW_STORE_FIRST;
+  if (textures == TEXTURE_REFUSED) return skipped(g);
   if (!g->open && !find_targets(g, &parts)) return skipped(g);
   plan.key.has_depth = g->has_depth;
   if (g->has_depth) {
@@ -1843,8 +2497,13 @@ Guest_Draw_Result guest_draw_add(Guest_Draw *g, const Gpu_Command_Draw *record) 
     plan.key.depth_write = writes_depth(record);
   }
   const Pipeline *pipeline = find_pipeline(g, &plan);
-  if (!pipeline || (!g->open && !open_pass(g, record, plan.format))) return skipped(g);
-  encode_draw(g, &parts, &plan, pipeline);
+  if (!pipeline) return skipped(g);
+  const Texture_Group *group =
+      pipeline->textures ? find_texture_group(g, &plan, pipeline) : NULL;
+  if ((pipeline->textures && !group) || (!g->open && !open_pass(g, record, plan.format))) {
+    return skipped(g);
+  }
+  encode_draw(g, &parts, &plan, pipeline, group);
   g->counters.draws++;
   return GUEST_DRAW_DONE;
 }
@@ -1853,29 +2512,62 @@ Guest_Draw_Result guest_draw_add(Guest_Draw *g, const Gpu_Command_Draw *record) 
 /* Storing.                                                             */
 /* ------------------------------------------------------------------ */
 
-bool guest_draw_blocks(const Guest_Draw *g, const Gpu_Command_Header *record) {
-  if (!g->open) return false;
+/* The ranges of memory that a record may write, and for a copy also those it
+ * reads. `source_count`: how many of them it only reads. */
+static const Gpu_Range *ranges_of(const Gpu_Command_Header *record, uint32_t *out_count,
+                                  uint32_t *source_count) {
+  *out_count = *source_count = 0;
   size_t fixed = 0;
   switch ((Gpu_Command_Type)record->type) {
-    case GPU_COMMAND_SYNCPOINT:
-    case GPU_COMMAND_SEMAPHORE:
-    case GPU_COMMAND_BARRIER: return true;
     case GPU_COMMAND_WRITE: fixed = sizeof(Gpu_Command_Write); break;
     case GPU_COMMAND_COPY: fixed = sizeof(Gpu_Command_Copy); break;
     case GPU_COMMAND_CLEAR_COLOR: fixed = sizeof(Gpu_Command_Clear_Color); break;
     case GPU_COMMAND_CLEAR_DEPTH: fixed = sizeof(Gpu_Command_Clear_Depth); break;
-    case GPU_COMMAND_DRAW: /* guest_draw_add decides */
-    case GPU_COMMAND_PAD:
-    default: return false;
+    default: return NULL;
   }
-  if (record->size < fixed) return false; /* the executor skips it */
+  if (record->size < fixed) return NULL; /* the executor skips it */
   uint64_t count = (record->size - fixed) / sizeof(Gpu_Range);
   if (record->type == GPU_COMMAND_WRITE) { /* data follows the ranges */
     const Gpu_Command_Write *write = (const void *)record;
     if (write->destination.range_count < count) count = write->destination.range_count;
   }
-  const Gpu_Range *ranges = (const void *)((const uint8_t *)record + fixed);
-  return touches_target(g, ranges, (uint32_t)count);
+  *out_count = (uint32_t)count;
+  if (record->type == GPU_COMMAND_COPY) {
+    const Gpu_Surface *destination = &((const Gpu_Command_Copy *)record)->destination;
+    *source_count = destination->first_range < count ? destination->first_range : 0;
+  }
+  return (const void *)((const uint8_t *)record + fixed);
+}
+
+bool guest_draw_blocks(const Guest_Draw *g, const Gpu_Command_Header *record) {
+  if (!g->open) return false;
+  switch ((Gpu_Command_Type)record->type) {
+    case GPU_COMMAND_SYNCPOINT:
+    case GPU_COMMAND_SEMAPHORE:
+    case GPU_COMMAND_BARRIER: return true;
+    default: break; /* DRAW: guest_draw_add decides */
+  }
+  uint32_t count, source_count;
+  const Gpu_Range *ranges = ranges_of(record, &count, &source_count);
+  return ranges && touches_target(g, ranges, count);
+}
+
+void guest_draw_observe(Guest_Draw *g, const Gpu_Command_Header *record) {
+  switch ((Gpu_Command_Type)record->type) {
+    case GPU_COMMAND_MAP: {
+      const Error error = address_map_apply(&g->addresses, (const void *)record);
+      if (!error_is_ok(error)) (void)refuse(g, REASON_ADDRESS_MAP, error.message, record->size);
+      g->epoch++; /* other memory may be where a texture was */
+      return;
+    }
+    case GPU_COMMAND_SYNCPOINT:
+    case GPU_COMMAND_SEMAPHORE:
+    case GPU_COMMAND_BARRIER: g->epoch++; return;
+    default: break;
+  }
+  uint32_t count, source_count;
+  const Gpu_Range *ranges = ranges_of(record, &count, &source_count);
+  if (ranges) distrust_textures(g, ranges + source_count, count - source_count);
 }
 
 /* The pixels of a target that are read back. */
@@ -1975,6 +2667,8 @@ bool guest_draw_poll(Guest_Draw *g) {
   if (g->store == STORE_NONE) return false;
   if (g->answers_missing > 0) return true;
   g->store = STORE_NONE;
+  distrust_textures(g, g->color.ranges, g->color.surface.range_count);
+  if (g->depth_written) distrust_textures(g, g->depth.ranges, g->depth.surface.range_count);
   if (!g->store_failed && write_back(g, &g->color, drawn_area(g)) &&
       (!g->depth_written || write_back(g, &g->depth, whole_area(&g->depth)))) {
     g->counters.stores++;

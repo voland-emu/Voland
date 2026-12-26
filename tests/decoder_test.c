@@ -119,8 +119,15 @@ typedef struct Capture {
 
 static Capture g_reference, g_capture;
 
+/* MAP records come before the first draw. Only test_maps looks at them. */
+static bool g_keeps_maps;
+
 static void take_records(Capture *out) {
   for (const Gpu_Command_Header *h = gpu_ring_peek(); h; h = gpu_ring_peek()) {
+    if (h->type == GPU_COMMAND_MAP && !g_keeps_maps) {
+      gpu_ring_consume();
+      continue;
+    }
     CHECK(out->bytes + h->size <= sizeof out->data && out->count < 2048);
     out->offsets[out->count++] = out->bytes;
     memcpy((uint8_t *)out->data + out->bytes, h, h->size);
@@ -921,7 +928,7 @@ static uint32_t float_bits(float value) {
 }
 
 #define FRAME 0x10000u /* 64x32 RGBA, blocks of two GOBs: 0x2000 bytes */
-#define DRAW_BYTES 280u /* of the record before its lists */
+#define DRAW_BYTES 320u /* of the record before its lists */
 #define DEPTH 0x12000u /* 80x40, blocks of two GOBs: 0x6000 bytes */
 #define VERTICES 0x1000u
 #define INDICES 0x2000u
@@ -1005,6 +1012,144 @@ static void check_memory(const Gpu_Command_Draw *d, const Gpu_Memory *m, uint64_
 static void constants_at(uint64_t va, uint32_t size, uint32_t group, uint32_t value) {
   METHODS(S3D, 0x8E0, size, HI(va), LO(va));
   method(S3D, 0x904 + group * 8, value);
+}
+
+static void build_textures(void) {
+  bind_engines();
+  draw_state();
+  METHODS(S3D, 0x557, 0xABCDEF12, 0x34567800, 77);  /* samplers; 40 bits */
+  METHODS(S3D, 0x55D, 0xFFFFFF9A, 0xBCDEF000, 0xFFFFF);
+  method(S3D, 0x982, 0xE2);
+  draw_arrays(4, 3);
+  method(S3D, 0x48D, 1);
+  method(S3D, 0x982, 31);
+  draw_arrays(4, 3);
+  submit(0);
+}
+
+static void test_draw_textures(void) {
+  run(build_textures);
+  CHECK(g_reference.count == 2);
+  const Gpu_Draw_Textures *t = &((const Gpu_Command_Draw *)record(0, 6))->textures;
+  CHECK(t->sampler_pool == 0x1234567800 && t->sampler_last == 77 &&
+        t->header_pool == 0x9ABCDEF000 && t->header_last == 0xFFFFF && t->space == SPACE &&
+        t->constant_slot == 2 && t->sampler_is_header == 0 && t->reserved == 0);
+  t = &((const Gpu_Command_Draw *)record(1, 6))->textures;
+  CHECK(t->constant_slot == 31 && t->sampler_is_header == 1);
+}
+
+static void check_map(uint32_t index, uint64_t gpu_va, uint64_t size, uint64_t guest_pa) {
+  const Gpu_Command_Map *map = record(index, 9);
+  const bool is_mapped = guest_pa != 0;
+  if (map->gpu_va != gpu_va || map->size != size || map->range_count != is_mapped) {
+    fprintf(stderr, "map %u: 0x%llx, 0x%llx, %u ranges\n", index, (unsigned long long)map->gpu_va,
+            (unsigned long long)map->size, map->range_count);
+  }
+  CHECK(map->space == SPACE && map->gpu_va == gpu_va && map->size == size &&
+        map->range_count == is_mapped);
+  CHECK(!is_mapped || (ranges_of(map, 32)->guest_pa == guest_pa && ranges_of(map, 32)->size == size));
+}
+
+static void build_one_draw(void) {
+  bind_engines();
+  method(S3D, 0xB2, 5); /* needs no addresses */
+  draw_state();
+  draw_arrays(4, 3);
+  draw_arrays(4, 3);
+  submit(0);
+}
+
+static void take_all(void) {
+  memset(&g_reference, 0, sizeof g_reference);
+  while (update(UINT32_MAX)) take_records(&g_reference);
+}
+
+static void test_maps(void) {
+  g_keeps_maps = true;
+  run(build_one_draw); /* also with a full ring between any two steps */
+  CHECK(g_reference.count == 1 + 17 + 2);
+  check_syncpoint(0, 5, 1);
+  check_map(1, VA, SIZE, PA);
+  for (uint32_t i = 0; i < 16; i++) {
+    check_map(2 + i, SPLIT_VA + i * 0x1000, 0x1000, PA + 0x40000 - i * 0x2000);
+  }
+  (void)record(18, 6), (void)record(19, 6);
+
+  /* Changes between two draws, in order: what is there now counts. */
+  Gmmu *gmmu = &g_decoder.gmmu;
+  const uint64_t va = SPLIT_VA + 0x100000;
+  CHECK(gmmu_unmap(gmmu, SPACE, SPLIT_VA));
+  CHECK_OK(gmmu_map(gmmu, SPACE, va, 0x3000, GVA));
+  CHECK(gmmu_unmap(gmmu, SPACE, va));
+  CHECK_OK(gmmu_map(gmmu, SPACE, va + 0x1000, 0x1000, GVA + 0x5000));
+  draw_arrays(4, 0); /* draws nothing */
+  submit(0);
+  take_all();
+  CHECK(g_reference.count == 0);
+  draw_arrays(4, 3);
+  submit(0);
+  take_all();
+  check_map(0, SPLIT_VA, 0x1000, 0);
+  for (uint32_t i = 0; i < 2; i++) { /* twice the same: mapped, unmapped */
+    check_map(1 + 3 * i, va, 0x1000, 0);
+    check_map(2 + 3 * i, va + 0x1000, 0x1000, PA + 0x5000);
+    check_map(3 + 3 * i, va + 0x2000, 0x1000, 0);
+  }
+  check_map(7, va + 0x1000, 0x1000, PA + 0x5000);
+  CHECK(g_reference.count == 9);
+
+  /* Guest pages that are not there, or not readable, are left out. */
+  const uint64_t far = GVA + 0x10000000;
+  CHECK_OK(vmm_map(g_vmm, far, PA, 0x1000, VMM_PERM_RW));
+  CHECK_OK(vmm_map(g_vmm, far + 0x3000, PA + 0x3000, 0x1000, VMM_PERM_NONE));
+  CHECK_OK(vmm_map(g_vmm, far + 0x4000, PA + 0x4000, 0x1000, VMM_PERM_R));
+  CHECK_OK(gmmu_map(gmmu, SPACE, va + 0x10000, 0x5000, far));
+  draw_arrays(4, 3);
+  submit(0);
+  take_all();
+  CHECK(g_reference.count == 4);
+  check_map(0, va + 0x10000, 0x1000, PA);
+  check_map(1, va + 0x11000, 0x3000, 0);
+  check_map(2, va + 0x14000, 0x1000, PA + 0x4000);
+  CHECK_OK(vmm_unmap(g_vmm, far, 0x1000));
+  CHECK_OK(vmm_unmap(g_vmm, far + 0x3000, 0x2000));
+
+  /* More pieces than one record holds: the same two pages in turn. */
+  const uint64_t pieces = GPU_COMMAND_MAX_RANGES + 10;
+  for (uint64_t i = 0; i < pieces; i++) {
+    CHECK_OK(vmm_map(g_vmm, far + i * 0x1000, PA + i % 2 * 0x2000, 0x1000, VMM_PERM_RW));
+  }
+  CHECK_OK(gmmu_map(gmmu, SPACE, va + 0x100000, pieces * 0x1000, far));
+  draw_arrays(4, 3);
+  submit(0);
+  take_all();
+  CHECK(g_reference.count == 3);
+  const Gpu_Command_Map *first = record(0, 9), *second = record(1, 9);
+  CHECK(first->range_count == GPU_COMMAND_MAX_RANGES && second->range_count == 10 &&
+        first->size == GPU_COMMAND_MAX_RANGES * 0x1000ull && second->size == 10 * 0x1000 &&
+        second->gpu_va == first->gpu_va + first->size);
+  CHECK_OK(vmm_unmap(g_vmm, far, pieces * 0x1000));
+
+  /* Too many changes: everything again, with the gaps. */
+  gmmu_unmap_space(gmmu, SPACE);
+  CHECK_OK(gmmu_map(gmmu, SPACE, VA, SIZE, GVA));
+  for (uint32_t i = 0; i < GMMU_CHANGE_CAPACITY; i++) {
+    CHECK_OK(gmmu_map(gmmu, SPACE, SPLIT_VA, 0x1000, GVA));
+    CHECK(gmmu_unmap(gmmu, SPACE, SPLIT_VA));
+  }
+  draw_arrays(4, 3);
+  submit(0);
+  take_all();
+  uint64_t next = 0;
+  bool found = false;
+  for (uint32_t i = 0; next < (uint64_t)1 << 40; i++) {
+    const Gpu_Command_Map *map = record(i, 9);
+    CHECK(map->gpu_va == next);
+    next += map->size;
+    found |= map->gpu_va == VA && map->size == SIZE && map->range_count == 1;
+  }
+  CHECK(found);
+  g_keeps_maps = false;
 }
 
 static void build_draw(void) {
@@ -1748,6 +1893,12 @@ static void test_noise(void) {
                                   : type == 5 ? &((const Gpu_Command_Clear_Color *)h)->target
                                   : type == 8 ? &((const Gpu_Command_Clear_Depth *)h)->target
                                               : NULL;
+        if (type == 9) {
+          const Gpu_Command_Map *map = (const void *)h;
+          uint64_t bytes = 0;
+          for (uint32_t n = 0; n < map->range_count; n++) bytes += ranges_of(h, 32)[n].size;
+          CHECK(map->size > 0 && (map->range_count == 0 || bytes == map->size));
+        }
         if (last || type == 6) {
           const Gpu_Range *r = ranges_of(h, type == 3   ? 56
                                             : type == 4 ? 96
@@ -1789,6 +1940,8 @@ int main(void) {
   test_macros();
   test_endless_macro();
   test_draw();
+  test_draw_textures();
+  test_maps();
   test_draw_fields();
   test_draw_skips();
   test_blends();

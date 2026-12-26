@@ -36,7 +36,7 @@ add_test(NAME command_stream_test COMMAND command_stream_test)
 
 # The GPU command decoder, its pieces, and the executor (§13).
 foreach(gpu_test gmmu_test push_buffer_test macro_test decoder_test executor_test
-        shader_test texture_decode_test)
+        shader_test texture_decode_test address_map_test)
   add_executable(${gpu_test} ${gpu_test}.c)
   target_link_libraries(${gpu_test} PRIVATE switch_core)
   add_test(NAME ${gpu_test} COMMAND ${gpu_test})

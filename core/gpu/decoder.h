@@ -43,6 +43,14 @@
  * topologies WebGPU lacks, wide lines and points, stippling, and rarer state
  * named in maxwell.h.
  *
+ * Textures. The decoder does not look at programs, handles or headers: a
+ * record that is still in the ring may be about to write them. A draw says
+ * where the pools are, and the consumer does the rest. Before a draw, every
+ * change of the GPU's address spaces since the last one goes out as MAP
+ * records; if the ring has no room for them the channel waits, as for any
+ * record. A guest page that is not mapped or not readable at that moment is
+ * left out, so a texture there is not found.
+ *
  * Fences. An increment in the commands becomes a SYNCPOINT record behind the
  * work before it. When a submission ends, the syncpoint is also brought up
  * to the fence the guest was given. Normally it is there already; if a

@@ -328,6 +328,7 @@ uint32_t gpu_executor_run(uint32_t max_records) {
       case GPU_COMMAND_CLEAR_DEPTH: valid = run_clear_depth(header); break;
       case GPU_COMMAND_DRAW: valid = skip_draw(header); break;
       case GPU_COMMAND_BARRIER: valid = true; break; /* nothing is drawn */
+      case GPU_COMMAND_MAP: valid = header->size >= sizeof(Gpu_Command_Map); break;
       case GPU_COMMAND_PAD: /* gpu_ring_peek skips it */
       default: break;
     }

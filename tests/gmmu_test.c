@@ -144,6 +144,55 @@ static void test_translate(VMM_Context *vmm) {
   CHECK_OK(gmmu_read(g, vmm, 2, 0, back, 0));
 }
 
+static void expect_change(uint32_t space, uint64_t gpu_va, uint64_t size) {
+  Gmmu_Change change = {0};
+  CHECK(gmmu_next_change(&g_gmmu, &change));
+  CHECK(change.space == space && change.gpu_va == gpu_va && change.size == size);
+}
+
+static void test_changes(void) {
+  Gmmu *g = &g_gmmu;
+  Gmmu_Change change;
+  memset(g, 0, sizeof *g);
+  CHECK(!gmmu_next_change(g, &change));
+  gmmu_change_published(g, 1);
+  CHECK_OK(gmmu_map(g, 1, 0x20000, 0x3000, GVA));
+  CHECK_OK(gmmu_map(g, 0, 0x10000, 0x1000, GVA));
+  CHECK_CODE(gmmu_map(g, 0, 0x10000, 0x1000, GVA), RESULT_INVALID_ARGUMENT); /* changes nothing */
+  CHECK(!gmmu_unmap(g, 1, 0x21000) && gmmu_unmap(g, 1, 0x20000));
+  gmmu_unmap_space(g, 5); /* nor does this */
+  gmmu_unmap_space(g, 0);
+  expect_change(1, 0x20000, 0x3000);
+  gmmu_change_published(g, 0x1000);
+  expect_change(1, 0x21000, 0x2000);
+  gmmu_change_published(g, 0x2000);
+  expect_change(0, 0x10000, 0x1000);
+  gmmu_change_published(g, 0x1000);
+  expect_change(1, 0x20000, 0x3000);
+  gmmu_change_published(g, 0x3000);
+  expect_change(0, 0, TOP);
+  gmmu_change_published(g, TOP);
+  CHECK(!gmmu_next_change(g, &change));
+
+  /* As many as there is room for, around the end of the ring; then too many. */
+  for (uint32_t i = 0; i < GMMU_CHANGE_CAPACITY; i++) {
+    CHECK_OK(gmmu_map(g, 2 + i % 2, i * PAGE, PAGE, GVA));
+  }
+  expect_change(2, 0, PAGE);
+  CHECK_OK(gmmu_map(g, 6, 0, PAGE, GVA));
+  expect_change(2, 0, TOP);
+  gmmu_change_published(g, TOP);
+  expect_change(3, 0, TOP);
+  gmmu_change_published(g, TOP);
+  expect_change(6, 0, PAGE);
+  gmmu_change_published(g, PAGE);
+  CHECK(!gmmu_next_change(g, &change));
+
+  CHECK(gmmu_find_next(g, 2, 0)->gpu_va == 0 && gmmu_find_next(g, 2, PAGE)->gpu_va == 2 * PAGE &&
+        gmmu_find_next(g, 2, 2 * PAGE + 5)->gpu_va == 2 * PAGE);
+  CHECK(!gmmu_find_next(g, 6, PAGE) && !gmmu_find_next(g, 4, 0) && !gmmu_find_next(g, 7, 0));
+}
+
 int main(void) {
   CHECK_OK(layout_create());
   CHECK_OK(layout_guest_ram_commit(0, 0x100000));
@@ -151,6 +200,7 @@ int main(void) {
   CHECK(vmm);
   test_table();
   test_full();
+  test_changes();
   test_translate(vmm);
   vmm_destroy(vmm);
   layout_destroy();

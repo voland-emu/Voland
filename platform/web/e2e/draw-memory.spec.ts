@@ -11,7 +11,7 @@ const DATA_PAGE = 0x1b000;
 const DATA_PAGE_BYTES = 0x1000;
 
 /* What a draw reads or writes, one of which crosses the 2 GiB line. */
-const PLACES = ["below", "target", "depth", "vertices", "indices", "constants", "programs", "above"] as const;
+const PLACES = ["below", "target", "depth", "vertices", "indices", "constants", "programs", "texture", "above"] as const;
 
 interface Outcome {
   readonly wrong: readonly string[];
@@ -42,6 +42,7 @@ test("draws read and write guest memory on both sides of 2 GiB", async ({ page, 
       const load = async (name, memory) =>
         (await import(new URL("/core/" + name, ${JSON.stringify(location.origin)}).href)).default({ wasmMemory: memory });
       const LINE = 2 ** 31;
+      const PAGE_VA = 0x10003000, PAGE_BYTES = 0x1000, SPACE = 1; // GP_PICTURE_VA
       const WIDTH = 64, HEIGHT = 32, PITCH = WIDTH * 4, NEAR_ROWS = 12;
       // Offsets in the data page, and sizes.
       const PARTS = { vertices: [0x700, 168], indices: [0x900, 8], constants: [0x600, 0x100] };
@@ -69,32 +70,39 @@ test("draws read and write guest memory on both sides of 2 GiB", async ({ page, 
         const float = (value) => new Uint32Array(new Float32Array([value]).buffer)[0];
 
         /* Gpu_Command_Draw (core/gpu/command_stream.h) and what follows it. */
-        const pushDraw = (at, isIndexed) => {
+        const pushDraw = (at, kind) => {
+          const isIndexed = kind === "strip", isTextured = kind === "texture";
           const memories = [[at.target, PITCH * HEIGHT], [isIndexed ? at.vertexProgram : at.tableProgram, 0x200],
-            [at.fragmentProgram, 0x200],
+            [isTextured ? at.page + 0xe00 : at.fragmentProgram, 0x200],
             ...(isIndexed ? [[at.vertices, 168], [at.indices, 8]] : [[at.constants, 0x100]]),
             [at.depth, PITCH * HEIGHT]];
           const part = (index) => [index, 1, memories[index][1]];
           const words = [
             6, 0, 0, 0, 1, PITCH, 0, HEIGHT, 0, 0, 0xd5, WIDTH, HEIGHT, 0xf,
             ...[32, -16, 1, 32, 16, 0].map(float),
-            isIndexed ? 0 : 50, isIndexed ? 0 : 4, isIndexed ? WIDTH : 12, isIndexed ? HEIGHT : 24,
+            ...(isIndexed ? [0, 0, WIDTH, HEIGHT] : isTextured ? [4, 4, 12, 24] : [50, 4, 12, 24]),
             1, isIndexed ? 5 : 4, 0, 0, 0, 0, isIndexed ? 4 : 3, 0, 0, 0, isIndexed ? 2 : 0,
             ...(isIndexed ? part(4) : [0, 0, 0]), ...part(1), ...part(2),
-            isIndexed ? 0 : 1, isIndexed ? 1 : 0, isIndexed ? 2 : 0, memories.length,
+            isIndexed ? 0 : isTextured ? 2 : 1, isIndexed ? 1 : 0, isIndexed ? 2 : 0, memories.length,
             // The depth target: linear, D32_FLOAT, less, written.
             0, memories.length - 1, 1, PITCH, 0, HEIGHT, 0, 0, 0x0a, 2, 1, 0,
             // Blending: the table's color, a fifth of its red, and nothing of what was there.
-            ...(isIndexed ? new Array(10).fill(0) : [1, 12, 1, 1, 2, 1, ...[0.2, 1, 1, 1].map(float)]),
+            ...(isIndexed || isTextured ? new Array(10).fill(0) : [1, 12, 1, 1, 2, 1, ...[0.2, 1, 1, 1].map(float)]),
+            // Textures: the pools of one entry each, and the constant buffer with the handle.
+            PAGE_VA + 0xb00, 0, PAGE_VA + 0xb40, 0, 0, 0, SPACE, 1, 0, 0,
             ...memories.flatMap(([address, size]) => [address - guestRam, 0, size, 0]),
             ...(isIndexed
               ? [0, 24, ...part(3), 0, (0x02 << 21 | 7 << 27) >>> 0, 1, (12 << 7 | 0x02 << 21 | 7 << 27) >>> 0]
-              : [0, 1, ...part(3)]),
+              : [0, 1, ...part(3), ...(isTextured ? [1, 1, ...part(3)] : [])]),
           ];
           if (words.length % 2 !== 0) words.push(0);
           words[1] = words.length * 4;
           push(words);
         };
+
+        /* The data page as the draws' GPU addresses have it. */
+        const pushMap = (page) =>
+          push([9, 48, PAGE_VA, 0, PAGE_BYTES, 0, SPACE, 1, page - guestRam, 0, PAGE_BYTES, 0]);
 
         const finish = async () => {
           push([7, 8]); // a barrier
@@ -113,12 +121,13 @@ test("draws read and write guest memory on both sides of 2 GiB", async ({ page, 
           const base = place === "above" ? LINE + 0x100000 : LINE - 0x100000;
           const at = { target: base, vertices: base + 0x10000, indices: base + 0x20000, constants: base + 0x30000,
             vertexProgram: base + 0x40000, tableProgram: base + 0x50000, fragmentProgram: base + 0x60000,
-            depth: base + 0x70000 };
+            depth: base + 0x70000, page: base + 0x80000 };
           if (place === "target") at.target = LINE - PITCH * 13 - 80;
           if (place === "depth") at.depth = LINE - PITCH * 13 - 80;
           if (place === "vertices") at.vertices = LINE - 24 * 4 - 6;
           if (place === "indices") at.indices = LINE - 4;
           if (place === "constants") at.constants = LINE - 0x20;
+          if (place === "texture") at.page = LINE - 0xd00; // halfway through the texels
           if (place === "programs") at.vertexProgram = LINE - 0x60;
           const bytes = new Uint8Array(memory.buffer);
           const put = (address, offset, size) => bytes.set(data.subarray(offset, offset + size), address);
@@ -130,21 +139,26 @@ test("draws read and write guest memory on both sides of 2 GiB", async ({ page, 
             view.setFloat32(at.constants + 0x30 + 16 * corner, 1, true);
             view.setFloat32(at.constants + 0x3c + 16 * corner, 1, true);
           }
+          bytes.set(data, at.page);
+          for (let i = 0; i < 0x200; i += 4) view.setUint32(at.page + 0xc00 + i, 0xff10a0f0, true);
+          pushMap(at.page);
           bytes.fill(0x55, at.target, at.target + PITCH * HEIGHT);
           // Both shapes are at 0.5: the rows above NEAR_ROWS hide them.
           for (let i = 0; i < WIDTH * HEIGHT; i += 1) {
             view.setFloat32(at.depth + i * 4, i < WIDTH * NEAR_ROWS ? 0.25 : 0.75, true);
           }
-          pushDraw(at, true);
-          pushDraw(at, false);
+          pushDraw(at, "strip");
+          pushDraw(at, "table");
+          pushDraw(at, "texture");
           await finish();
           for (let y = 0; y < HEIGHT; y += 1) {
             for (let x = 0; x < WIDTH; x += 1) {
               const isStrip = x >= 36 && x < 48 && y >= 8 && y < 24;
               const isTable = x >= 50 && x < 62 && y >= 4 && y < 28;
+              const isTexture = x >= 4 && x < 16 && y >= 4 && y < 28;
               const isHidden = y < NEAR_ROWS;
-              const isDrawn = (isStrip || isTable) && !isHidden;
-              const expected = !isDrawn ? 0x55555555 : isStrip ? 0xff66ff00 : 0xff000033;
+              const isDrawn = (isStrip || isTable || isTexture) && !isHidden;
+              const expected = !isDrawn ? 0x55555555 : isStrip ? 0xff66ff00 : isTable ? 0xff000033 : 0xff10a0f0;
               const shown = view.getUint32(at.target + y * PITCH + x * 4, true);
               if (shown !== expected && wrong.length < 10) {
                 wrong.push(place + ": " + x + ", " + y + " is " + shown.toString(16));
