@@ -64,6 +64,7 @@ typedef enum Reason {
   REASON_DEVICE,
   REASON_DEPTH_TARGET,
   REASON_DEPTH_TEST,
+  REASON_BLEND,
 } Reason;
 
 /* A program in guest memory, known by its bytes in the pool. */
@@ -88,12 +89,19 @@ typedef struct Key_Attribute {
   uint16_t offset;
 } Key_Attribute;
 
+typedef struct Key_Blend {
+  uint8_t operation;           /* Gpu_Draw_Blend_Operation */
+  uint8_t source, destination; /* WGPUBlendFactor */
+  uint8_t unused;
+} Key_Blend;
+
 /* All that a pipeline depends on. Compared as bytes: zero what is unused. */
 typedef struct Pipeline_Key {
   uint16_t programs[GPU_DRAW_STAGE_COUNT]; /* indices of the cache */
   uint8_t target_format, color_mask, topology, strip_index_bytes;
   uint8_t cull, front_is_clockwise, buffer_count, attribute_count;
   uint8_t has_depth, depth_compare, depth_write, unused; /* has_depth: the pass, not the draw */
+  Key_Blend blend_color, blend_alpha;
   uint32_t inputs;
   uint32_t constant_bytes[GPU_DRAW_STAGE_COUNT][SHADER_CONSTANT_BUFFER_COUNT];
   Key_Attribute attributes[WGSL_MAX_LOCATIONS]; /* by location */
@@ -123,6 +131,8 @@ typedef struct Pass_State {
   uint32_t scissor[4];
   bool knows_depth_range;
   float depth_range[2];
+  bool knows_blend_constant;
+  float blend_constant[4];
 } Pass_State;
 
 /* The color or the depth target of a pass, in guest memory and in WebGPU. */
@@ -535,6 +545,8 @@ typedef struct Plan {
   uint32_t index_bytes;               /* as they are drawn; 0: no indices */
   uint64_t first_vertex, last_vertex; /* in the streams */
   uint64_t base_vertex;               /* the one at the start of the uploaded part */
+  bool uses_blend_constant;
+  float blend_constant[4];
   float depth_range[2];               /* WebGPU's viewport: in order, in [0, 1] */
   Shader_Environment environment;
 } Plan;
@@ -555,6 +567,22 @@ static bool targets_are_valid(const Gpu_Command_Draw *record) {
          record->depth.compare <= GPU_DRAW_COMPARE_ALWAYS;
 }
 
+static bool function_is_valid(const Gpu_Draw_Blend_Function *function) {
+  return function->operation >= GPU_DRAW_BLEND_ADD &&
+         function->operation <= GPU_DRAW_BLEND_MAXIMUM &&
+         function->source >= GPU_DRAW_FACTOR_ZERO &&
+         function->source <= GPU_DRAW_FACTOR_INVERSE_CONSTANT_ALPHA &&
+         function->destination >= GPU_DRAW_FACTOR_ZERO &&
+         function->destination <= GPU_DRAW_FACTOR_INVERSE_CONSTANT_ALPHA;
+}
+
+static bool blend_is_valid(const Gpu_Draw_Blend *blend) {
+  if (blend->color.operation == GPU_DRAW_BLEND_NONE) {
+    return blend->alpha.operation == GPU_DRAW_BLEND_NONE;
+  }
+  return function_is_valid(&blend->color) && function_is_valid(&blend->alpha);
+}
+
 static bool take_apart(const Gpu_Command_Draw *record, Parts *out) {
   if (record->header.size < sizeof *record) return false;
   const uint64_t ranges = (uint64_t)record->range_count * sizeof(Gpu_Range);
@@ -569,7 +597,7 @@ static bool take_apart(const Gpu_Command_Draw *record, Parts *out) {
   out->constants = (const Gpu_Draw_Constant *)(out->ranges + record->range_count);
   out->streams = (const Gpu_Draw_Stream *)(out->constants + record->constant_count);
   out->attributes = (const Gpu_Draw_Attribute *)(out->streams + record->stream_count);
-  bool valid = targets_are_valid(record);
+  bool valid = targets_are_valid(record) && blend_is_valid(&record->blend);
   valid &= memory_is_valid(record, &record->indices);
   for (uint32_t i = 0; i < STAGES; i++) valid &= memory_is_valid(record, &record->programs[i]);
   for (uint32_t i = 0; i < record->constant_count; i++) {
@@ -695,6 +723,10 @@ static bool find_programs(Guest_Draw *g, const Parts *parts, Plan *plan) {
 /* Plans.                                                               */
 /* ------------------------------------------------------------------ */
 
+static float clamp_to_unit(float value) { /* NaN: 0 */
+  return value > 0.0f ? (value < 1.0f ? value : 1.0f) : 0.0f;
+}
+
 typedef struct Target_Format {
   uint32_t maxwell;
   WGPUTextureFormat format;
@@ -715,6 +747,80 @@ static const Target_Format k_target_formats[] = {
     {MAXWELL_COLOR_X8BL8GL8RL8, WGPUTextureFormat_RGBA8UnormSrgb, COLOR_ONLY},
 };
 
+static Key_Blend blend_key(const Gpu_Draw_Blend_Function *function, bool is_color,
+                           bool target_has_alpha) {
+  static const uint8_t k_factors[] = {
+      [GPU_DRAW_FACTOR_ZERO] = WGPUBlendFactor_Zero,
+      [GPU_DRAW_FACTOR_ONE] = WGPUBlendFactor_One,
+      [GPU_DRAW_FACTOR_SOURCE_COLOR] = WGPUBlendFactor_Src,
+      [GPU_DRAW_FACTOR_INVERSE_SOURCE_COLOR] = WGPUBlendFactor_OneMinusSrc,
+      [GPU_DRAW_FACTOR_SOURCE_ALPHA] = WGPUBlendFactor_SrcAlpha,
+      [GPU_DRAW_FACTOR_INVERSE_SOURCE_ALPHA] = WGPUBlendFactor_OneMinusSrcAlpha,
+      [GPU_DRAW_FACTOR_DESTINATION_ALPHA] = WGPUBlendFactor_DstAlpha,
+      [GPU_DRAW_FACTOR_INVERSE_DESTINATION_ALPHA] = WGPUBlendFactor_OneMinusDstAlpha,
+      [GPU_DRAW_FACTOR_DESTINATION_COLOR] = WGPUBlendFactor_Dst,
+      [GPU_DRAW_FACTOR_INVERSE_DESTINATION_COLOR] = WGPUBlendFactor_OneMinusDst,
+      [GPU_DRAW_FACTOR_SOURCE_ALPHA_SATURATED] = WGPUBlendFactor_SrcAlphaSaturated,
+      [GPU_DRAW_FACTOR_CONSTANT_COLOR] = WGPUBlendFactor_Constant,
+      [GPU_DRAW_FACTOR_INVERSE_CONSTANT_COLOR] = WGPUBlendFactor_OneMinusConstant,
+      [GPU_DRAW_FACTOR_CONSTANT_ALPHA] = WGPUBlendFactor_Constant,
+      [GPU_DRAW_FACTOR_INVERSE_CONSTANT_ALPHA] = WGPUBlendFactor_OneMinusConstant,
+  };
+  Key_Blend key = {.operation = (uint8_t)function->operation};
+  if (function->operation == GPU_DRAW_BLEND_MINIMUM ||
+      function->operation == GPU_DRAW_BLEND_MAXIMUM) {
+    key.source = key.destination = WGPUBlendFactor_One; /* WebGPU takes no others */
+    return key;
+  }
+  const uint32_t factors[2] = {function->source, function->destination};
+  uint8_t *const out[2] = {&key.source, &key.destination};
+  for (uint32_t i = 0; i < 2; i++) {
+    *out[i] = k_factors[factors[i]];
+    if (target_has_alpha) continue;
+    /* The texture has whatever memory does there; it counts as 1. */
+    if (factors[i] == GPU_DRAW_FACTOR_DESTINATION_ALPHA) *out[i] = WGPUBlendFactor_One;
+    if (factors[i] == GPU_DRAW_FACTOR_INVERSE_DESTINATION_ALPHA ||
+        (is_color && factors[i] == GPU_DRAW_FACTOR_SOURCE_ALPHA_SATURATED)) {
+      *out[i] = WGPUBlendFactor_Zero; /* saturated: min(alpha, 1 - 1) */
+    }
+  }
+  return key;
+}
+
+static bool takes(const Gpu_Draw_Blend_Function *function, Gpu_Draw_Blend_Factor factor,
+                  Gpu_Draw_Blend_Factor inverse) {
+  if (function->operation == GPU_DRAW_BLEND_MINIMUM ||
+      function->operation == GPU_DRAW_BLEND_MAXIMUM) {
+    return false;
+  }
+  return function->source == factor || function->source == inverse ||
+         function->destination == factor || function->destination == inverse;
+}
+
+static bool plan_blend(Guest_Draw *g, const Gpu_Command_Draw *record, bool target_has_alpha,
+                       Plan *plan) {
+  const Gpu_Draw_Blend *blend = &record->blend;
+  if (blend->color.operation == GPU_DRAW_BLEND_NONE) return true;
+#define TAKES(which, name) \
+  takes(&blend->which, GPU_DRAW_FACTOR_CONSTANT_##name, GPU_DRAW_FACTOR_INVERSE_CONSTANT_##name)
+  const bool color = TAKES(color, COLOR), alpha = TAKES(color, ALPHA);
+  if (color && alpha) {
+    return refuse(g, REASON_BLEND, "a blend constant's color and alpha at once",
+                  blend->color.source << 8 | blend->color.destination);
+  }
+  plan->uses_blend_constant = color || alpha || TAKES(alpha, COLOR) || TAKES(alpha, ALPHA);
+#undef TAKES
+  if (plan->uses_blend_constant) {
+    /* As for a target of [0, 1]; the page's WebGPU takes no NaN either. */
+    for (uint32_t i = 0; i < 4; i++) {
+      plan->blend_constant[i] = clamp_to_unit(blend->constant[alpha ? 3 : i]);
+    }
+  }
+  plan->key.blend_color = blend_key(&blend->color, true, target_has_alpha);
+  plan->key.blend_alpha = blend_key(&blend->alpha, false, target_has_alpha);
+  return true;
+}
+
 static bool plan_target(Guest_Draw *g, const Gpu_Command_Draw *record, Plan *plan) {
   if (record->width > MAX_TARGET_SIZE || record->height > MAX_TARGET_SIZE) {
     return refuse(g, REASON_TARGET, "target larger than WebGPU promises",
@@ -725,7 +831,7 @@ static bool plan_target(Guest_Draw *g, const Gpu_Command_Draw *record, Plan *pla
     plan->format = k_target_formats[i].format;
     plan->key.target_format = (uint8_t)plan->format;
     plan->key.color_mask = (uint8_t)(record->color_mask & k_target_formats[i].channels);
-    return true;
+    return plan_blend(g, record, (k_target_formats[i].channels & GPU_CLEAR_ALPHA) != 0, plan);
   }
   return refuse(g, REASON_TARGET, "target format", record->format);
 }
@@ -751,10 +857,6 @@ static bool tests_depth(const Gpu_Command_Draw *record) {
 }
 static bool writes_depth(const Gpu_Command_Draw *record) {
   return tests_depth(record) && record->depth.write != 0;
-}
-
-static float clamp_to_unit(float value) {
-  return value > 0.0f ? (value < 1.0f ? value : 1.0f) : 0.0f;
 }
 
 /* From clip space to depths, as z' of [0, w] and a range that is in order.
@@ -1118,6 +1220,19 @@ static WGPUColorWriteMask write_mask(uint32_t channels) {
          (channels & GPU_CLEAR_ALPHA ? WGPUColorWriteMask_Alpha : WGPUColorWriteMask_None);
 }
 
+static WGPUBlendComponent blend_component(Key_Blend key) {
+  static const WGPUBlendOperation k_operations[] = {
+      [GPU_DRAW_BLEND_ADD] = WGPUBlendOperation_Add,
+      [GPU_DRAW_BLEND_SUBTRACT] = WGPUBlendOperation_Subtract,
+      [GPU_DRAW_BLEND_REVERSE_SUBTRACT] = WGPUBlendOperation_ReverseSubtract,
+      [GPU_DRAW_BLEND_MINIMUM] = WGPUBlendOperation_Min,
+      [GPU_DRAW_BLEND_MAXIMUM] = WGPUBlendOperation_Max,
+  };
+  return (WGPUBlendComponent){.operation = k_operations[key.operation],
+                              .srcFactor = (WGPUBlendFactor)key.source,
+                              .dstFactor = (WGPUBlendFactor)key.destination};
+}
+
 static WGPUDepthStencilState depth_state(uint32_t compare, bool write) {
   static const WGPUCompareFunction k_functions[] = {
       [GPU_DRAW_COMPARE_NONE] = WGPUCompareFunction_Always,
@@ -1164,6 +1279,12 @@ static WGPURenderPipeline create_pipeline(const Guest_Draw *g, const Plan *plan,
   WGPUColorTargetState target = WGPU_COLOR_TARGET_STATE_INIT;
   target.format = plan->format;
   target.writeMask = write_mask(key->color_mask);
+  WGPUBlendState blend = WGPU_BLEND_STATE_INIT;
+  if (key->blend_color.operation != GPU_DRAW_BLEND_NONE) {
+    blend.color = blend_component(key->blend_color);
+    blend.alpha = blend_component(key->blend_alpha);
+    target.blend = &blend;
+  }
   WGPUFragmentState fragment = WGPU_FRAGMENT_STATE_INIT;
   fragment.module = plan->programs[GPU_DRAW_STAGE_FRAGMENT]->module;
   fragment.entryPoint = view_of("fragment");
@@ -1655,6 +1776,15 @@ static void encode_draw(Guest_Draw *g, const Parts *parts, const Plan *plan,
                                      (float)record->height, plan->depth_range[0],
                                      plan->depth_range[1]);
   }
+  if (plan->uses_blend_constant &&
+      (!g->state.knows_blend_constant ||
+       memcmp(plan->blend_constant, g->state.blend_constant, sizeof plan->blend_constant) != 0)) {
+    memcpy(g->state.blend_constant, plan->blend_constant, sizeof plan->blend_constant);
+    g->state.knows_blend_constant = true;
+    const WGPUColor constant = {plan->blend_constant[0], plan->blend_constant[1],
+                                plan->blend_constant[2], plan->blend_constant[3]};
+    wgpuRenderPassEncoderSetBlendConstant(g->pass, &constant);
+  }
   bind_vertices(g, parts, plan);
   if (plan->index_bytes == 0) {
     wgpuRenderPassEncoderDraw(g->pass, record->count, 1,
@@ -1696,6 +1826,10 @@ Guest_Draw_Result guest_draw_add(Guest_Draw *g, const Gpu_Command_Draw *record) 
     return GUEST_DRAW_STORE_FIRST;
   }
   if (!plan.programs[GPU_DRAW_STAGE_FRAGMENT]->has_color) plan.key.color_mask = 0;
+  if (plan.key.color_mask == 0) { /* WebGPU blends no color that is not there */
+    memset(&plan.key.blend_color, 0, sizeof plan.key.blend_color);
+    memset(&plan.key.blend_alpha, 0, sizeof plan.key.blend_alpha);
+  }
   if (plan.key.color_mask == 0 && !writes_depth(record)) return skipped(g); /* nothing to see */
   if (!g->open && !find_targets(g, &parts)) return skipped(g);
   plan.key.has_depth = g->has_depth;

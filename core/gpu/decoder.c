@@ -35,6 +35,7 @@
 #define LOG_SIZE 25u
 #define LOG_STREAM_STEP 26u
 #define LOG_DEPTH 27u
+#define LOG_BLEND 28u
 #define LOG_STATE 32u /* and one for each of k_unsupported_state */
 
 #define WORD_BYTES ((uint32_t)sizeof(uint32_t))
@@ -645,7 +646,6 @@ typedef struct Unsupported_State {
 } Unsupported_State;
 
 static const Unsupported_State k_unsupported_state[] = {
-    {MAXWELL_3D_BLEND, 1, 0, TO_ALL, "draw skipped: blending"},
     {MAXWELL_3D_ALPHA_TEST, 1, 0, TO_ALL, "draw skipped: alpha test"},
     {MAXWELL_3D_LOGIC_OPERATION, 1, 0, TO_ALL, "draw skipped: logic operation"},
     {MAXWELL_3D_SAMPLES, MAXWELL_3D_SAMPLES_MASK, 0, TO_ALL, "draw skipped: multisampling"},
@@ -1015,6 +1015,93 @@ static const char *depth_test_problem(const uint32_t *registers, const Gpu_Comma
   return NULL;
 }
 
+/* GPU_DRAW_BLEND_NONE: there is no such operation. */
+static uint32_t blend_operation(uint32_t value) {
+  switch (value) {
+    case MAXWELL_BLEND_GL_ADD: return GPU_DRAW_BLEND_ADD;
+    case MAXWELL_BLEND_GL_SUBTRACT: return GPU_DRAW_BLEND_SUBTRACT;
+    case MAXWELL_BLEND_GL_REVERSE_SUBTRACT: return GPU_DRAW_BLEND_REVERSE_SUBTRACT;
+    case MAXWELL_BLEND_GL_MINIMUM: return GPU_DRAW_BLEND_MINIMUM;
+    case MAXWELL_BLEND_GL_MAXIMUM: return GPU_DRAW_BLEND_MAXIMUM;
+    default: return value <= GPU_DRAW_BLEND_MAXIMUM ? value : GPU_DRAW_BLEND_NONE;
+  }
+}
+
+/* GPU_DRAW_FACTOR_NONE: not implemented, or there is no such factor. */
+static uint32_t blend_factor(uint32_t value) {
+  if (value <= GPU_DRAW_FACTOR_SOURCE_ALPHA_SATURATED) return value;
+  if (value >= MAXWELL_BLEND_GL_SOURCE_COLOR && value <= MAXWELL_BLEND_GL_SATURATE) {
+    return GPU_DRAW_FACTOR_SOURCE_COLOR + (value - MAXWELL_BLEND_GL_SOURCE_COLOR);
+  }
+  switch (value) {
+    case MAXWELL_BLEND_GL_ZERO: return GPU_DRAW_FACTOR_ZERO;
+    case MAXWELL_BLEND_GL_ONE: return GPU_DRAW_FACTOR_ONE;
+    case MAXWELL_BLEND_CONSTANT_COLOR:
+    case MAXWELL_BLEND_GL_CONSTANT_COLOR: return GPU_DRAW_FACTOR_CONSTANT_COLOR;
+    case MAXWELL_BLEND_INVERSE_CONSTANT_COLOR:
+    case MAXWELL_BLEND_GL_INVERSE_CONSTANT_COLOR: return GPU_DRAW_FACTOR_INVERSE_CONSTANT_COLOR;
+    case MAXWELL_BLEND_GL_CONSTANT_ALPHA: return GPU_DRAW_FACTOR_CONSTANT_ALPHA;
+    case MAXWELL_BLEND_GL_INVERSE_CONSTANT_ALPHA: return GPU_DRAW_FACTOR_INVERSE_CONSTANT_ALPHA;
+    default: return GPU_DRAW_FACTOR_NONE;
+  }
+}
+
+/* Three registers into a function. False: not implemented, and logged. */
+static bool blend_function(Gpu_Channel *channel, uint32_t operation, uint32_t source,
+                           uint32_t destination, Gpu_Draw_Blend_Function *out) {
+  out->operation = blend_operation(operation);
+  if (out->operation == GPU_DRAW_BLEND_NONE) {
+    log_once(channel, LOG_BLEND, "draw skipped: blend operation", operation);
+    return false;
+  }
+  if (out->operation == GPU_DRAW_BLEND_MINIMUM || out->operation == GPU_DRAW_BLEND_MAXIMUM) {
+    out->source = out->destination = GPU_DRAW_FACTOR_ONE; /* the registers do not count */
+    return true;
+  }
+  out->source = blend_factor(source);
+  out->destination = blend_factor(destination);
+  if (out->source != GPU_DRAW_FACTOR_NONE && out->destination != GPU_DRAW_FACTOR_NONE) return true;
+  log_once(channel, LOG_BLEND, "draw skipped: blend factor",
+           out->source == GPU_DRAW_FACTOR_NONE ? source : destination);
+  return false;
+}
+
+static bool uses_constant(const Gpu_Draw_Blend_Function *function) {
+  return function->source >= GPU_DRAW_FACTOR_CONSTANT_COLOR ||
+         function->destination >= GPU_DRAW_FACTOR_CONSTANT_COLOR;
+}
+
+/* How output 0 is blended. False: not implemented, and logged. */
+static bool add_blend(Gpu_Channel *channel, Gpu_Command_Draw *draw) {
+  const uint32_t *registers = channel->registers[GPU_ENGINE_3D];
+  if (!(registers[MAXWELL_3D_BLEND] & 1u) || draw->color_mask == 0) return true;
+  if (registers[MAXWELL_3D_ADVANCED_BLEND] & 1u) {
+    log_once(channel, LOG_BLEND, "draw skipped: advanced blending", 0);
+    return false;
+  }
+  const bool per_target = registers[MAXWELL_3D_BLEND_PER_TARGET] & 1u;
+  const uint32_t *own = registers + MAXWELL_3D_BLEND_TARGET;
+#define BLEND_REGISTER(name) \
+  (per_target ? own[MAXWELL_3D_BLEND_TARGET_##name] : registers[MAXWELL_3D_BLEND_##name])
+  Gpu_Draw_Blend *blend = &draw->blend;
+  if (!blend_function(channel, BLEND_REGISTER(COLOR_OPERATION), BLEND_REGISTER(COLOR_SOURCE),
+                      BLEND_REGISTER(COLOR_DESTINATION), &blend->color)) {
+    return false;
+  }
+  if (!(BLEND_REGISTER(SEPARATE_ALPHA) & 1u)) {
+    blend->alpha = blend->color;
+  } else if (!blend_function(channel, BLEND_REGISTER(ALPHA_OPERATION),
+                             BLEND_REGISTER(ALPHA_SOURCE), BLEND_REGISTER(ALPHA_DESTINATION),
+                             &blend->alpha)) {
+    return false;
+  }
+#undef BLEND_REGISTER
+  if (uses_constant(&blend->color) || uses_constant(&blend->alpha)) {
+    memcpy(blend->constant, registers + MAXWELL_3D_BLEND_CONSTANT, sizeof blend->constant);
+  }
+  return true;
+}
+
 /* The depth target, if there is one and the record can say it. Its ranges go
  * behind the others. False: the draw tests it, and is skipped. */
 static bool add_depth(Gpu_Decoder *decoder, Gpu_Channel *channel, Draw_Parts *parts,
@@ -1103,6 +1190,7 @@ static bool draw(Gpu_Decoder *decoder, Gpu_Channel *channel, bool indexed, uint3
     log_once(channel, LOG_SIZE, "draw skipped: size of the color target", target.width);
     return true;
   }
+  if (!add_blend(channel, &draw)) return true;
   draw.format = target.format;
   draw.width = target.width;
   draw.height = target.height;
@@ -1614,6 +1702,12 @@ void gpu_channel_open(Gpu_Decoder *decoder, uint32_t channel, uint32_t space) {
   memset(&decoder->channels[channel], 0, sizeof decoder->channels[channel]);
   decoder->channels[channel].in_use = true;
   decoder->channels[channel].space = space;
+  for (uint32_t i = 0; i < MAXWELL_3D_TARGET_COUNT; i++) {
+    const uint32_t method = MAXWELL_3D_BLEND_TARGET + i * MAXWELL_3D_BLEND_TARGET_REGISTERS +
+                            MAXWELL_3D_BLEND_TARGET_SEPARATE_ALPHA;
+    decoder->channels[channel].registers[GPU_ENGINE_3D][method] = 1;
+    decoder->channels[channel].shadow[method] = 1;
+  }
 }
 
 void gpu_channel_close(Gpu_Decoder *decoder, uint32_t channel_index) {

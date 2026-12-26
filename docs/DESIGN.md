@@ -1706,7 +1706,7 @@ Command records reference guest memory (vertex/index/uniform data, textures) by 
 
 *As landed (v3.74), draw records.* The CPU side turns a draw into one record. The renderer carries it out (v3.75, below). Where none runs, the executor logs the first one and skips them all.
 - **One self-contained record** (version 2 of the stream, [GPU_COMMAND_STREAM.md](GPU_COMMAND_STREAM.md)): target, viewport, scissor, culling, attributes, and the memory of its programs, constants, vertices and indices. The consumer keeps no state from one record to the next.
-- **Right or skipped.** A draw that needs something the record cannot say is skipped as a whole, and logged with the reason: blending, stencil tests with a depth target, some depth tests (v3.77, below), several targets or samples, other shader stages, per-instance streams, primitive restart, fans and quads, wide lines and points, and rarer state (the table in `decoder.c`).
+- **Right or skipped.** A draw that needs something the record cannot say is skipped as a whole, and logged with the reason: some blending (v3.78, below), stencil tests with a depth target, some depth tests (v3.77, below), several targets or samples, other shader stages, per-instance streams, primitive restart, fans and quads, wide lines and points, and rarer state (the table in `decoder.c`).
 - **Drawn pixels reach guest memory at the next fence,** or before another record touches them. BARRIER is for what no fence follows. Unloading a program records one if needed and waits for it.
 - **`core/gpu/surface.{h,c}`**: reading and writing surfaces, taken out of the executor for the renderer to share.
 - **Deterministic mode** (§17): while another consumer of the ring has records left, idle time passes one round at a time.
@@ -1885,6 +1885,14 @@ Three gates before renderer C is written (Phase 3 spike; clean fallback = the TS
 - **Skipped, and logged once per reason:** a tested draw with another depth format, a depth target that is 3D, smaller than the color target or in the same memory, depth bounds, depth bias, depth clamping instead of clipping, and depth ranges that leave [0, 1] or that the viewport's limits would cut. The same draw without a test is drawn, without the depth target.
 - **Measured** (`voland-cli`'s renderer, 1280x720, Apple M5, median, one draw): from guest memory to the GPU and back takes 2.9 ms without depth, 4.6 ms with a depth target that is only read, and 5.8 ms with one that is written.
 - **Tried by hand** in Chromium and WebKit on the same machine: Voxelcraft shows 60 frames per second. Firefox has not been tried with depth.
+
+*As landed (v3.78), blending.* Version 4 of the command stream adds the blend functions and the blend constant to DRAW.
+
+- **All five operations and fifteen factors,** by Direct3D's numbers or OpenGL's, shared by all targets or set for the first one, with alpha blended as color is or on its own. WebGPU does the blending, in linear light for sRGB targets.
+- **What WebGPU sees differently:** minimum and maximum take factors of one there, and ignore them here. A target without alpha (the X8 formats) has alpha 1 for the guest, so factors that read it become one or zero. The constant is cut to [0, 1], as the guest's targets have no other values.
+- **One register starts as 1:** "blend alpha on its own", per target. deko3d sets a target's alpha functions but never this register. *That it starts as 1 is a conclusion from this, not something documented.*
+- **Skipped, and logged once per reason:** a second source color, "advanced" equations, and a color function that takes both the constant's color and its alpha, since WebGPU has one constant for both.
+- **Accuracy:** the test compares every pair of factors with a simple reference, on random pixels, and allows one step of 255. The last bit can differ from the Tegra X1's.
 
 WebGPU-in-worker (transferred OffscreenCanvas, `getContext("webgpu")`, adapter/device, render pass inside a DedicatedWorker) is verified working on current Chromium, Firefox, and Safari 26; the Playwright matrix is meant to assert it per engine as a regression guard (since v3.56 `e2e/framebuffer.spec.ts` draws a frame wherever the engine offers an adapter, which in CI is Chromium with its software adapter; §16 browser table), since worker-context capabilities have shifted across Safari point releases before.
 
@@ -2913,7 +2921,7 @@ Build-verified: both the `native-noop` and `web` presets configure, compile, and
 ### Phase 4 — First Boot
 
 - [x] **GPU command ring** (§13): versioned records, CPU-side decode, GPU-side drain. *v3.69 to v3.72. Draws are recorded since v3.74.*
-- [x] Minimal shader path (stall-on-compile, no cache yet). *v3.73 to v3.75: translator, draw records, renderer (§13, as landed). Programs with branches or textures are still refused, and so is blending. Depth: v3.77.*
+- [x] Minimal shader path (stall-on-compile, no cache yet). *v3.73 to v3.75: translator, draw records, renderer (§13, as landed). Programs with branches or textures are still refused, and so is some blending. Depth: v3.77. Blending: v3.78.*
 - [ ] Black output from the NVDEC/VIC stub: read the command buffers far enough to find the output surface (§13; zeroed NV12 shows as green)
 - [x] **vi: + buffer queue (nvnflinger)** — the present contract; without it Phase 4 has no screen. *v3.64: §12 item 7 and §13, as landed. Frames are copied by the CPU; composition of several layers is not done.*
 - [x] fsp-srv (RomFS on decrypted input), hid: **shared-memory writer (N independent npads + style bits — enables same-console multiplayer, §20)**, applet, time (virtual-time-backed). *v3.65: applet and time have landed, with the `set:sys` and `apm` commands and the shared memory SVCs libnx needs (§12 items 8 and 11, as landed). v3.66: fsp-srv and hid complete the box (§12 item 5 and "hid: is a shared-memory service"). Motion, an SD card and saves are not in it.*
@@ -3049,9 +3057,13 @@ The format of this register is "what could go wrong," not "what will go wrong." 
 
 ---
 
-*Document version: 3.77.0*
+*Document version: 3.78.0*
 *Last updated: December 2026*
 *Maintained by: proxy-alt and Null6598*
+
+### Changelog v3.77 → v3.78 (summary)
+
+- **§13: blending.** Version 4 of the command stream; the renderer blends colors.
 
 ### Changelog v3.76 → v3.77 (summary)
 

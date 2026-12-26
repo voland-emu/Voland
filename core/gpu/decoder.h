@@ -33,8 +33,9 @@
  * Draws. A draw becomes one record with all its state, so the consumer keeps
  * none. Taken so far: triangles, strips, lines, line strips and points, with
  * or without indices, a vertex and a fragment program, one color target, and
- * with it a D32_FLOAT depth target of at least that size. A draw that needs
- * more is skipped as a whole, and logged with what it was: blending, a depth
+ * with it a D32_FLOAT depth target of at least that size. Colors can be
+ * blended. A draw that needs more is skipped as a whole, and logged with what
+ * it was: blending with a second source color or an "advanced" equation, a depth
  * test on any other depth target or with depth bias, depth bounds or depth
  * clamping, stencil tests with a depth target, writing depth without a color
  * target, alpha test, logic operations, several targets or samples, other

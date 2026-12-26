@@ -812,6 +812,258 @@ static void test_formats_and_mask(void) {
   CHECK(!draw_alone(&draw) && shows_nothing());
 }
 
+/* A program whose color is constant buffer 1's first four floats. */
+static void put_flat_program(void) {
+  Assembled program;
+  sa_begin_fragment(&program);
+  for (uint32_t i = 0; i < 4; i++) sa_op(&program, SA_MOV_C(i, SA_C(1, 4 * i)));
+  sa_op(&program, SA_EXIT);
+  put_program(FRAGMENT_PROGRAM, &program);
+}
+
+/* Over the whole target, in the color at FRAGMENT_CONSTANTS + `offset`. */
+static Draw blend_draw(uint32_t offset, const float color[4]) {
+  put_rectangle(0, 0, 0, 64, 64, 0, 0, 0);
+  memcpy(at(FRAGMENT_CONSTANTS + offset), color, 16);
+  Draw draw = vertex_draw(6);
+  add_constant(&draw, 1, 1, FRAGMENT_CONSTANTS + offset, 16);
+  return draw;
+}
+
+static float unit(float value) { return value < 0 ? 0 : value > 1 ? 1 : value; }
+
+static float to_linear(float value) {
+  return value <= 0.04045f ? value / 12.92f : powf((value + 0.055f) / 1.055f, 2.4f);
+}
+static float from_linear(float value) {
+  return value <= 0.0031308f ? value * 12.92f : 1.055f * powf(value, 1 / 2.4f) - 0.055f;
+}
+
+static float factor_of(uint32_t factor, uint32_t i, const float source[4], const float old[4],
+                       const float constant[4]) {
+  float value = 0;
+  switch (factor) {
+    case GPU_DRAW_FACTOR_ZERO: return 0;
+    case GPU_DRAW_FACTOR_ONE: return 1;
+    case GPU_DRAW_FACTOR_SOURCE_COLOR:
+    case GPU_DRAW_FACTOR_INVERSE_SOURCE_COLOR: value = source[i]; break;
+    case GPU_DRAW_FACTOR_SOURCE_ALPHA:
+    case GPU_DRAW_FACTOR_INVERSE_SOURCE_ALPHA: value = source[3]; break;
+    case GPU_DRAW_FACTOR_DESTINATION_ALPHA:
+    case GPU_DRAW_FACTOR_INVERSE_DESTINATION_ALPHA: value = old[3]; break;
+    case GPU_DRAW_FACTOR_DESTINATION_COLOR:
+    case GPU_DRAW_FACTOR_INVERSE_DESTINATION_COLOR: value = old[i]; break;
+    case GPU_DRAW_FACTOR_SOURCE_ALPHA_SATURATED:
+      return i == 3 ? 1 : fminf(source[3], 1 - old[3]);
+    case GPU_DRAW_FACTOR_CONSTANT_COLOR:
+    case GPU_DRAW_FACTOR_INVERSE_CONSTANT_COLOR: value = constant[i]; break;
+    case GPU_DRAW_FACTOR_CONSTANT_ALPHA:
+    case GPU_DRAW_FACTOR_INVERSE_CONSTANT_ALPHA: value = constant[3]; break;
+    default: CHECK(false);
+  }
+  const bool inverse = factor != GPU_DRAW_FACTOR_SOURCE_COLOR && factor % 2 == (factor < 12 ? 0 : 1);
+  return inverse ? 1 - value : value;
+}
+
+/* What a pixel of memory becomes. */
+static uint32_t blended(const Gpu_Command_Draw *record, const float source[4], uint32_t was) {
+  const uint32_t format = record->format;
+  const bool has_alpha = format == MAXWELL_COLOR_A8B8G8R8 || format == MAXWELL_COLOR_A8R8G8B8 ||
+                         format == MAXWELL_COLOR_A8BL8GL8RL8 || format == MAXWELL_COLOR_A8RL8GL8BL8;
+  const bool is_srgb = format == MAXWELL_COLOR_A8BL8GL8RL8 || format == MAXWELL_COLOR_A8RL8GL8BL8 ||
+                       format == MAXWELL_COLOR_X8BL8GL8RL8 || format == MAXWELL_COLOR_X8RL8GL8BL8;
+  const bool blue_first = format == MAXWELL_COLOR_A8R8G8B8 || format == MAXWELL_COLOR_X8R8G8B8 ||
+                          format == MAXWELL_COLOR_A8RL8GL8BL8 || format == MAXWELL_COLOR_X8RL8GL8BL8;
+  float old[4];
+  for (uint32_t i = 0; i < 4; i++) {
+    const uint32_t byte = blue_first && i < 3 ? 2 - i : i;
+    old[i] = (float)(was >> 8 * byte & 0xFF) / 255.0f;
+    if (is_srgb && i < 3) old[i] = to_linear(old[i]);
+  }
+  if (!has_alpha) old[3] = 1;
+  uint32_t result = has_alpha ? 0 : was & 0xFF000000;
+  for (uint32_t i = 0; i < (has_alpha ? 4u : 3u); i++) {
+    const Gpu_Draw_Blend_Function *f = i == 3 ? &record->blend.alpha : &record->blend.color;
+    const float a = source[i] * factor_of(f->source, i, source, old, record->blend.constant);
+    const float b = old[i] * factor_of(f->destination, i, source, old, record->blend.constant);
+    float value = 0;
+    switch (f->operation) {
+      case GPU_DRAW_BLEND_ADD: value = a + b; break;
+      case GPU_DRAW_BLEND_SUBTRACT: value = a - b; break;
+      case GPU_DRAW_BLEND_REVERSE_SUBTRACT: value = b - a; break;
+      case GPU_DRAW_BLEND_MINIMUM: value = fminf(source[i], old[i]); break;
+      case GPU_DRAW_BLEND_MAXIMUM: value = fmaxf(source[i], old[i]); break;
+      default: CHECK(false);
+    }
+    value = unit(value);
+    if (is_srgb && i < 3) value = from_linear(value);
+    const uint32_t byte = blue_first && i < 3 ? 2 - i : i;
+    result |= (uint32_t)(value * 255.0f + 0.5f) << 8 * byte;
+  }
+  return result;
+}
+
+static bool is_close(uint32_t a, uint32_t b) {
+  for (uint32_t i = 0; i < 32; i += 8) {
+    const int32_t difference = (int32_t)(a >> i & 0xFF) - (int32_t)(b >> i & 0xFF);
+    if (difference < -1 || difference > 1) return false;
+  }
+  return true;
+}
+
+/* Alone, over pixels of all kinds. */
+static void check_blend(const Draw *draw, const float source[4]) {
+  static uint32_t before[SIZE * SIZE];
+  uint64_t state = 1;
+  for (uint32_t i = 0; i < SIZE * SIZE; i++) {
+    before[i] = (uint32_t)sa_random(&state);
+    if (i % 5 == 0) before[i] |= 0xFF0000FF;
+    if (i % 7 == 0) before[i] &= 0x00FFFF00;
+  }
+  memcpy(at(TARGET), before, sizeof before);
+  CHECK(add(draw));
+  store();
+  const Gpu_Draw_Blend *blend = &draw->record.blend;
+  for (uint32_t i = 0; i < SIZE * SIZE; i++) {
+    const uint32_t expected = blended(&draw->record, source, before[i]);
+    if (is_close(pixel(i % SIZE, i / SIZE), expected)) continue;
+    fprintf(stderr, "format 0x%x, color %u %u %u, alpha %u %u %u: %08x became %08x, not %08x\n",
+            draw->record.format, blend->color.operation, blend->color.source,
+            blend->color.destination, blend->alpha.operation, blend->alpha.source,
+            blend->alpha.destination, before[i], pixel(i % SIZE, i / SIZE), expected);
+    CHECK(false);
+  }
+}
+
+#define IS_COLOR_CONSTANT(f) ((f) == 12 || (f) == 13)
+#define IS_ALPHA_CONSTANT(f) ((f) == 14 || (f) == 15)
+#define FUNCTION(...) ((Gpu_Draw_Blend_Function){__VA_ARGS__})
+#define OVER FUNCTION(GPU_DRAW_BLEND_ADD, GPU_DRAW_FACTOR_SOURCE_ALPHA, \
+                      GPU_DRAW_FACTOR_INVERSE_SOURCE_ALPHA)
+
+static void test_blending(void) {
+  static const uint32_t k_formats[] = {
+      MAXWELL_COLOR_A8R8G8B8,    MAXWELL_COLOR_A8B8G8R8,    MAXWELL_COLOR_X8R8G8B8,
+      MAXWELL_COLOR_X8B8G8R8,    MAXWELL_COLOR_A8RL8GL8BL8, MAXWELL_COLOR_A8BL8GL8RL8,
+      MAXWELL_COLOR_X8RL8GL8BL8, MAXWELL_COLOR_X8BL8GL8RL8,
+  };
+  static const float k_source[4] = {0.9f, 0.3f, 0.05f, 0.6f};
+  static const float k_constant[4] = {0.2f, 0.8f, 0.5f, 0.7f};
+  restart();
+  put_flat_program();
+  Draw draw = blend_draw(0, k_source);
+  Gpu_Draw_Blend *blend = &draw.record.blend;
+  /* Every pair of factors, for color and for alpha. */
+  uint32_t skipped = 0;
+  for (uint32_t i = 0; i < 15 * 15; i++) {
+    const uint32_t source = 1 + i / 15, destination = 1 + i % 15;
+    blend->color = FUNCTION(1 + i % 3, source, destination);
+    blend->alpha = FUNCTION(1 + i / 3 % 3, destination, source);
+    memcpy(blend->constant, k_constant, sizeof k_constant);
+    if ((IS_COLOR_CONSTANT(source) && IS_ALPHA_CONSTANT(destination)) ||
+        (IS_ALPHA_CONSTANT(source) && IS_COLOR_CONSTANT(destination))) {
+      CHECK(!draw_alone(&draw) && shows_nothing());
+      skipped++;
+      continue;
+    }
+    check_blend(&draw, k_source);
+  }
+  CHECK(skipped == 8);
+  /* Each factor and operation on each kind of target. */
+  for (uint32_t f = 0; f < sizeof k_formats / sizeof k_formats[0]; f++) {
+    draw.record.format = k_formats[f];
+    for (uint32_t factor = 1; factor <= 15; factor++) {
+      blend->color = blend->alpha = FUNCTION(1 + factor % 3, 2, factor);
+      check_blend(&draw, k_source);
+      blend->color = FUNCTION(1, factor, 1);
+      check_blend(&draw, k_source);
+    }
+    for (uint32_t operation = 4; operation <= 5; operation++) { /* any factors */
+      blend->color = FUNCTION(operation, 12, 14);
+      blend->alpha = FUNCTION(9 - operation, 1, 1);
+      check_blend(&draw, k_source);
+    }
+  }
+  draw.record.format = MAXWELL_COLOR_A8B8G8R8;
+
+  /* Alpha takes the constant's alpha, by either name. */
+  blend->color = FUNCTION(1, GPU_DRAW_FACTOR_CONSTANT_COLOR, 1);
+  blend->alpha = FUNCTION(1, GPU_DRAW_FACTOR_CONSTANT_ALPHA, GPU_DRAW_FACTOR_INVERSE_CONSTANT_COLOR);
+  check_blend(&draw, k_source);
+
+  /* Constants are cut to [0, 1], and one that is no number is 0. */
+  static const float k_white[4] = {1, 1, 1, 1};
+  draw = blend_draw(0, k_white);
+  blend->color = blend->alpha = FUNCTION(1, GPU_DRAW_FACTOR_CONSTANT_COLOR, 1);
+  memcpy(blend->constant, (const float[]){7, -1, NAN, INFINITY}, 16);
+  CHECK(draw_alone(&draw) && shows_rectangle(0, 0, 64, 64, 0xFF0000FF));
+
+  /* Only the channels that are written. */
+  blend->color = blend->alpha = FUNCTION(1, 2, 1);
+  draw.record.color_mask = GPU_CLEAR_GREEN;
+  CHECK(draw_alone(&draw) && shows_rectangle(0, 0, 64, 64, BACKGROUND | 0xFF00));
+  CHECK(g_gpu.errors == 0);
+}
+
+/* Several blended draws in one pass. */
+static void test_blending_order(void) {
+  restart();
+  put_flat_program();
+  /* Half red, then half green over it: not the same the other way around. */
+  static const float k_red[4] = {1, 0, 0, 0.5f}, k_green[4] = {0, 1, 0, 0.5f};
+  const Draw plain = blend_draw(0x300, (const float[]){0, 0, 0, 1});
+  Draw red = blend_draw(0x100, k_red), green = blend_draw(0x200, k_green);
+  red.record.blend.color = green.record.blend.color = OVER;
+  red.record.blend.alpha = green.record.blend.alpha = OVER;
+  const uint64_t loads = counters().loads;
+  CHECK(add(&plain) && add(&red) && add(&green));
+  store();
+  CHECK(counters().loads == loads + 1 && is_close(pixel(9, 9), 0x9F008040 | 0x00000000));
+  CHECK(add(&plain) && add(&green) && add(&red));
+  store();
+  CHECK(is_close(pixel(9, 9), 0x9F004080));
+
+  /* The constant changes between two draws, and is 0 for one of them. */
+  Draw left = blend_draw(0x400, (const float[]){1, 1, 1, 1});
+  left.record.blend.color = left.record.blend.alpha = FUNCTION(1, GPU_DRAW_FACTOR_CONSTANT_COLOR, 1);
+  memcpy(left.record.blend.constant, (const float[]){1, 0, 1, 0}, 16);
+  Draw middle = left, right = left;
+  left.record.scissor_width = middle.record.scissor_width = right.record.scissor_width = 16;
+  middle.record.scissor_x = 16;
+  right.record.scissor_x = 32;
+  memset(middle.record.blend.constant, 0, 16);
+  right.record.blend.color = FUNCTION(1, GPU_DRAW_FACTOR_CONSTANT_ALPHA, 1);
+  memcpy(right.record.blend.constant, (const float[]){0, 0, 0, 1}, 16);
+  fill(TARGET, BACKGROUND);
+  CHECK(add(&left) && add(&middle) && add(&right));
+  store();
+  CHECK(pixel(0, 0) == 0x00FF00FF && pixel(16, 0) == 0 && pixel(32, 0) == 0xFFFFFFFF &&
+        pixel(48, 0) == BACKGROUND);
+
+  /* Blended where the depth test lets it, on what was drawn before. */
+  Draw near = blend_draw(0x100, k_red);
+  near.record.blend = red.record.blend;
+  near.record.scissor_width = 32;
+  set_depth(&near, DEPTH, GPU_DRAW_COMPARE_LESS, true);
+  Draw equal = near;
+  equal.record.scissor_width = SIZE;
+  fill(TARGET, 0xFF000000);
+  fill_depth(DEPTH, 1.0f);
+  CHECK(add(&near) && add(&equal)); /* on the left the second is not less */
+  store();
+  CHECK(is_close(pixel(0, 0), pixel(63, 63)) && is_close(pixel(0, 0), 0xBF000080));
+  CHECK(depth_at(DEPTH, 0, 0) == 0.5f && depth_at(DEPTH, 63, 63) == 0.5f);
+
+  /* A program without color that writes depth: there is nothing to blend. */
+  Assembled program;
+  sa_begin_fragment(&program);
+  sa_header_bits(&program, 576, 4, 0);
+  sa_op(&program, SA_EXIT);
+  put_program(FRAGMENT_PROGRAM, &program);
+  fill_depth(DEPTH, 1.0f);
+  CHECK(draw_alone(&near) && shows_nothing() && depth_at(DEPTH, 0, 0) == 0.5f);
+}
+
 static void put_indices(uint32_t size, const uint32_t *values, uint32_t count) {
   for (uint32_t i = 0; i < count; i++) memcpy(at(INDICES) + i * size, &values[i], size);
 }
@@ -1242,6 +1494,15 @@ static void test_skips(void) {
   DEPTH_SKIPS(r->depth_clip = GPU_DRAW_CLIP_MINUS_ONE_TO_ONE);
   for (uint32_t i = 0; i < SIZE * SIZE; i++) CHECK(depth_at(DEPTH, i % SIZE, i / SIZE) == 0.75f);
 #undef DEPTH_SKIPS
+#define BLEND_SKIPS(...) SKIPS(r->blend.color = r->blend.alpha = OVER; __VA_ARGS__)
+  BLEND_SKIPS(r->blend.color.operation = 6);
+  BLEND_SKIPS(r->blend.color.operation = 0);
+  BLEND_SKIPS(r->blend.alpha.operation = 0);
+  BLEND_SKIPS(r->blend.color.source = 0);
+  BLEND_SKIPS(r->blend.color.destination = 16);
+  BLEND_SKIPS(r->blend.alpha.source = 16);
+  BLEND_SKIPS(r->blend.alpha.destination = 0);
+#undef BLEND_SKIPS
   SKIPS(r->height = 8193);
   SKIPS(r->format = MAXWELL_COLOR_R5G6B5);
   SKIPS(r->count = 0);
@@ -1755,6 +2016,8 @@ int main(void) {
   test_depth_memory();
   test_depth_passes();
   test_formats_and_mask();
+  test_blending();
+  test_blending_order();
   test_indices();
   test_topologies();
   test_attribute_formats();
