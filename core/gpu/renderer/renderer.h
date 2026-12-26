@@ -8,8 +8,12 @@
  *            memory, in the range layout.h reserves for it (web_module.h)
  *   native   a static library that voland-cli links next to the core
  *
- * So far it draws the newest frame from the framebuffer slots. It does not
- * take the GPU command ring yet, and draws no guest geometry.
+ * What it does so far:
+ *   - carries out the GPU command ring's records (executor.h), on web. On
+ *     native the core still does that itself, right after decoding, so runs
+ *     stay deterministic; then `drains_ring` is false;
+ *   - draws the newest frame from the framebuffer slots.
+ * It draws no guest geometry yet.
  *
  * Every call belongs to the thread that owns the device. None waits, for the
  * GPU or for the core. The caller makes the device, because making one is
@@ -30,6 +34,7 @@ typedef struct Renderer Renderer;
 typedef struct Renderer_Config {
   WGPUDevice device;               /* the renderer takes its own reference */
   WGPUTextureFormat target_format; /* of the views renderer_draw_frame gets */
+  bool drains_ring;                /* whether this is the ring's consumer */
 } Renderer_Config;
 
 /* A layout must be live (layout_create, or layout_adopt in the web module).
@@ -39,6 +44,17 @@ typedef struct Renderer_Config {
  * the owner listens for uncaptured errors. *out is NULL after a failure. */
 Error renderer_create(const Renderer_Config *config, Renderer **out);
 void renderer_destroy(Renderer *renderer); /* NULL is a no-op */
+
+/* Records carried out per call of renderer_drain, so the worker gets back to
+ * its event loop. */
+#define RENDERER_DRAIN_RECORDS 1024u
+
+/* Carries out up to RENDERER_DRAIN_RECORDS records. True if some are left: the
+ * limit was reached, or the completion ring is full. Call again after a turn
+ * of the event loop. If false, wait for the ring's write index to change from
+ * what it was BEFORE this call. Always false without `drains_ring`. Works on
+ * after the device is lost: these records only touch memory. */
+bool renderer_drain(Renderer *renderer);
 
 typedef struct Renderer_Frame {
   uint32_t width, height;

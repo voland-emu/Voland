@@ -14,12 +14,19 @@
 
 #include "emulator.h"
 #include "gpu/completion.h"
+#include "gpu/decoder.h"
+#include "gpu/executor.h"
 #include "hle/kernel/svc_sync.h"
 #include "ipc_fixtures.h"
 #include "libnx_client.h"
 #include "loader_fixtures.h"
 
+#include <stdatomic.h>
 #include <string.h>
+#if !defined(_WIN32)
+#include <pthread.h>
+#include <sched.h>
+#endif
 
 #define SVC_SET_HEAP_SIZE 0x01u
 #define SVC_CREATE_THREAD 0x08u
@@ -1873,6 +1880,162 @@ static void test_idle_program(void) {
   emu.deterministic_time = false;
 }
 
+/* ------------------------------------------------------------------ */
+/* Another thread as the command ring's consumer.                       */
+/* ------------------------------------------------------------------ */
+
+static void use_external_gpu(bool external) {
+  emulator_unload_program(&emu);
+  CHECK_OK(emulator_set_external_gpu(&emu, external));
+}
+
+static void test_external_consumer(void) {
+  use_external_gpu(true);
+  restart();
+  CHECK_CODE(emulator_set_external_gpu(&emu, false), RESULT_INVALID_ARGUMENT); /* loaded */
+  CHECK(emu.nvdrv->ring_consumer_is_external);
+  CHECK_CODE(emulator_set_external_gpu(NULL, true), RESULT_INVALID_ARGUMENT);
+  const Pushbuffer p = create_pushbuffer();
+  const uint32_t zero = 0;
+  write_guest(MEMORY_GVA + 0x8000, &zero, 4);
+
+  /* The core leaves the ring alone; the fence waits for the other side. */
+  put_release(&p, 0, 0x8000, 0x1234);
+  Fence fence = {0, 1};
+  CHECK(kickoff_segment(&p.c, segment(&p, 0, 5), SUBMIT_COUNT, &fence) == NV_OK);
+  CHECK(emulator_is_gpu_idle(&emu)); /* nothing decoded yet */
+  for (int i = 0; i < 3; i++) round_();
+  CHECK(!emulator_is_gpu_idle(&emu));
+  CHECK(guest_u32(MEMORY_GVA + 0x8000) == 0);
+  CHECK(syncpoint(p.c.ctrl, SYNCPT_READ, p.c.syncpoint) == 0);
+  CHECK(gpu_executor_run(1) == 1 && !emulator_is_gpu_idle(&emu));
+  CHECK(guest_u32(MEMORY_GVA + 0x8000) == 0x1234);
+  CHECK(gpu_executor_run(UINT32_MAX) == 1);
+  CHECK(syncpoint(p.c.ctrl, SYNCPT_READ, p.c.syncpoint) == 0);
+  round_();
+  CHECK(syncpoint(p.c.ctrl, SYNCPT_READ, p.c.syncpoint) == 1);
+
+  /* A busy GPU keeps the program where it is. */
+  put_release(&p, 0, 0x8000, 0x2345);
+  fence = (Fence){0, 1};
+  CHECK(kickoff_segment(&p.c, segment(&p, 0, 5), SUBMIT_COUNT, &fence) == NV_OK);
+  round_();
+  emulator_unload_program(&emu);
+  CHECK(emu.program_loaded);
+  const Byte_Source none = {0};
+  CHECK_CODE(emulator_load_nro(&emu, &none, 0), RESULT_INVALID_ARGUMENT);
+  CHECK_CODE(emulator_load_program(&emu, &none, 0), RESULT_INVALID_ARGUMENT);
+  CHECK(gpu_executor_run(UINT32_MAX) == 2);
+  CHECK(guest_u32(MEMORY_GVA + 0x8000) == 0x2345);
+
+  /* A full completion ring: asking whether it is idle lets it go on. */
+  while (completion_push((Completion_Record){.syncpoint_id = 50, .value = 1})) {
+  }
+  fence = (Fence){0, 1};
+  CHECK(kickoff_segment(&p.c, segment(&p, 0, 5), SUBMIT_COUNT, &fence) == NV_OK);
+  /* As if decoded while the ring was full: nvdrv_update would empty it. */
+  uint32_t steps = GPU_DECODER_STEPS_PER_UPDATE;
+  CHECK(gpu_decoder_update(&emu.nvdrv->gpu, 0, &steps));
+  CHECK(gpu_executor_run(UINT32_MAX) == 1 && gpu_executor_run(UINT32_MAX) == 0);
+  CHECK(!emulator_is_gpu_idle(&emu));
+  CHECK(gpu_executor_run(UINT32_MAX) == 1 && emulator_is_gpu_idle(&emu));
+  CHECK(syncpoint(p.c.ctrl, SYNCPT_READ, p.c.syncpoint) == 3);
+
+  /* The next program: still external, and the ring's indices go on, since the
+   * consumer has its own idea of them. */
+  emulator_unload_program(&emu);
+  CHECK(!emu.program_loaded && emu.nvdrv->ring_consumer_is_external);
+  const _Atomic uint32_t *indices = (const void *)(uintptr_t)layout_get()->gpu_ring_base;
+  CHECK(atomic_load(&indices[0]) != 0 && atomic_load(&indices[0]) == atomic_load(&indices[1]));
+  use_external_gpu(false);
+}
+
+#if !defined(_WIN32)
+static atomic_bool g_stop_consumer;
+
+static void *consumer(void *unused) {
+  (void)unused;
+  while (!atomic_load(&g_stop_consumer)) {
+    if (gpu_executor_run(3) == 0) sched_yield();
+  }
+  return NULL;
+}
+
+/* A fence is reached a moment before the ring is empty. */
+static void wait_for_gpu(void) {
+  while (!emulator_is_gpu_idle(&emu)) sched_yield();
+}
+#endif
+
+#define STRESS_FRAMES 200u
+#define STRESS_WORDS 64u
+
+/* Many small submissions; each is checked once its fence is reached. The
+ * object's bytes at the end go to `out`. */
+static void run_submissions(uint8_t out[0x1000]) {
+  restart();
+  const Pushbuffer p = create_pushbuffer();
+  static const uint8_t k_zero[0x1000];
+  write_guest(MEMORY_GVA + 0x8000, k_zero, sizeof k_zero);
+  for (uint32_t i = 1; i <= STRESS_FRAMES; i++) {
+    const uint32_t target = 0x8000 + i % STRESS_WORDS * 16;
+    put_release(&p, 0, target, i);
+    put_release(&p, 20, 0x8000 + STRESS_WORDS * 16, i * 3);
+    Fence fence = {0, 1};
+    CHECK(kickoff_segment(&p.c, segment(&p, 0, 10), SUBMIT_COUNT, &fence) == NV_OK);
+    CHECK(fence.value == i);
+    /* What a round does for nvdrv, without a millisecond of guest code. */
+    while (syncpoint(p.c.ctrl, SYNCPT_READ, p.c.syncpoint) != i) nvdrv_update(emu.nvdrv, 0);
+    CHECK(guest_u32(MEMORY_GVA + target) == i);
+    CHECK(guest_u32(MEMORY_GVA + 0x8000 + STRESS_WORDS * 16) == i * 3);
+  }
+  read_guest(MEMORY_GVA + 0x8000, out, 0x1000);
+}
+
+static void test_one_round(void) {
+  /* Done by the core, one round takes a submission from start to end. */
+  restart();
+  const Pushbuffer p = create_pushbuffer();
+  for (uint32_t i = 0; i < 5; i++) put_release(&p, 20 * i, 0x8000 + 16 * i, 70 + i);
+  Fence fence = {0, 1};
+  CHECK(kickoff_segment(&p.c, segment(&p, 0, 25), SUBMIT_COUNT, &fence) == NV_OK);
+  nvdrv_update(emu.nvdrv, 0);
+  CHECK(guest_u32(MEMORY_GVA + 0x8040) == 74);
+  CHECK(syncpoint(p.c.ctrl, SYNCPT_READ, p.c.syncpoint) == 1);
+}
+
+static void test_consumer_thread(void) {
+#if !defined(_WIN32)
+  static uint8_t inline_result[0x1000], thread_result[0x1000];
+  run_submissions(inline_result);
+
+  use_external_gpu(true);
+  atomic_store(&g_stop_consumer, false);
+  pthread_t thread;
+  CHECK(pthread_create(&thread, NULL, consumer, NULL) == 0);
+  run_submissions(thread_result);
+  CHECK(memcmp(inline_result, thread_result, sizeof inline_result) == 0);
+
+  /* Programs come and go, each as soon as the GPU is done with the last. */
+  for (uint32_t i = 0; i < 20; i++) {
+    wait_for_gpu();
+    restart();
+    const Pushbuffer p = create_pushbuffer();
+    put_release(&p, 0, 0x8000, i);
+    for (uint32_t k = 0; k < 50; k++) {
+      Fence fence = {0, 1};
+      CHECK(kickoff_segment(&p.c, segment(&p, 0, 5), SUBMIT_COUNT, &fence) == NV_OK);
+    }
+    nvdrv_update(emu.nvdrv, 0);
+    wait_for_gpu();
+    CHECK(guest_u32(MEMORY_GVA + 0x8000) == i);
+  }
+  atomic_store(&g_stop_consumer, true);
+  CHECK(pthread_join(thread, NULL) == 0);
+  use_external_gpu(false);
+#endif
+}
+
 static void test_unload(void) {
   restart();
   const Channel c = create_channel();
@@ -1930,6 +2093,9 @@ int main(void) {
   test_video_idle_and_unload();
   test_two_threads();
   test_idle_program();
+  test_external_consumer();
+  test_one_round();
+  test_consumer_thread();
   test_unload();
   emulator_destroy(&emu);
   printf("[" CHECK_NAME "] ok\n");

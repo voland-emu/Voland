@@ -139,17 +139,22 @@ static inline void fp_ioctl(FP_Builder *b, uint32_t file, uint32_t request, cons
                            .out_count = 1, .in = {buffer}, .out = {buffer}});
 }
 
-/* A transaction with binder 1. */
-static inline void fp_transact(FP_Builder *b, uint32_t code, Test_Parcel *parcel) {
+/* A transaction with binder 1, its parcel at `offset`. */
+static inline void fp_transact_at(FP_Builder *b, uint32_t offset, uint32_t code,
+                                  Test_Parcel *parcel) {
   seal_parcel(parcel);
-  const uint32_t offset = FP_PARCELS + PARCEL_BYTES * b->parcels++;
-  CHECK(offset + PARCEL_BYTES <= FP_PATH);
   memcpy(b->data + offset, parcel->bytes, PARCEL_BYTES);
   const uint32_t words[3] = {1, code, 0};
   (void)fp_send(b, FP_BINDER, FP_DISCARD,
                 &(Message){.command = 3, .data = words, .data_size = 12, .in_count = 1,
                            .out_count = 1, .in = {{FP_DATA_GVA + offset, PARCEL_BYTES}},
                            .out = {{FP_DATA_GVA + FP_REPLY, PARCEL_BYTES}}});
+}
+
+static inline void fp_transact(FP_Builder *b, uint32_t code, Test_Parcel *parcel) {
+  const uint32_t offset = FP_PARCELS + PARCEL_BYTES * b->parcels++;
+  CHECK(offset + PARCEL_BYTES <= FP_PATH);
+  fp_transact_at(b, offset, code, parcel);
 }
 
 /* The n-th call opens file n. */
@@ -252,15 +257,14 @@ static inline void fp_begin(FP_Builder *b) {
   memcpy(b->data + FP_PORT_NAME, "sm:", 4);
 }
 
-/* The NRO. Free it with fixture_buffer_free. */
-static inline void fp_finish(FP_Builder *b, const void *romfs, size_t romfs_size,
-                             Fixture_Buffer *out) {
+static inline void fp_finish_with_code(FP_Builder *b, const uint32_t *code, size_t code_size,
+                                       const void *romfs, size_t romfs_size, Fixture_Buffer *out) {
   static const uint8_t k_padding[FP_RODATA_BYTES];
   memcpy(b->data + FP_STEP_COUNT, &b->steps, 4);
   Fixture_NRO_Params params;
   memset(&params, 0, sizeof params);
-  params.text = k_frame_program_code;
-  params.text_size = sizeof k_frame_program_code;
+  params.text = code;
+  params.text_size = code_size;
   params.rodata = k_padding;
   params.rodata_size = sizeof k_padding;
   params.data = b->data;
@@ -269,6 +273,12 @@ static inline void fp_finish(FP_Builder *b, const void *romfs, size_t romfs_size
   params.romfs = romfs;
   params.romfs_size = romfs_size;
   fixture_build_nro(&params, out);
+}
+
+/* The NRO. Free it with fixture_buffer_free. */
+static inline void fp_finish(FP_Builder *b, const void *romfs, size_t romfs_size,
+                             Fixture_Buffer *out) {
+  fp_finish_with_code(b, k_frame_program_code, sizeof k_frame_program_code, romfs, romfs_size, out);
 }
 
 static inline void build_frame_program(Fixture_Buffer *out) {

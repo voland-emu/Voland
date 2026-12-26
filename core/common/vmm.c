@@ -197,6 +197,18 @@ Error vmm_physical_to_host(VMM_Context *ctx, uint64_t guest_pa, uint64_t size,
   return OK;
 }
 
+Error vmm_layout_physical_to_host(uint64_t guest_pa, uint64_t size, uint8_t **host_ptr) {
+  const Memory_Layout *layout = layout_get();
+  if (!layout || !host_ptr || size == 0) {
+    return ERR(RESULT_INVALID_ARGUMENT, "vmm_layout_physical_to_host: no layout or empty argument");
+  }
+  if (guest_pa >= layout->guest_ram_size || size > layout->guest_ram_size - guest_pa) {
+    return ERR(RESULT_INVALID_ARGUMENT, "vmm_layout_physical_to_host: range outside guest RAM");
+  }
+  *host_ptr = (uint8_t *)(uintptr_t)(layout->guest_ram_base + guest_pa);
+  return OK;
+}
+
 void vmm_borrow_scope_begin(VMM_Context *ctx) {
 #ifdef VMM_DEBUG_BORROWS
   SWITCH_ASSERT_ALWAYS(ctx != NULL, "vmm_borrow_scope_begin: ctx is NULL");

@@ -18,17 +18,24 @@ static const Nv_Device *const k_devices[] = {
 static const char k_service_names[][SM_SERVICE_NAME_BYTES] = {"nvdrv", "nvdrv:a", "nvdrv:s",
                                                               "nvdrv:t"};
 
-void nvdrv_init(Nvdrv_Context *nvdrv, HLE_Context *hle) {
+static void init_state(Nvdrv_Context *nvdrv, HLE_Context *hle) {
   memset(nvdrv, 0, sizeof(*nvdrv));
   nvdrv->hle = hle;
   syncpoint_table_init(&nvdrv->syncpoints);
   nvmap_table_init(&nvdrv->nvmap);
   gpu_decoder_init(&nvdrv->gpu, hle->vmm, &nvdrv->syncpoints);
+}
+
+void nvdrv_init(Nvdrv_Context *nvdrv, HLE_Context *hle) {
+  init_state(nvdrv, hle);
   gpu_ring_reset();
 }
 
 void nvdrv_reset(Nvdrv_Context *nvdrv) {
-  nvdrv_init(nvdrv, nvdrv->hle);
+  const bool external = nvdrv->ring_consumer_is_external;
+  init_state(nvdrv, nvdrv->hle);
+  nvdrv->ring_consumer_is_external = external;
+  if (!external) gpu_ring_reset();
   Completion_Record stale;
   while (completion_pop(&stale)) {
   }
@@ -68,9 +75,20 @@ void nvdrv_update(Nvdrv_Context *nvdrv, uint64_t now) {
    * syncpoint, the decoder and the executor for room in a ring. */
   while (moved) {
     moved = gpu_decoder_update(&nvdrv->gpu, gpu_time, &steps);
-    moved |= gpu_executor_run(nvdrv->hle->vmm);
+    if (!nvdrv->ring_consumer_is_external) moved |= gpu_executor_run(UINT32_MAX) > 0;
     moved |= drain_completions(nvdrv);
   }
+}
+
+void nvdrv_set_external_ring_consumer(Nvdrv_Context *nvdrv, bool external) {
+  nvdrv->ring_consumer_is_external = external;
+}
+
+bool nvdrv_is_gpu_idle(Nvdrv_Context *nvdrv) {
+  if (!nvdrv->ring_consumer_is_external) return true;
+  const bool idle = gpu_ring_is_empty();
+  (void)drain_completions(nvdrv);
+  return idle;
 }
 
 uint64_t nvdrv_next_deadline(const Nvdrv_Context *nvdrv, uint64_t now) {

@@ -3,19 +3,23 @@
  * transferred OffscreenCanvas plus the shared memory + layout handshake,
  * acquires a WebGPU device, and loads the renderer: a second C module in the
  * core's memory (bindings/renderer.ts), which shows the frames the core
- * publishes into the framebuffer slots. src/presenter.ts is the loop. The GPU
- * command ring drain and shader translation arrive in Phase 4 (§13).
+ * publishes into the framebuffer slots (src/presenter.ts is the loop) and,
+ * once the core has handed it over, carries out the GPU command ring
+ * (src/gpu-drain.ts). Draws and shader translation are still to come (§13).
  */
 
 import { ResultCode } from "@bindings/core";
 import { FRAMEBUFFER_CONSUME_WORD, FRAMEBUFFER_PUBLISH_WORD, framebufferWords } from "@bindings/framebuffer";
+import { GPU_RING_READ_WORD, GPU_RING_WRITE_WORD, gpuRingWords } from "@bindings/gpu-ring";
 import { CONTROL_WAKE_WORD, controlRegionView, type MemoryLayout } from "@bindings/layout";
 import type { GPUToMainMessage, MainToGPUMessage } from "@bindings/protocol";
 import {
   frameSize, loadRendererModule, RENDERER_MODULE_URL, textureFormatNumber, type SwitchRendererExports,
 } from "@bindings/renderer";
+import { startDrain } from "@/gpu-drain";
 import { startPresenter, type Presenter } from "@/presenter";
 import { waitForChange } from "@/wait-async";
+import { yieldToEvents } from "@/yield";
 
 const self: DedicatedWorkerGlobalScope =
   globalThis as unknown as DedicatedWorkerGlobalScope;
@@ -28,6 +32,32 @@ function log(level: "debug" | "info" | "warn" | "error", message: string): void 
 function postError(message: string): void {
   const msg: GPUToMainMessage = { type: "error", message };
   self.postMessage(msg);
+}
+
+/** Wakes the CPU worker if it is idle (§6). */
+function wakeCore(control: Int32Array): void {
+  Atomics.add(control, CONTROL_WAKE_WORD, 1);
+  Atomics.notify(control, CONTROL_WAKE_WORD);
+}
+
+/** Set once the renderer runs; the "drain" message calls it. */
+let startDraining: (() => void) | null = null;
+
+/** Carries out GPU commands from now on. It goes on when the device is lost:
+ * so far they only touch memory, and the program waits for them. */
+function drainRing(renderer: SwitchRendererExports, memory: WebAssembly.Memory, layout: MemoryLayout): void {
+  const ring = gpuRingWords(memory, layout);
+  const control = controlRegionView(memory, layout);
+  startDrain({
+    readWrite: () => Atomics.load(ring, GPU_RING_WRITE_WORD),
+    readRead: () => Atomics.load(ring, GPU_RING_READ_WORD),
+    drain: () => renderer._renderer_drain_ffi() !== 0,
+    wakeCore: () => wakeCore(control),
+    waitForWrite: (observed, timeoutMs) => waitForChange(ring, GPU_RING_WRITE_WORD, observed, timeoutMs),
+    yieldToEvents,
+  }).done.catch((e: unknown) => {
+    postError(`GPU commands stopped: ${e instanceof Error ? e.message : String(e)}`);
+  });
 }
 
 /** Shows published frames until stopped (§6). */
@@ -60,8 +90,7 @@ function present(
     readConsume: () => Atomics.load(words, FRAMEBUFFER_CONSUME_WORD),
     present: () => {
       draw();
-      Atomics.add(control, CONTROL_WAKE_WORD, 1);
-      Atomics.notify(control, CONTROL_WAKE_WORD);
+      wakeCore(control);
     },
     waitForPublish: (observed) => waitForChange(words, FRAMEBUFFER_PUBLISH_WORD, observed, undefined),
     nextRefresh: () => new Promise((resolve) => { self.requestAnimationFrame(() => resolve()); }),
@@ -121,7 +150,7 @@ async function init(
     return;
   }
   const created = renderer._renderer_create_ffi(
-    layoutPtr, renderer.WebGPU.importJsDevice(device), textureFormatNumber(format),
+    layoutPtr, renderer.WebGPU.importJsDevice(device), textureFormatNumber(format), 1,
   );
   if (created !== ResultCode.Ok) {
     postError(`the renderer did not start: result ${created}`);
@@ -129,6 +158,7 @@ async function init(
   }
 
   log("info", `WebGPU ready, format=${format}, renderer heap left=${renderer._renderer_heap_left_ffi()} bytes`);
+  startDraining = () => drainRing(renderer, memory, layout);
   const ready: GPUToMainMessage = {
     type: "ready",
     adapterName: ((adapter as unknown as { info?: { vendor?: string } }).info?.vendor) ?? null,
@@ -150,5 +180,10 @@ self.addEventListener("message", (event: MessageEvent<MainToGPUMessage>) => {
     init(canvas, memory, layout, layoutPtr).catch((e: unknown) => {
       postError(`init threw: ${e instanceof Error ? e.message : String(e)}`);
     });
+    return;
+  }
+  if (event.data.type === "drain") {
+    startDraining?.();
+    startDraining = null;
   }
 });

@@ -21,13 +21,19 @@ type Rgb = readonly [number, number, number];
 const SLEEP_SHORT = Buffer.from([0xa0, 0xbe, 0xa0, 0xf2]);
 const SLEEP_LONG = Buffer.from([0xa0, 0xbe, 0xc0, 0xf2]);
 
-/** The NRO in tests/gpu_program.txt, which tests/gpu_program.h explains, sleeping at its end. */
-function gpuProgram(): Buffer {
-  const text = readFileSync(fileURLToPath(new URL("../../../tests/gpu_program.txt", import.meta.url)), "utf8");
+/** An NRO that tests/gpu_program_test.c has written as text. */
+function readProgram(name: string): Buffer {
+  const text = readFileSync(fileURLToPath(new URL(`../../../tests/${name}`, import.meta.url)), "utf8");
   const [size, ...lines] = text.trimEnd().split(/\r?\n/).map((line) => line.split(" "));
-  if (size?.[0] !== "size") throw new Error("tests/gpu_program.txt: no size");
+  if (size?.[0] !== "size") throw new Error(`tests/${name}: no size`);
   const nro = Buffer.alloc(Number(size[1]));
   for (const [offset = "", hex = ""] of lines) nro.write(hex, Number.parseInt(offset, 16), "hex");
+  return nro;
+}
+
+/** tests/gpu_program.h's program, sleeping at its end. */
+function gpuProgram(): Buffer {
+  const nro = readProgram("gpu_program.txt");
   const sleep = nro.indexOf(SLEEP_SHORT);
   if (sleep < 0) throw new Error("tests/frame_program.h: the end of the code has changed");
   SLEEP_LONG.copy(nro, sleep);
@@ -44,6 +50,9 @@ const PIXELS: ReadonlyArray<{ readonly at: readonly [number, number]; readonly c
   { at: [60, 28], colour: [51, 102, 153] },
   { at: [48, 16], colour: [255, 128, 0] },
 ];
+
+/* gpu_loop_program_color. */
+const LOOP_COLOUR: Rgb = [0, 255, 102];
 
 /** The picture's colours at those pixels, from a real screenshot. */
 async function samplePicture(page: Page): Promise<Rgb[]> {
@@ -65,28 +74,80 @@ async function samplePicture(page: Page): Promise<Rgb[]> {
   }, { bytes: [...png], at: PIXELS.map(({ at }) => at), width: PICTURE_WIDTH, height: PICTURE_HEIGHT });
 }
 
-/*
- * §13 in the browser: a guest program submits pushbuffers, the core decodes
- * them and carries them out, and the frame reaches the canvas.
- */
-test("a frame that a program drew with the GPU reaches the screen", async ({ page, browserName }) => {
+/** Boots the page. Skips the test where the engine has no WebGPU, there is
+ * nothing to run, or `needsAdapter` and the machine has none. */
+async function boot(page: Page, browserName: string, needsAdapter: boolean): Promise<void> {
   await page.goto("/");
   await page.waitForFunction(() => crossOriginIsolated, undefined, { timeout: 15_000 });
   const hasWebGPU = await page.evaluate(() => "gpu" in navigator);
   test.skip(!hasWebGPU, "this engine build exposes no navigator.gpu; boot stops at the WebGPU gate (§16)");
-  const hasAdapter = await page.evaluate(async () => (await navigator.gpu.requestAdapter()) !== null);
-  // As in framebuffer.spec.ts: CI gives Chromium a software adapter.
-  if (process.env.CI && browserName === "chromium") expect(hasAdapter).toBe(true);
-  test.skip(!hasAdapter, "this machine offers the engine no WebGPU adapter; nothing can be drawn");
+  if (needsAdapter) {
+    const hasAdapter = await page.evaluate(async () => (await navigator.gpu.requestAdapter()) !== null);
+    // As in framebuffer.spec.ts: CI gives Chromium a software adapter.
+    if (process.env.CI && browserName === "chromium") expect(hasAdapter).toBe(true);
+    test.skip(!hasAdapter, "this machine offers the engine no WebGPU adapter; nothing can be drawn");
+  }
   const wasmResponse = await page.request.get("/core/switch_core.wasm");
   const coreServed = wasmResponse.ok() && (await wasmResponse.body()).subarray(0, 4).equals(WASM_MAGIC);
   test.skip(!coreServed, "the compiled core is not served; there is nothing to run");
-
-  const input = page.getByTestId("load-input");
-  await input.waitFor({ state: "attached", timeout: 30_000 });
+  await page.getByTestId("load-input").waitFor({ state: "attached", timeout: 30_000 });
   await page.waitForFunction(() => window.__VOLAND_E2E__?.guestVtMs !== undefined, undefined, { timeout: 15_000 });
-  await input.setInputFiles({ name: "gpu.nro", mimeType: "application/octet-stream", buffer: gpuProgram() });
-  await expect.poll(() => page.evaluate(() => window.__VOLAND_E2E__?.frameCounters?.()), { timeout: 15_000 })
-    .toEqual({ published: 1, consumed: 1 });
+}
+
+async function load(page: Page, name: string, buffer: Buffer): Promise<void> {
+  await page.getByTestId("load-input").setInputFiles({ name, mimeType: "application/octet-stream", buffer });
+}
+
+const frameCounters = (page: Page): Promise<{ published: number; consumed: number } | undefined> =>
+  page.evaluate(() => window.__VOLAND_E2E__?.frameCounters?.());
+const gpuCommands = (page: Page): Promise<string | undefined> =>
+  page.evaluate(() => window.__VOLAND_E2E__?.gpuCommands);
+
+/*
+ * §13 in the browser: a guest program submits pushbuffers, the core decodes
+ * them, the renderer carries them out in the GPU worker, and the frame, which
+ * waits for the program's fence, reaches the canvas.
+ */
+test("a frame that a program drew with the GPU reaches the screen", async ({ page, browserName }) => {
+  await boot(page, browserName, true);
+  await expect.poll(() => gpuCommands(page)).toBe("renderer");
+  await load(page, "gpu.nro", gpuProgram());
+  await expect.poll(() => frameCounters(page), { timeout: 15_000 }).toEqual({ published: 1, consumed: 1 });
   await expect.poll(() => samplePicture(page), { timeout: 10_000 }).toEqual(PIXELS.map(({ colour }) => colour));
+});
+
+/*
+ * Without a renderer the core carries the commands out itself: the frame is
+ * published, which its fence allows only once they are done. Nobody shows it.
+ */
+test.describe("no renderer", () => {
+  test.use({ serviceWorkers: "block" }); // it would answer before route() is asked
+
+  test("without a renderer the core does the GPU's work", async ({ page, browserName }) => {
+    await page.context().route("**/core/switch_renderer.js*", (route) => route.abort());
+    await boot(page, browserName, false);
+    await load(page, "gpu.nro", gpuProgram());
+    await expect.poll(() => frameCounters(page), { timeout: 15_000 }).toEqual({ published: 1, consumed: 0 });
+    expect(await gpuCommands(page)).toBeUndefined();
+  });
+});
+
+/*
+ * A program that never stops submitting, replaced while it does: each load
+ * waits for the renderer, and the last program finds the GPU as the first did.
+ */
+test("a program can be replaced while the GPU works for it", async ({ page, browserName }) => {
+  await boot(page, browserName, true);
+  await expect.poll(() => gpuCommands(page)).toBe("renderer");
+  for (let round = 0; round < 3; round += 1) {
+    const before = (await frameCounters(page))?.published ?? 0;
+    await load(page, `loop-${round}.nro`, readProgram("gpu_loop_program.txt"));
+    await expect.poll(async () => (await frameCounters(page))?.published ?? 0, { timeout: 15_000 })
+      .toBeGreaterThan(before + 5);
+  }
+  await expect.poll(() => samplePicture(page), { timeout: 10_000 }).toEqual(PIXELS.map(() => LOOP_COLOUR));
+  await load(page, "gpu.nro", gpuProgram());
+  await expect.poll(() => samplePicture(page), { timeout: 15_000 }).toEqual(PIXELS.map(({ colour }) => colour));
+  // Only the page's own "halt" or the program's end may set this.
+  expect(await page.evaluate(() => window.__VOLAND_E2E__?.driverEnd)).toBeUndefined();
 });

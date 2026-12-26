@@ -16,7 +16,7 @@ import { CONTROL_VT_MS_WORD, controlRegionView, type MemoryLayout } from "@bindi
 import { FRAMEBUFFER_CONSUME_WORD, FRAMEBUFFER_PUBLISH_WORD, framebufferWords } from "@bindings/framebuffer";
 import { detectCapabilities, type PlatformCapabilities } from "./capabilities";
 import { STOP_REASON_NAMES, StopReason } from "./driver";
-import { publishBootMilestone, publishDriverEnd, publishDriverHooks, publishFrameHooks, publishLayoutMilestone } from "./e2e-hooks";
+import { publishBootMilestone, publishDriverEnd, publishDriverHooks, publishFrameHooks, publishGpuCommands, publishLayoutMilestone } from "./e2e-hooks";
 import { startInputCapture, type InputCapture } from "./input-capture";
 import { RESULT_OK, type LoadResult } from "./load-error";
 import { appendLogLine, setStatus } from "./log";
@@ -212,6 +212,10 @@ async function boot(): Promise<BootResult | null> {
         input?.setRunning(msg.code === RESULT_OK);
         if (msg.code === RESULT_OK && hasPresented) setGameVisible(true);
         pendingLoads.shift()?.({ code: msg.code, message: msg.message });
+      } else if (msg.type === "gpu-handed-over") {
+        gpuWorker.postMessage({ type: "drain" } satisfies MainToGPUMessage);
+        appendLogLine("info", "GPU commands run in the gpu worker");
+        publishGpuCommands("renderer");
       } else if (msg.type === "halted") {
         appendLogLine("warn", "cpu halted");
         input?.setRunning(false);
@@ -235,6 +239,7 @@ async function boot(): Promise<BootResult | null> {
         appendLogLine("info", `gpu adapter: ${adapterLabel}`);
         gpuSlot = "ready";
         updateStatus();
+        cpuWorker.postMessage({ type: "gpu-ready" } satisfies MainToCPUMessage);
         resolve();
       } else if (msg.type === "presenting") {
         hasPresented = true;

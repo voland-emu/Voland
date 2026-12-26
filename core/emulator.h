@@ -124,7 +124,8 @@ void emulator_destroy(Emulator *emulator);
  * readable until emulator_unload_program(), or until this fails: fsp-srv
  * reads the RomFS from it while the program runs. One program per
  * Emulator: a second call fails with RESULT_INVALID_ARGUMENT until
- * emulator_unload_program(). */
+ * emulator_unload_program().
+ * Also RESULT_INVALID_ARGUMENT while emulator_is_gpu_idle() is false. */
 Error emulator_load_program(Emulator *emulator, const Byte_Source *nca, uint64_t aslr_seed);
 
 /* Loads a homebrew NRO (§12; nro.h): maps its single image, arms the main
@@ -154,8 +155,23 @@ Scheduler_Slice emulator_run_slice(Emulator *emulator, uint32_t slice_ms, uint64
 void emulator_pause(Emulator *emulator);
 void emulator_resume(Emulator *emulator);
 
+/* Who carries out the guest's GPU commands (gpu/command_stream.h): the core
+ * itself, inside emulator_run_slice (false, the default), or a renderer on
+ * another thread (true). RESULT_INVALID_ARGUMENT, with nothing changed, while
+ * a program is loaded. */
+Error emulator_set_external_gpu(Emulator *emulator, bool external);
+
+/* With an external GPU, false while it still has commands of this program.
+ * They write guest memory, so the driver stops running slices and waits for
+ * this before it unloads the program or loads another; both refuse until
+ * then. Always true otherwise.
+ *
+ * Takes in the completions that have arrived: with their ring full the GPU
+ * would never get to the end, and no slice runs that would empty it. */
+bool emulator_is_gpu_idle(Emulator *emulator);
+
 /* Unmaps the process and resets the page allocator. No-op if nothing is
- * loaded. */
+ * loaded, or while emulator_is_gpu_idle() is false. */
 void emulator_unload_program(Emulator *emulator);
 
 /* Runs the main thread's CPU_State for at most `cycle_budget` cycles and

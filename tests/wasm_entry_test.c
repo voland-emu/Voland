@@ -9,6 +9,8 @@
 #define VOLAND_WASM_ENTRY_TEST 1
 #include "stubs/wasm_entry.c"
 
+#include "gpu/command_stream.h"
+#include "gpu/executor.h"
 #include "hle/kernel/scheduler.h"
 #include "loader_fixtures.h"
 
@@ -106,6 +108,9 @@ static void test_without_emulator(void) {
   CHECK(emulator_run_slice_ffi(SLICE_MS, 0) == SCHEDULER_SLICE_STOPPED);
   CHECK(emulator_slice_stop_reason_ffi() == SCHEDULER_STOP_ALL_EXITED);
   CHECK(emulator_slice_stop_pc_ffi() == 0);
+  CHECK(emulator_set_external_gpu_ffi(1) == RESULT_INVALID_ARGUMENT);
+  CHECK(emulator_is_gpu_idle_ffi() == 1);
+  emulator_unload_program_ffi();
   emulator_pause_ffi(); /* no-ops, not crashes */
   emulator_resume_ffi();
 }
@@ -254,6 +259,34 @@ static void test_file_stays_readable(void) {
   emulator_destroy_ffi();
 }
 
+/* The renderer as the GPU: agreed on between programs, and a program stays
+ * loaded until the renderer is done with its commands. */
+static void test_external_gpu(void) {
+  CHECK(emulator_create_ffi() == 1);
+  build_nro(A64_B_SELF, NULL, 0);
+  load_ok();
+  CHECK(emulator_set_external_gpu_ffi(1) == RESULT_INVALID_ARGUMENT); /* one is loaded */
+  emulator_unload_program_ffi();
+  CHECK(!g_emulator.program_loaded);
+  CHECK(emulator_set_external_gpu_ffi(1) == RESULT_OK);
+  load_ok();
+  CHECK(emulator_is_gpu_idle_ffi() == 1);
+  Gpu_Command_Semaphore *record = gpu_ring_reserve(GPU_COMMAND_SEMAPHORE, sizeof *record);
+  CHECK(record != NULL);
+  gpu_ring_commit();
+  CHECK(emulator_is_gpu_idle_ffi() == 0);
+  emulator_unload_program_ffi();
+  CHECK(g_emulator.program_loaded);
+  CHECK(emulator_load_program_ffi((double)g_image.size, 0) == RESULT_INVALID_ARGUMENT);
+  CHECK(g_emulator.program_loaded && emulator_last_error_ffi()[0] != '\0');
+  CHECK(gpu_executor_run(1) == 1 && emulator_is_gpu_idle_ffi() == 1);
+  load_ok();
+  emulator_unload_program_ffi();
+  CHECK(emulator_set_external_gpu_ffi(0) == RESULT_OK);
+  CHECK(!g_emulator.nvdrv->ring_consumer_is_external);
+  emulator_destroy_ffi();
+}
+
 int main(void) {
   test_abi_values();
   test_test_frame();
@@ -262,6 +295,7 @@ int main(void) {
   test_wall_clock();
   test_fault_reports_pc();
   test_file_stays_readable();
+  test_external_gpu();
   fixture_buffer_free(&g_image);
   puts("[wasm_entry_test] passed");
   return 0;

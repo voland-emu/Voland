@@ -115,8 +115,8 @@ static Test_Surface random_surface(uint32_t start, const Gpu_Rect *rect) {
 /* ------------------------------------------------------------------ */
 
 static void run_and_compare(const char *what, uint32_t index) {
-  CHECK(gpu_executor_run(g_vmm));
-  CHECK(!gpu_ring_peek() && !gpu_executor_run(g_vmm));
+  CHECK(gpu_executor_run(UINT32_MAX) > 0);
+  CHECK(!gpu_ring_peek() && gpu_executor_run(UINT32_MAX) == 0);
   for (uint32_t i = 0; i < WINDOW; i++) {
     if (ram()[i] != g_expected[i]) {
       fprintf(stderr, "%s %u: byte 0x%x is 0x%02x, not 0x%02x (was 0x%02x)\n", what, index, i,
@@ -446,18 +446,39 @@ static void test_syncpoints(void) {
   Completion_Record done;
   push_semaphore(0x400, 5, 0);
   push_syncpoint(9, 0x80000001u);
-  CHECK(gpu_executor_run(g_vmm) && completion_pop(&done));
+  CHECK(gpu_executor_run(UINT32_MAX) > 0 && completion_pop(&done));
   CHECK(done.syncpoint_id == 9 && done.value == 0x80000001u && !completion_pop(&done));
 
   /* The completion ring full: the record stays, and what is behind it too. */
   for (uint32_t i = 0; i < 4097; i++) push_syncpoint(1, i);
   push_semaphore(0x400, 6, 0);
-  CHECK(gpu_executor_run(g_vmm) && gpu_ring_peek() && ram()[0x400] == 5);
-  CHECK(!gpu_executor_run(g_vmm));
+  CHECK(gpu_executor_run(UINT32_MAX) == 4096 && gpu_ring_peek() && ram()[0x400] == 5);
+  CHECK(gpu_executor_run(UINT32_MAX) == 0);
   CHECK(completion_pop(&done) && done.value == 0);
-  CHECK(gpu_executor_run(g_vmm) && !gpu_ring_peek() && ram()[0x400] == 6);
+  CHECK(gpu_executor_run(UINT32_MAX) > 0 && !gpu_ring_peek() && ram()[0x400] == 6);
   for (uint32_t i = 1; i <= 4096; i++) CHECK(completion_pop(&done) && done.value == i);
   CHECK(!completion_pop(&done));
+
+  /* No more than it is asked for, and the rest afterwards. */
+  for (uint32_t i = 1; i <= 5; i++) push_semaphore(0x400, i, 0);
+  CHECK(gpu_executor_run(0) == 0 && ram()[0x400] == 6);
+  CHECK(gpu_executor_run(2) == 2 && ram()[0x400] == 2 && gpu_ring_peek());
+  CHECK(gpu_executor_run(3) == 3 && ram()[0x400] == 5 && !gpu_ring_peek());
+}
+
+/* What the executor checks ranges with. */
+static void test_ranges(void) {
+  uint8_t *host = NULL, *same = NULL;
+  const uint64_t end = LAYOUT_GUEST_RAM_SIZE;
+  CHECK_OK(vmm_layout_physical_to_host(0x400, 4, &host));
+  CHECK_OK(vmm_physical_to_host(g_vmm, 0x400, 4, &same));
+  CHECK(host == same && host == ram() + 0x400);
+  CHECK_OK(vmm_layout_physical_to_host(end - 4, 4, &host));
+  CHECK_CODE(vmm_layout_physical_to_host(end - 3, 4, &host), RESULT_INVALID_ARGUMENT);
+  CHECK_CODE(vmm_layout_physical_to_host(end, 1, &host), RESULT_INVALID_ARGUMENT);
+  CHECK_CODE(vmm_layout_physical_to_host(4, UINT64_MAX, &host), RESULT_INVALID_ARGUMENT);
+  CHECK_CODE(vmm_layout_physical_to_host(0, 0, &host), RESULT_INVALID_ARGUMENT);
+  CHECK_CODE(vmm_layout_physical_to_host(0, 4, NULL), RESULT_INVALID_ARGUMENT);
 }
 
 int main(void) {
@@ -466,7 +487,8 @@ int main(void) {
   g_vmm = vmm_create();
   CHECK(g_vmm);
   gpu_ring_reset();
-  CHECK(!gpu_executor_run(g_vmm));
+  CHECK(gpu_executor_run(UINT32_MAX) == 0);
+  test_ranges();
   test_pixels();
   test_semaphores_and_order();
   test_copies();
@@ -477,6 +499,8 @@ int main(void) {
   test_syncpoints();
   vmm_destroy(g_vmm);
   layout_destroy();
+  uint8_t *host = NULL;
+  CHECK_CODE(vmm_layout_physical_to_host(0, 4, &host), RESULT_INVALID_ARGUMENT);
   printf("[" CHECK_NAME "] ok\n");
   return 0;
 }

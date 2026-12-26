@@ -25,6 +25,7 @@
 #define GP_PICTURE (GP_COMMANDS + 0x1000u) /* the second one: 32x32 linear RGBA */
 #define GP_SECOND 0x800u                   /* the second pushbuffer, from GP_COMMANDS */
 #define GP_COPY_SIZE 32u
+#define GP_MAX_WORDS 0x400u
 #define GP_FRAME_VA 0x10000000u /* object 1 */
 #define GP_COMMANDS_VA 0x10002000u
 #define GP_PICTURE_VA (GP_COMMANDS_VA + 0x1000u)
@@ -47,14 +48,14 @@ static inline void gpu_program_pixel(uint32_t x, uint32_t y, uint8_t out[3]) {
 }
 
 typedef struct GP_Words {
-  uint32_t words[GP_SECOND / 4];
+  uint32_t words[GP_MAX_WORDS];
   uint32_t count;
 } GP_Words;
 
 /* `count` values into methods from `method` on. */
 static inline void gp_methods(GP_Words *w, uint32_t subchannel, uint32_t method, uint32_t count,
                               const uint32_t *values) {
-  CHECK(w->count + 1 + count <= GP_SECOND / 4);
+  CHECK(w->count + 1 + count <= GP_MAX_WORDS);
   w->words[w->count++] = 0x20000000u | count << 16 | subchannel << 13 | method;
   memcpy(w->words + w->count, values, count * 4u);
   w->count += count;
@@ -107,22 +108,9 @@ static inline void gp_second_commands(GP_Words *w) {
   GP_METHODS(w, 0, 0x0B2, GP_SYNCPOINT);
 }
 
-static inline void gp_draw(FP_Builder *b) {
-  static GP_Words first, second;
-  first.count = second.count = 0;
-  gp_first_commands(&first);
-  gp_second_commands(&second);
-  memcpy(b->data + GP_COMMANDS, first.words, first.count * 4u);
-  memcpy(b->data + GP_COMMANDS + GP_SECOND, second.words, second.count * 4u);
-  for (uint32_t y = 0; y < GP_COPY_SIZE; y++) {
-    for (uint32_t x = 0; x < GP_COPY_SIZE; x++) {
-      uint8_t *pixel = b->data + GP_PICTURE + (y * GP_COPY_SIZE + x) * 4;
-      gpu_program_pixel(x, y, pixel);
-      pixel[3] = 255;
-    }
-  }
-
-  /* An address space (file 2) with both objects in it, a channel (file 3). */
+/* An address space (file 2) with objects 1 and 2 (GP_COMMANDS and the page
+ * after it) in it, a channel (file 3). */
+static inline void gp_open_channel(FP_Builder *b) {
   fp_create_object(b, 2, GP_COMMANDS, 0x2000);
   fp_open_file(b, "/dev/nvhost-as-gpu");
   fp_open_file(b, "/dev/nvhost-gpu");
@@ -141,6 +129,25 @@ static inline void gp_draw(FP_Builder *b) {
   fp_ioctl(b, 3, 0xC020481Au, gpfifo);
   const uint32_t object_context[4] = {0xB197};
   fp_ioctl(b, 3, 0xC0104809u, object_context);
+}
+
+static inline void gp_draw(FP_Builder *b) {
+  static GP_Words first, second;
+  first.count = second.count = 0;
+  gp_first_commands(&first);
+  gp_second_commands(&second);
+  CHECK(first.count * 4u <= GP_SECOND && second.count * 4u <= GP_SECOND);
+  memcpy(b->data + GP_COMMANDS, first.words, first.count * 4u);
+  memcpy(b->data + GP_COMMANDS + GP_SECOND, second.words, second.count * 4u);
+  for (uint32_t y = 0; y < GP_COPY_SIZE; y++) {
+    for (uint32_t x = 0; x < GP_COPY_SIZE; x++) {
+      uint8_t *pixel = b->data + GP_PICTURE + (y * GP_COPY_SIZE + x) * 4;
+      gpu_program_pixel(x, y, pixel);
+      pixel[3] = 255;
+    }
+  }
+
+  gp_open_channel(b);
   /* SUBMIT_GPFIFO: two entries, and two increments among their commands. */
   const uint32_t submit[10] = {0, 0, 2, 0x100, 0, 2,
                                GP_COMMANDS_VA, first.count << 10,

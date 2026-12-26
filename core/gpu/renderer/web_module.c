@@ -64,25 +64,29 @@ static int32_t report(Error error) {
   return (int32_t)error.code;
 }
 
-static Error create(uint32_t layout, WGPUDevice device, uint32_t format) {
+static Error create(uint32_t layout, WGPUDevice device, uint32_t format, bool drains_ring) {
   if (g_renderer) return ERR(RESULT_ALREADY_EXISTS, "one renderer per module");
   if (layout < LAYOUT_RENDERER_END) {
     return ERR(RESULT_INVALID_ARGUMENT, "the core does not leave the renderer its range");
   }
   const Error adopted = layout_adopt((const Memory_Layout *)(uintptr_t)layout);
   if (adopted.code != RESULT_OK) return adopted;
-  const Renderer_Config config = {.device = device, .target_format = (WGPUTextureFormat)format};
+  const Renderer_Config config = {.device = device,
+                                  .target_format = (WGPUTextureFormat)format,
+                                  .drains_ring = drains_ring};
   const Error created = renderer_create(&config, &g_renderer);
   if (created.code != RESULT_OK) layout_destroy();
   return created;
 }
 
 EMSCRIPTEN_KEEPALIVE int32_t renderer_create_ffi(uint32_t layout, WGPUDevice device,
-                                                 uint32_t format) {
-  const Error error = create(layout, device, format);
+                                                 uint32_t format, uint32_t drains_ring) {
+  const Error error = create(layout, device, format, drains_ring != 0);
   if (device) wgpuDeviceRelease(device);
   return report(error);
 }
+
+EMSCRIPTEN_KEEPALIVE int32_t renderer_drain_ffi(void) { return renderer_drain(g_renderer); }
 
 EMSCRIPTEN_KEEPALIVE uint32_t renderer_next_frame_ffi(void) {
   if (!renderer_next_frame(g_renderer, &g_frame)) return 0;

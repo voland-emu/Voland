@@ -50,6 +50,14 @@ export interface SwitchCoreExports {
    * published, 0 if both slots are taken or there is no emulator. */
   readonly _emulator_publish_test_frame_ffi: () => number;
 
+  /* Who carries out GPU commands (§13): 1 the renderer, 0 the core. Returns a
+   * ResultCode; refused while a program is loaded. */
+  readonly _emulator_set_external_gpu_ffi: (external: number) => number;
+  /* 0 while the renderer still has commands of the loaded program. Until it
+   * is idle, unloading does nothing and loading is refused. */
+  readonly _emulator_is_gpu_idle_ffi: () => number;
+  readonly _emulator_unload_program_ffi: () => void;
+
   /* Read by the core's EM_JS voland_source_read (core/stubs/wasm_entry.c):
    * copy `size` bytes at `offset` of the selected file into linear memory
    * at `outPtr` synchronously; return 0 on success, non-zero on failure.

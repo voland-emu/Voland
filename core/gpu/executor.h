@@ -1,16 +1,15 @@
 /**
  * Carries out command records in software. See docs/DESIGN.md section 13.
  *
- * The command ring's first consumer, on the CPU worker. It is what makes the
+ * The command ring's consumer: on the CPU worker, or inside the renderer
+ * (renderer.h) in the GPU worker, never both. It is what makes the
  * GPU's memory work real everywhere at once: fences, semaphores, uploads,
  * copies and color clears, with no graphics API, in the noop, headless and
  * web builds alike. A frame that was only cleared or copied then reaches the
  * screen through vi:'s existing copy.
  *
- * It does not draw and never will. When the WebGPU renderer lands it becomes
- * the ring's consumer, and this code moves with it for the records that only
- * touch memory; builds without a GPU keep using it alone. Until then its
- * output is also the reference the renderer's clears are compared with.
+ * It does not draw and never will. The renderer uses it for the records that
+ * only touch memory; builds without a GPU use it alone.
  */
 #ifndef SWITCH_GPU_EXECUTOR_H
 #define SWITCH_GPU_EXECUTOR_H
@@ -18,15 +17,15 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#include "common/vmm.h"
 #include "gpu/command_stream.h"
 
-/* Carries out records until the ring is empty, or the completion ring is full
- * (a SYNCPOINT record then stays where it is). True if it did any.
+/* Carries out up to `max_records` records, fewer if the ring runs empty or the
+ * completion ring is full (a SYNCPOINT record then stays where it is). Returns
+ * how many it did.
  *
  * Every range is checked against guest RAM, every rectangle against its
  * surface; a record that fails is logged and skipped. */
-bool gpu_executor_run(VMM_Context *vmm);
+uint32_t gpu_executor_run(uint32_t max_records);
 
 #define GPU_COLOR_MAX_PIXEL_BYTES 4u
 

@@ -77,12 +77,13 @@ foreach(cli_unit_test cli_options_test frame_image_test file_source_test runner_
   add_test(NAME ${cli_unit_test} COMMAND ${cli_unit_test})
 endforeach()
 
-# gpu_program.h's program as the browser test reads it (§13). After changing
-# the program: gpu_program_test --write
+# gpu_program.h's and gpu_loop_program.h's programs as the browser test reads
+# them (§13). After changing one: gpu_program_test --write
 add_executable(gpu_program_test gpu_program_test.c)
 target_link_libraries(gpu_program_test PRIVATE switch_core loader_fixtures)
 target_compile_definitions(gpu_program_test PRIVATE
   GPU_PROGRAM_TEXT="${CMAKE_CURRENT_SOURCE_DIR}/gpu_program.txt"
+  GPU_LOOP_PROGRAM_TEXT="${CMAKE_CURRENT_SOURCE_DIR}/gpu_loop_program.txt"
   $<$<C_COMPILER_ID:MSVC>:_CRT_SECURE_NO_WARNINGS>)
 add_test(NAME gpu_program_test COMMAND gpu_program_test)
 
@@ -194,7 +195,7 @@ target_link_libraries(syncpoint_test PRIVATE switch_core)
 add_test(NAME syncpoint_test COMMAND syncpoint_test)
 
 add_executable(nvdrv_test nvdrv_test.c)
-target_link_libraries(nvdrv_test PRIVATE switch_core loader_fixtures)
+target_link_libraries(nvdrv_test PRIVATE switch_core loader_fixtures Threads::Threads)
 add_test(NAME nvdrv_test COMMAND nvdrv_test)
 
 # vi:, the buffer queue and npads (§12 items 7 and 9, §13): pure unit tests, then

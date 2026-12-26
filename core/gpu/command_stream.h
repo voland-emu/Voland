@@ -8,8 +8,8 @@
  *
  *   producer  the CPU worker (decoder.h, and nvhost_host1x.c for video):
  *             gpu_ring_reserve(), fill the record in, gpu_ring_commit()
- *   consumer  executor.h, on the CPU worker for now; the renderer in the GPU
- *             worker once it lands. gpu_ring_peek(), carry it out,
+ *   consumer  executor.h, on the CPU worker or, inside the renderer, in the
+ *             GPU worker. gpu_ring_peek(), carry it out,
  *             gpu_ring_consume(). It is also the completion ring's only
  *             producer, whatever thread it is on.
  *
@@ -159,7 +159,9 @@ _Static_assert(sizeof(Gpu_Command_Copy) +
                    GPU_COMMAND_MAX_BYTES,
                "the largest copy must fit a record");
 
-/* Empties the ring and stamps the version. Only while no consumer runs. */
+/* Empties the ring and stamps the version. Only while no consumer runs: once
+ * the renderer drains the ring from another thread, only before it starts.
+ * After that the ring is empty when its consumer has emptied it. */
 void gpu_ring_reset(void);
 
 /* Producer. Room for a record of `bytes` (rounded up to the alignment), its

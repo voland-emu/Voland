@@ -110,7 +110,8 @@ if(EMSCRIPTEN)
                             '_emulator_run_slice_ffi','_emulator_slice_timeout_ms_ffi',
                             '_emulator_slice_stop_reason_ffi','_emulator_slice_stop_pc_ffi',
                             '_emulator_pause_ffi','_emulator_resume_ffi','_emulator_set_wall_clock_ffi',
-                            '_emulator_publish_test_frame_ffi']"
+                            '_emulator_publish_test_frame_ffi','_emulator_set_external_gpu_ffi',
+                            '_emulator_is_gpu_idle_ffi','_emulator_unload_program_ffi']"
     "-sEXPORTED_RUNTIME_METHODS=['ccall','cwrap']"
   )
   # The renderer module's (core/gpu/renderer/CMakeLists.txt): from
@@ -120,7 +121,7 @@ if(EMSCRIPTEN)
     -sEXPORT_NAME=createVolandRendererModule
     -sABORTING_MALLOC=0        # its heap has an end: malloc returns NULL there
     -sDEFAULT_TO_CXX=1         # emdawnwebgpu has a C++ part
-    "-sEXPORTED_FUNCTIONS=['_renderer_create_ffi','_renderer_next_frame_ffi',
+    "-sEXPORTED_FUNCTIONS=['_renderer_create_ffi','_renderer_drain_ffi','_renderer_next_frame_ffi',
                             '_renderer_draw_frame_ffi','_renderer_heap_left_ffi',
                             '_malloc']"
     "-sEXPORTED_RUNTIME_METHODS=['WebGPU']"

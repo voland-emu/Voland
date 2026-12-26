@@ -6,6 +6,8 @@
 #include "check.h"
 
 #include "common/layout.h"
+#include "gpu/command_stream.h"
+#include "gpu/completion.h"
 #include "gpu/framebuffer.h"
 #include "gpu/renderer/renderer.h"
 
@@ -205,6 +207,44 @@ static void test_refused(Gpu *gpu, Renderer *renderer, WGPUTextureView target) {
   expect_clean(gpu);
 }
 
+static void push_semaphores(uint32_t count) {
+  for (uint32_t i = 1; i <= count; i++) {
+    Gpu_Command_Semaphore *record = gpu_ring_reserve(GPU_COMMAND_SEMAPHORE, sizeof *record);
+    CHECK(record != NULL);
+    record->payload = i;
+    gpu_ring_commit();
+  }
+}
+
+/* The ring: a limited share per call, and only for its consumer. */
+static void test_drain(const Gpu *gpu, Renderer *not_the_consumer) {
+  const uint32_t *word = (const uint32_t *)(uintptr_t)layout_get()->guest_ram_base;
+  CHECK_OK(layout_guest_ram_commit(0, 0x1000));
+  gpu_ring_reset();
+  push_semaphores(RENDERER_DRAIN_RECORDS + 1);
+  CHECK(!renderer_drain(NULL));
+  CHECK(!renderer_drain(not_the_consumer) && *word == 0);
+  const Renderer_Config config = {
+      .device = gpu->device, .target_format = FORMAT, .drains_ring = true};
+  Renderer *renderer = NULL;
+  CHECK_OK(renderer_create(&config, &renderer));
+  CHECK(renderer_drain(renderer) && *word == RENDERER_DRAIN_RECORDS);
+  CHECK(!renderer_drain(renderer) && *word == RENDERER_DRAIN_RECORDS + 1);
+  CHECK(!renderer_drain(renderer) && gpu_ring_is_empty());
+
+  /* The completion ring full: some are left, however often it is called. */
+  while (completion_push((Completion_Record){.syncpoint_id = 1, .value = 1})) {
+  }
+  Gpu_Command_Syncpoint *record = gpu_ring_reserve(GPU_COMMAND_SYNCPOINT, sizeof *record);
+  record->syncpoint_id = 1;
+  record->value = 2;
+  gpu_ring_commit();
+  CHECK(renderer_drain(renderer) && renderer_drain(renderer));
+  Completion_Record done;
+  CHECK(completion_pop(&done) && !renderer_drain(renderer));
+  renderer_destroy(renderer);
+}
+
 int main(void) {
   Gpu gpu;
   if (!open_gpu(&gpu)) {
@@ -222,6 +262,7 @@ int main(void) {
   /* It took its own reference: the device still works, for another one. */
   CHECK_OK(renderer_create(&config, &renderer));
   test_frames(&gpu, renderer, target);
+  test_drain(&gpu, renderer);
   renderer_destroy(renderer);
   layout_destroy();
   wgpuTextureViewRelease(target);
