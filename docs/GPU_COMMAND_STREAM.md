@@ -1,6 +1,6 @@
 # GPU command stream
 
-**Version 3.** The records the CPU worker sends the GPU side ([DESIGN.md §13](DESIGN.md)). The definitions are in `core/gpu/command_stream.h`; any change there bumps `GPU_COMMAND_STREAM_VERSION` and this document in the same PR.
+**Version 4.** The records the CPU worker sends the GPU side ([DESIGN.md §13](DESIGN.md)). The definitions are in `core/gpu/command_stream.h`; any change there bumps `GPU_COMMAND_STREAM_VERSION` and this document in the same PR.
 
 ## Ring
 
@@ -35,7 +35,7 @@ Each starts with `type` and `size` (u32 each; `size` includes the header and is 
 | 3 | WRITE | 56 | ranges, then the data, rows packed |
 | 4 | COPY | 96 | the source's ranges, then the destination's |
 | 5 | CLEAR_COLOR | 80 | ranges |
-| 6 | DRAW | 240 | ranges, constant buffers (20 bytes each), vertex streams (20), attributes (8) |
+| 6 | DRAW | 280 | ranges, constant buffers (20 bytes each), vertex streams (20), attributes (8) |
 | 7 | BARRIER | 8 | |
 | 8 | CLEAR_DEPTH | 64 | ranges |
 
@@ -54,6 +54,7 @@ One instance, one color target, at most one depth target, and all the state it n
 - **Scissor:** already cut to the target, the surface clip and the viewport clip. Never empty.
 - **Depth:** `format` 0 means no depth target. Otherwise it is at least as wide and high as the color target. `compare` 0 means no test, and `write` is then 0. A target that the draw does not test is named too, so that it can share a pass with draws that do; a consumer that cannot use such a target draws without it.
 - **Depth range:** a tested draw clips in depth, and its viewport keeps depths in [0, 1], apart from rounding. The range may be reversed.
+- **Blending:** all fields are 0 if the draw does not blend; otherwise color and alpha both have an operation and two factors, numbered as in the header file. For minimum and maximum the factors do not count. `constant` is 0 if no factor takes it, and can be any float: the consumer cuts it to what the target holds. A target without alpha reads as alpha 1.
 - **`color_mask`** is 0 only if the draw writes depth.
 - **Indices:** only those drawn. `first` is then 0.
 - **Vertex streams** start at vertex 0. Without indices they end with the last vertex drawn, with indices where the program's buffer ends.
@@ -63,6 +64,7 @@ One instance, one color target, at most one depth target, and all the state it n
 
 ## Versions
 
+- **4** (v3.78): blending in DRAW.
 - **3** (v3.77): CLEAR_DEPTH, and the depth target and test in DRAW.
 - **2** (v3.74): DRAW and BARRIER.
 - **1** (v3.69): the first.
