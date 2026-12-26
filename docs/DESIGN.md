@@ -1702,11 +1702,11 @@ Command records reference guest memory (vertex/index/uniform data, textures) by 
 - **`core/gpu/decoder.{h,c}`**: each channel has a queue of 4096 items (segments, input fences, output fences), which `nvhost-gpu` fills and the scheduler's round handler works through, 2^18 words or macro instructions a round, channels in turn. A full queue is Busy, which libnx retries. Method writes keep the engines' registers, and those that do something become records: channel and engine semaphores, syncpoint increments, inline uploads, constant buffer updates, copy engine transfers and color clears. A wait stops its channel, and only that one. While decoding is left, idle time passes a round at a time instead of being skipped. When the ring is full, the method is offered again later.
 - **Output fences.** A submission's fence is normally reached by its own commands. If they do not get there, because a segment is not mapped or a method is not known, the decoder issues the rest, so that no program waits forever for work that was skipped. A closed channel's fences are reached too.
 - **`core/gpu/executor.{h,c}`**: carries out the records that only touch memory, in plain C. Since v3.72 it runs inside the renderer on web ("the renderer drains the ring" below); native builds, and a page without a renderer, still run it on the CPU side, right after decoding. Clears support the 8-bit RGBA and BGRA formats, with and without alpha and sRGB, and RGB565. As WebAssembly on an Apple M-series machine, a 1280x720 clear or copy takes about 1.2 ms, and a clear of some channels only about 6 ms.
-- **Not there yet**, each logged once per channel and skipped: compute, 2D blits, depth and stencil clears, copies that rearrange components, semaphore arithmetic, and blocks that are not one GOB wide and deep. Counters read 0. The one firmware call deko3d makes (writing a chip register) reports success and does nothing.
+- **Not there yet**, each logged once per channel and skipped: compute, 2D blits, stencil clears (depth clears since v3.77), copies that rearrange components, semaphore arithmetic, and blocks that are not one GOB wide and deep. Counters read 0. The one firmware call deko3d makes (writing a chip register) reports success and does nothing.
 
 *As landed (v3.74), draw records.* The CPU side turns a draw into one record. The renderer carries it out (v3.75, below). Where none runs, the executor logs the first one and skips them all.
 - **One self-contained record** (version 2 of the stream, [GPU_COMMAND_STREAM.md](GPU_COMMAND_STREAM.md)): target, viewport, scissor, culling, attributes, and the memory of its programs, constants, vertices and indices. The consumer keeps no state from one record to the next.
-- **Right or skipped.** A draw that needs something the record cannot say is skipped as a whole, and logged with the reason: blending, depth or stencil tests with a depth target, several targets or samples, other shader stages, per-instance streams, primitive restart, fans and quads, wide lines and points, and rarer state (the table in `decoder.c`).
+- **Right or skipped.** A draw that needs something the record cannot say is skipped as a whole, and logged with the reason: blending, stencil tests with a depth target, some depth tests (v3.77, below), several targets or samples, other shader stages, per-instance streams, primitive restart, fans and quads, wide lines and points, and rarer state (the table in `decoder.c`).
 - **Drawn pixels reach guest memory at the next fence,** or before another record touches them. BARRIER is for what no fence follows. Unloading a program records one if needed and waits for it.
 - **`core/gpu/surface.{h,c}`**: reading and writing surfaces, taken out of the executor for the renderer to share.
 - **Deterministic mode** (§17): while another consumer of the ring has records left, idle time passes one round at a time.
@@ -1874,7 +1874,17 @@ Three gates before renderer C is written (Phase 3 spike; clean fallback = the TS
 - **`voland-cli`** drains the ring after every slice of virtual time and waits for the GPU there, so a run is as repeatable as before. A failure of the GPU ends the run with the renderer's exit code.
 - **Measured** (1280x720 target, Apple M5, median): one frame from guest memory to the GPU and back takes 5 ms in Chromium, 4 ms in WebKit and 8 ms in Firefox, of which 3 to 4.5 ms is the renderer's own CPU time. 2,000 draws in that frame add 0.1 to 0.6 ms of CPU time when nothing changes between them or only constants do. Shader compiling is not included.
 - **Firefox looks for finished GPU work only every 100 ms,** or when something is submitted, so the same frame first took 100 ms there. `waitForQueue` (`src/gpu-drain.ts`) submits nothing every millisecond while it waits.
-- **Tried by hand** with Voxelcraft 1.0.0, a small deko3d program: the renderer accepts both of its shaders (built with `uam`), and its triangles come out right once the program gets that far. It starts since v3.76. Its triangles need a depth buffer, which is not there yet.
+- **Tried by hand** with Voxelcraft 1.0.0, a small deko3d program: the renderer accepts both of its shaders (built with `uam`), and its triangles come out right once the program gets that far. It starts since v3.76, and its world is drawn right since v3.77.
+
+*As landed (v3.77), depth.* Version 3 of the command stream adds CLEAR_DEPTH, and a depth target and test to DRAW.
+
+- **One format,** D32_FLOAT, deko3d's default. All eight comparisons, with and without writing.
+- **The depth buffer is part of the target.** It is loaded, stored and waited for as the color target is. It is attached when the draw that starts the pass names one, and draws that do not test share that pass. A test on another depth target, or in a pass without one, stores and starts a new pass. Depths are written back only if a draw could write them, and only where draws could reach.
+- **Loading is a draw.** WebGPU copies this format out of a texture but not into one, so a triangle over the whole target writes each pixel's depth from an ordinary float texture. *Limits:* while a pass is open, depths from guest memory count as clamped to [0, 1], and numbers too small to be normal floats may become 0. Inside the rectangle that is written back, they stay so.
+- **The guest's depth range** becomes WebGPU's viewport range. A reversed range, which WebGPU does not have, is turned round in the vertex shader.
+- **Skipped, and logged once per reason:** a tested draw with another depth format, a depth target that is 3D, smaller than the color target or in the same memory, depth bounds, depth bias, depth clamping instead of clipping, and depth ranges that leave [0, 1] or that the viewport's limits would cut. The same draw without a test is drawn, without the depth target.
+- **Measured** (`voland-cli`'s renderer, 1280x720, Apple M5, median, one draw): from guest memory to the GPU and back takes 2.9 ms without depth, 4.6 ms with a depth target that is only read, and 5.8 ms with one that is written.
+- **Tried by hand** in Chromium and WebKit on the same machine: Voxelcraft shows 60 frames per second. Firefox has not been tried with depth.
 
 WebGPU-in-worker (transferred OffscreenCanvas, `getContext("webgpu")`, adapter/device, render pass inside a DedicatedWorker) is verified working on current Chromium, Firefox, and Safari 26; the Playwright matrix is meant to assert it per engine as a regression guard (since v3.56 `e2e/framebuffer.spec.ts` draws a frame wherever the engine offers an adapter, which in CI is Chromium with its software adapter; §16 browser table), since worker-context capabilities have shifted across Safari point releases before.
 
@@ -2903,7 +2913,7 @@ Build-verified: both the `native-noop` and `web` presets configure, compile, and
 ### Phase 4 — First Boot
 
 - [x] **GPU command ring** (§13): versioned records, CPU-side decode, GPU-side drain. *v3.69 to v3.72. Draws are recorded since v3.74.*
-- [x] Minimal shader path (stall-on-compile, no cache yet). *v3.73 to v3.75: translator, draw records, renderer (§13, as landed). Programs with branches or textures are still refused, and so are blending and depth.*
+- [x] Minimal shader path (stall-on-compile, no cache yet). *v3.73 to v3.75: translator, draw records, renderer (§13, as landed). Programs with branches or textures are still refused, and so is blending. Depth: v3.77.*
 - [ ] Black output from the NVDEC/VIC stub: read the command buffers far enough to find the output surface (§13; zeroed NV12 shows as green)
 - [x] **vi: + buffer queue (nvnflinger)** — the present contract; without it Phase 4 has no screen. *v3.64: §12 item 7 and §13, as landed. Frames are copied by the CPU; composition of several layers is not done.*
 - [x] fsp-srv (RomFS on decrypted input), hid: **shared-memory writer (N independent npads + style bits — enables same-console multiplayer, §20)**, applet, time (virtual-time-backed). *v3.65: applet and time have landed, with the `set:sys` and `apm` commands and the shared memory SVCs libnx needs (§12 items 8 and 11, as landed). v3.66: fsp-srv and hid complete the box (§12 item 5 and "hid: is a shared-memory service"). Motion, an SD card and saves are not in it.*
@@ -3039,9 +3049,13 @@ The format of this register is "what could go wrong," not "what will go wrong." 
 
 ---
 
-*Document version: 3.76.0*
+*Document version: 3.77.0*
 *Last updated: December 2026*
 *Maintained by: proxy-alt and Null6598*
+
+### Changelog v3.76 → v3.77 (summary)
+
+- **§13: depth clears, tests and writes.** Version 3 of the command stream; the renderer draws with a depth buffer in the format D32_FLOAT.
 
 ### Changelog v3.75 → v3.76 (summary)
 
