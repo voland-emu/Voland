@@ -5,6 +5,7 @@
 typedef struct Frame_Watch {
   uint32_t first;   /* the publish counter when the run began */
   bool handler_failed;
+  uint32_t gpu_records; /* carried out after the last slice */
   uint32_t handled; /* number of the frame the handler last had, 0 for none */
 } Frame_Watch;
 
@@ -25,6 +26,17 @@ static void take_frame(const Runner_Config *config, Frame_Watch *watch, Runner_R
   }
   watch->handled = out->frames;
   framebuffer_consume(ticket);
+}
+
+/* The commands the slice left. What they complete can wake a thread that
+ * the slice saw waiting for ever. */
+static void run_gpu(const Runner_Config *config, Frame_Watch *watch, Runner_Result *out) {
+  watch->gpu_records = 0;
+  if (!config->gpu_handler || watch->handler_failed) return;
+  const Error error = config->gpu_handler(config->gpu_userdata, &watch->gpu_records);
+  if (error_is_ok(error)) return;
+  watch->handler_failed = true;
+  out->handler_error = error;
 }
 
 static void record_stop(const Emulator *emulator, const Scheduler_Slice *slice, Runner_Result *out) {
@@ -50,7 +62,8 @@ static bool finished(const Emulator *emulator, const Runner_Config *config,
     out->outcome = watch->handled == config->frames ? RUNNER_FRAME_GOAL : RUNNER_FRAME_MISSED;
   } else if (slice->kind == SCHEDULER_SLICE_STOPPED) {
     record_stop(emulator, slice, out);
-  } else if (slice->kind == SCHEDULER_SLICE_IDLE && slice->timeout_ms == SCHEDULER_SLICE_WAIT_FOREVER) {
+  } else if (slice->kind == SCHEDULER_SLICE_IDLE && slice->timeout_ms == SCHEDULER_SLICE_WAIT_FOREVER &&
+             watch->gpu_records == 0) {
     out->outcome = RUNNER_DEADLOCK;
   } else if (passed >= (uint64_t)config->max_ms * VT_CYCLES_PER_MILLISECOND) {
     out->outcome = RUNNER_TIME_LIMIT;
@@ -76,6 +89,7 @@ Error runner_run(Emulator *emulator, const Runner_Config *config, Runner_Result 
   for (;;) {
     const Scheduler_Slice slice = emulator_run_slice(emulator, RUNNER_SLICE_MS, 0);
     take_frame(config, &watch, out);
+    run_gpu(config, &watch, out);
     const uint64_t passed = emulator->scheduler.vt - start;
     out->virtual_ms = passed / VT_CYCLES_PER_MILLISECOND;
     if (finished(emulator, config, &watch, &slice, passed, out)) return OK;

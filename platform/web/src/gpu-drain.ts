@@ -1,7 +1,8 @@
 /**
- * The two waits around the GPU command ring (docs/DESIGN.md §13):
+ * The waits around the GPU command ring (docs/DESIGN.md §13):
  *
  *   startDrain    the GPU worker's loop: carries records out as they come
+ *   waitForQueue  within that loop: until the GPU has done its work
  *   waitForIdle   the CPU worker's: until the renderer is done with a program
  *
  * Neither blocks its worker. Pure: everything is injected, so
@@ -13,17 +14,22 @@
  * the completions yet), how long until the next try. Nothing announces it. */
 export const DRAIN_RETRY_MS = 1;
 
+/** What a share ended with; bindings/renderer.ts has the renderer's numbers. */
+export type DrainState = "empty" | "more" | "waits-for-gpu";
+
 export interface DrainHost {
   /** The ring's write and read indices, as int32. */
   readWrite(): number;
   readRead(): number;
-  /** Carries out a limited share. True if records are left. */
-  drain(): boolean;
+  /** Carries out a limited share. */
+  drain(): DrainState;
   /** Wakes the CPU worker, which may be waiting for what was done. */
   wakeCore(): void;
   /** Resolves once the write index differs from `observed`, or after
    * `timeoutMs` (undefined: no timeout). May resolve early. */
   waitForWrite(observed: number, timeoutMs: number | undefined): Promise<void>;
+  /** Resolves once the GPU has done what was submitted, or is lost. */
+  waitForGpu(): Promise<void>;
   /** One turn of the event loop. */
   yieldToEvents(): Promise<void>;
 }
@@ -43,10 +49,11 @@ export function startDrain(host: DrainHost): Drain {
       /* Read first: a record that comes during the call changes it. */
       const written = host.readWrite();
       const before = host.readRead();
-      const isMore = host.drain();
+      const state = host.drain();
       const moved = host.readRead() !== before;
       if (moved) host.wakeCore();
-      if (!isMore) await host.waitForWrite(written, undefined);
+      if (state === "empty") await host.waitForWrite(written, undefined);
+      else if (state === "waits-for-gpu") await host.waitForGpu();
       else if (moved) await host.yieldToEvents();
       else await host.waitForWrite(host.readWrite(), DRAIN_RETRY_MS);
     }
@@ -58,6 +65,29 @@ export function startDrain(host: DrainHost): Drain {
       stopped = true;
     },
   };
+}
+
+/** Between two looks at the GPU. */
+export const QUEUE_NUDGE_MS = 1;
+
+export interface QueueHost {
+  /** Settles once the GPU has done what was submitted, or is lost. */
+  workDone(): Promise<unknown>;
+  /** Submits nothing, which makes the browser look at what is done. */
+  nudge(): void;
+  pause(milliseconds: number): Promise<void>;
+}
+
+/** Firefox looks for finished work only every 100 ms, or when something is
+ * submitted, and a frame would wait that long for its pixels. */
+export async function waitForQueue(host: QueueHost): Promise<void> {
+  let isDone = false;
+  const finish = (): void => { isDone = true; };
+  const done = host.workDone().then(finish, finish);
+  while (!isDone) {
+    await Promise.race([done, host.pause(QUEUE_NUDGE_MS)]);
+    if (!isDone) host.nudge();
+  }
 }
 
 export interface IdleHost {

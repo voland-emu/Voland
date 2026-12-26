@@ -5,6 +5,8 @@
  * `switch_core.js`.
  */
 
+import type { DrainState } from "../src/gpu-drain.ts";
+
 export const RENDERER_MODULE_URL = "/core/switch_renderer.js";
 
 /** emdawnwebgpu's handle table: a browser object in, a C handle out. */
@@ -19,7 +21,7 @@ export interface SwitchRendererExports {
    * `drainsRing`: 1, or 0 for a renderer that leaves the command ring alone.
    * Returns a ResultCode (bindings/core.ts). */
   readonly _renderer_create_ffi: (layoutPtr: number, device: number, format: number, drainsRing: number) => number;
-  /* Carries out a share of the GPU command ring; 1 if records are left. */
+  /* Carries out a share of the GPU command ring; a RENDERER_DRAIN_* number. */
   readonly _renderer_drain_ffi: () => number;
   /* The frame to draw, see frameSize(); 0 if there is none. */
   readonly _renderer_next_frame_ffi: () => number;
@@ -41,6 +43,15 @@ export function textureFormatNumber(format: GPUTextureFormat): number {
   const value = TEXTURE_FORMATS[format];
   if (value === undefined) throw new RangeError(`the renderer cannot draw to ${format}`);
   return value;
+}
+
+/* Renderer_Drain in core/gpu/renderer/renderer.h, by number. */
+const DRAIN_STATES = ["empty", "more", "waits-for-gpu"] as const satisfies readonly DrainState[];
+
+export function drainState(value: number): DrainState {
+  const state = DRAIN_STATES[value];
+  if (state === undefined) throw new RangeError(`the renderer's drain returned ${value}`);
+  return state;
 }
 
 export interface FrameSize {

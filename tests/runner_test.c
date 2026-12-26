@@ -199,6 +199,57 @@ static void test_precedence(void) {
   emulator_destroy(&g_emu);
 }
 
+typedef struct Fake_Gpu {
+  uint32_t calls;
+  uint32_t busy_for; /* calls that still find records */
+  uint32_t fail_on;
+} Fake_Gpu;
+
+static Error work(void *userdata, uint32_t *out_records) {
+  Fake_Gpu *gpu = userdata;
+  gpu->calls++;
+  *out_records = gpu->calls <= gpu->busy_for ? 3 : 0;
+  return gpu->calls == gpu->fail_on ? ERR(RESULT_IO_ERROR, "the test's GPU gave up") : OK;
+}
+
+static Runner_Result run_with_gpu(Runner_Config config, Fake_Gpu *gpu) {
+  config.gpu_handler = work;
+  config.gpu_userdata = gpu;
+  Runner_Result result;
+  CHECK_OK(runner_run(&g_emu, &config, &result));
+  emulator_destroy(&g_emu);
+  return result;
+}
+
+static void test_gpu_handler(void) {
+  /* After every slice. */
+  Fake_Gpu gpu = {.busy_for = 2};
+  LOAD(k_program_loop, NULL);
+  Runner_Result r = run_with_gpu((Runner_Config){.max_ms = 7}, &gpu);
+  CHECK(r.outcome == RUNNER_TIME_LIMIT && gpu.calls == 7);
+
+  /* Nobody is stuck for good while the GPU still completes something. */
+  gpu = (Fake_Gpu){.busy_for = 3};
+  LOAD(k_program_wait_forever, NULL);
+  r = run_with_gpu((Runner_Config){.max_ms = 1000}, &gpu);
+  CHECK(r.outcome == RUNNER_DEADLOCK && gpu.calls == 4);
+
+  /* Its error ends the run, before a stop that came with it. */
+  gpu = (Fake_Gpu){.fail_on = 1};
+  LOAD(k_program_break, NULL);
+  r = run_with_gpu((Runner_Config){.max_ms = 1000}, &gpu);
+  CHECK(r.outcome == RUNNER_HANDLER_FAILED && gpu.calls == 1);
+  CHECK(r.handler_error.code == RESULT_IO_ERROR);
+
+  /* Not called once the frame's handler has failed: that error stays. */
+  Painter painter = {.per_ms = 1, .total = 1};
+  Seen seen = {.fail_on = 1};
+  gpu = (Fake_Gpu){0};
+  LOAD(k_program_loop, &painter);
+  r = run_with_gpu((Runner_Config){.max_ms = 1000, .frame_handler = see, .frame_userdata = &seen}, &gpu);
+  CHECK(r.outcome == RUNNER_HANDLER_FAILED && gpu.calls == 0);
+}
+
 static void test_deterministic(void) {
   Runner_Result results[2];
   memset(results, 0, sizeof results);
@@ -255,6 +306,7 @@ int main(void) {
   test_endings();
   test_frames();
   test_precedence();
+  test_gpu_handler();
   test_deterministic();
   test_rejected();
   printf("[" CHECK_NAME "] ok\n");

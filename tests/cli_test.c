@@ -1,10 +1,12 @@
 /* platform/cli/cli.h: whole commands in process, by their report line,
- * messages and exit code. No GPU: offscreen_test covers that. */
+ * messages and exit code. A real GPU, where there is one, only for draws;
+ * offscreen_test covers the rest. */
 #define CHECK_NAME "cli_test"
 #include "check.h"
 
 #include "cli.h"
 #include "cli_programs.h"
+#include "gpu_draw_program.h"
 #include "gpu_loop_program.h"
 #include "startup_program.h"
 #include "cpu/cpu.h"
@@ -21,6 +23,8 @@
 /* The test frame's canonical image, hashed with Python's hashlib. */
 #define GOLDEN "6056b7c29f70ea8661a50700a574faf45bb42d60bb44afe0ec64c90ba681b1e3"
 #define WRONG "0056b7c29f70ea8661a50700a574faf45bb42d60bb44afe0ec64c90ba681b1e3"
+/* gpu_draw_program_pixel's picture, hashed the same way. */
+#define DRAW_GOLDEN "7e595fc1f8b53c77010a7961641ceee83a39c62ac4d058384722bf2b06bc7af8"
 #define TEST_FRAME_LINE "outcome=test-frame frames=1 hash=" GOLDEN "\n"
 
 static char g_out[TEXT_BYTES];
@@ -157,7 +161,6 @@ static void test_runs(void) {
   CHECK(strcmp(g_out, "outcome=time-limit frames=0 virtual_ms=25\n") == 0);
 }
 
-/* A program's own picture, by way of the kernel, sm:, nvdrv and vi:. */
 /* The dumped 64x32 frame: a header of 13 bytes, then RGB. */
 static const uint8_t *read_dump(void) {
   static uint8_t ppm[13 + FRAME_PROGRAM_WIDTH * FRAME_PROGRAM_HEIGHT * 3 + 1];
@@ -168,6 +171,7 @@ static const uint8_t *read_dump(void) {
   return ppm;
 }
 
+/* A program's own picture, by way of the kernel, sm:, nvdrv and vi:. */
 static void test_frame(void) {
   Fixture_Buffer image;
   build_frame_program(&image);
@@ -259,6 +263,44 @@ static void test_gpu_loop(void) {
   }
 }
 
+/* Triangles need the renderer: without it they are missing, and the program
+ * still gets to its end. */
+static void test_gpu_draw(void) {
+  Fixture_Buffer image;
+  build_gpu_draw_program(&image);
+  save(image.bytes, image.size);
+  fixture_buffer_free(&image);
+  CHECK(RUN("run", PROGRAM_PATH, "--frames", "1", "--dump-frame", DUMP_PATH) == CLI_EXIT_OK);
+  CHECK(reports("outcome=frame-goal frames=1 virtual_ms="));
+  const uint8_t *ppm = read_dump();
+  for (uint32_t i = 0; i < FRAME_PROGRAM_WIDTH * FRAME_PROGRAM_HEIGHT; i++) {
+    CHECK(memcmp(ppm + 13 + i * 3, (const uint8_t[]){51, 102, 153}, 3) == 0);
+  }
+  if (!offscreen_available()) return;
+
+  const Cli_Exit code = RUN("run", PROGRAM_PATH, "--frames", "1", "--renderer", "webgpu",
+                            "--dump-frame", DUMP_PATH);
+  if (code == CLI_EXIT_NO_GPU) {
+    printf("[" CHECK_NAME "] no adapter: draws are skipped\n");
+    return;
+  }
+  CHECK(code == CLI_EXIT_OK && reports("outcome=frame-goal frames=1 virtual_ms="));
+  ppm = read_dump();
+  for (uint32_t y = 0; y < FRAME_PROGRAM_HEIGHT; y++) {
+    for (uint32_t x = 0; x < FRAME_PROGRAM_WIDTH; x++) {
+      uint8_t expected[3];
+      gpu_draw_program_pixel(x, y, expected);
+      const uint8_t *got = ppm + 13 + (y * FRAME_PROGRAM_WIDTH + x) * 3;
+      if (memcmp(got, expected, 3) == 0) continue;
+      fprintf(stderr, "pixel %u, %u is %u %u %u\n", x, y, got[0], got[1], got[2]);
+      CHECK(false);
+    }
+  }
+  CHECK(RUN("run", PROGRAM_PATH, "--renderer", "webgpu", "--expect-hash", DRAW_GOLDEN) ==
+        CLI_EXIT_OK);
+  CHECK(reports("outcome=exited frames=1 virtual_ms="));
+}
+
 int main(void) {
   test_usage();
   test_test_frame();
@@ -269,6 +311,7 @@ int main(void) {
     test_startup();
     test_gpu_frame();
     test_gpu_loop();
+    test_gpu_draw();
   } else {
     printf("[" CHECK_NAME "] this backend does not execute; the runs are skipped\n");
   }

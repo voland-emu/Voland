@@ -275,6 +275,10 @@ voland/
         engine_2d.c  engine_3d.c  engine_compute.c
       memory/
         gmmu.{h,c}           # GPU memory management unit: GPU address → guest physical ranges
+      renderer/              # links webgpu.h; its own wasm module on web (§13)
+        renderer.{h,c}         # drains the ring, shows frames
+        guest_draw.{h,c}       # draw records on WebGPU
+        web_module.{h,c}       # the module's exports
       shader/
         decompiler.{h,c}     # Maxwell SASS/NVN microcode → IR
         backends/
@@ -1688,9 +1692,9 @@ Command records reference guest memory (vertex/index/uniform data, textures) by 
 - **`core/gpu/decoder.{h,c}`**: each channel has a queue of 4096 items (segments, input fences, output fences), which `nvhost-gpu` fills and the scheduler's round handler works through, 2^18 words or macro instructions a round, channels in turn. A full queue is Busy, which libnx retries. Method writes keep the engines' registers, and those that do something become records: channel and engine semaphores, syncpoint increments, inline uploads, constant buffer updates, copy engine transfers and color clears. A wait stops its channel, and only that one. While decoding is left, idle time passes a round at a time instead of being skipped. When the ring is full, the method is offered again later.
 - **Output fences.** A submission's fence is normally reached by its own commands. If they do not get there, because a segment is not mapped or a method is not known, the decoder issues the rest, so that no program waits forever for work that was skipped. A closed channel's fences are reached too.
 - **`core/gpu/executor.{h,c}`**: carries out the records that only touch memory, in plain C. Since v3.72 it runs inside the renderer on web ("the renderer drains the ring" below); native builds, and a page without a renderer, still run it on the CPU side, right after decoding. Clears support the 8-bit RGBA and BGRA formats, with and without alpha and sRGB, and RGB565. As WebAssembly on an Apple M-series machine, a 1280x720 clear or copy takes about 1.2 ms, and a clear of some channels only about 6 ms.
-- **Not there yet**, each logged once per channel and skipped: draws (recorded since v3.74, below), compute, 2D blits, depth and stencil clears, copies that rearrange components, semaphore arithmetic, and blocks that are not one GOB wide and deep. Counters read 0. The one firmware call deko3d makes (writing a chip register) reports success and does nothing.
+- **Not there yet**, each logged once per channel and skipped: compute, 2D blits, depth and stencil clears, copies that rearrange components, semaphore arithmetic, and blocks that are not one GOB wide and deep. Counters read 0. The one firmware call deko3d makes (writing a chip register) reports success and does nothing.
 
-*As landed (v3.74), draw records.* The CPU side turns a draw into one record. Nothing carries it out yet: without a renderer that draws, the executor logs the first one and skips them all.
+*As landed (v3.74), draw records.* The CPU side turns a draw into one record. The renderer carries it out (v3.75, below). Where none runs, the executor logs the first one and skips them all.
 - **One self-contained record** (version 2 of the stream, [GPU_COMMAND_STREAM.md](GPU_COMMAND_STREAM.md)): target, viewport, scissor, culling, attributes, and the memory of its programs, constants, vertices and indices. The consumer keeps no state from one record to the next.
 - **Right or skipped.** A draw that needs something the record cannot say is skipped as a whole, and logged with the reason: blending, depth or stencil tests with a depth target, several targets or samples, other shader stages, per-instance streams, primitive restart, fans and quads, wide lines and points, and rarer state (the table in `decoder.c`).
 - **Drawn pixels reach guest memory at the next fence,** or before another record touches them. BARRIER is for what no fence follows. Unloading a program records one if needed and waits for it.
@@ -1761,7 +1765,7 @@ The real pipeline:
 
 Terminology fix carried through the codebase: games contain **Maxwell SASS / NVN-compiled microcode**, not PTX. `core/gpu/shader/decompiler.{h,c}` inputs are named accordingly.
 
-*As landed (v3.73), the translator, for programs that run from top to bottom.* Nothing calls it yet: the draws do.
+*As landed (v3.73), the translator, for programs that run from top to bottom.* The draws call it (v3.75, under the renderer below).
 
 - **`shader/decompiler.{h,c}`**: microcode to a flat list of operations, plus what the program reads and writes. It knows moves, float and integer arithmetic, shifts, constant buffers, attributes and interpolation. Predicates, branches, textures, discard and everything else are refused with the instruction's offset and word, so that a draw is skipped rather than drawn wrongly. Encodings are from envytools and NVIDIA's `cla097sph.h`.
 - **`shader/backends/wgsl.{h,c}`**: that list as WGSL. Registers are `u32` variables. The guest's viewport is applied in the vertex shader. Attributes and varyings get counted locations, because WebGPU promises 16 and Maxwell has 32.
@@ -1835,20 +1839,32 @@ Three gates before renderer C is written (Phase 3 spike; clean fallback = the TS
 
 *As landed (v3.71), the renderer module.* `core/gpu/renderer/`: `renderer.{h,c}` over `webgpu.h`, and `web_module.{h,c}`, its exports on web.
 
-- **What it does:** it takes the newest frame from the §6 slots, draws it, and frees the slot. That replaces both earlier blits, the web's TypeScript one and `voland-cli`'s. It draws no guest geometry yet.
+- **What it does:** it takes the newest frame from the §6 slots, draws it, and frees the slot. That replaces both earlier blits, the web's TypeScript one and `voland-cli`'s. Guest geometry came with v3.75.
 - **The device comes from outside.** The GPU worker makes it with the browser's API and imports it with the canvas's view; `voland-cli` makes it through `webgpu.h`. The renderer waits for nothing.
 - **Sharing the layout:** each module has its own copy of `layout.c`'s state, so the renderer adopts the core's `Memory_Layout` (`layout_adopt`). It refuses one that lies inside its own range, which means a core built without the reservation. The service worker's wasm cache is versioned for the same reason: an older core must not be served beside the renderer.
 - **`e2e/renderer.spec.ts`** loads both modules into one memory, fills the renderer's heap to the end and checks that nothing of the core's below guest RAM changed. It needs no adapter, so every engine runs it.
-- **Deviation:** the spike asked for a test with data above 2 GiB and dynamic offsets when the renderer lands. Nothing uses either yet, since the frame slots are in low memory. The test comes with the draws, and so does the replacement for `SetBindGroup`.
+- **Deviation:** the spike asked for a test with data above 2 GiB and dynamic offsets when the renderer lands. Nothing used either then, since the frame slots are in low memory. Both came with the draws (v3.75).
 
-*As landed (v3.72), the renderer drains the ring.* On web the GPU worker carries out the command records and is the completion ring's only producer. Native builds keep doing it on the CPU side, so their runs stay deterministic.
+*As landed (v3.72), the renderer drains the ring.* On web the GPU worker carries out the command records and is the completion ring's only producer. Native builds kept doing it on the CPU side until v3.75, and still do without `--renderer webgpu`.
 
-- **The loop** is `src/gpu-drain.ts`: up to 1024 records per call of `renderer_drain`, one turn of the event loop in between, then `Atomics.waitAsync` on the ring's write index. It bumps the §6 wake word when it has done something. A full completion ring is tried again after 1 ms. It goes on when the device is lost, since these records need none.
+- **The loop** is `src/gpu-drain.ts`: up to 1024 records per call of `renderer_drain`, one turn of the event loop in between, then `Atomics.waitAsync` on the ring's write index. It bumps the §6 wake word when it has done something. A full completion ring is tried again after 1 ms. It goes on when the device is lost: draws are then skipped, and the other records need none.
 - **Who drains is agreed on, never assumed.** The core starts as the consumer. Once the renderer runs, the CPU worker calls `emulator_set_external_gpu`, which is refused while a program is loaded, and only then the GPU worker starts. Without an adapter nothing changes hands.
 - **Changing programs waits for the GPU.** Queued records write the old program's memory. The CPU worker ends the slice loop, waits until `emulator_is_gpu_idle`, unloads, then loads. The wait is asynchronous and in TypeScript; the core only refuses to load or unload before that. After 10 s the load fails with a message. The ring is not reset between programs, since its consumer is running.
 - **Guest memory now has a second writer.** A guest that waits for a fence is ordered by the completion ring. One that polls a semaphore is ordered by its own barriers, which the interpreter therefore carries out as host fences (WASM_JIT.md J7.4).
 - **Measured** (Chromium, Apple M5, a program that clears 3.5 MiB 60 times per second, as much as one 1280x720 frame): the CPU worker's slices take about 8 ms per second instead of about 240.
 - **Timing on web is no longer repeatable:** a fence completes when the other worker gets to it. Golden images come from native builds.
+
+*As landed (v3.75), the renderer draws.* `core/gpu/renderer/guest_draw.{h,c}`, on web and in `voland-cli --renderer webgpu`. A program with deko3d-like commands draws the same triangles in both.
+
+- **Guest memory stays the truth.** The first draw loads the target into a texture; draws to it share one render pass. The pixels go back to guest memory before a fence, a semaphore, a barrier, a draw to another target, or a record that touches the target, so everything after sees them. `renderer_drain` then returns "waits for the GPU" instead of waiting, and its caller calls again. Presenting without that way back comes later.
+- **A draw's inputs are copied when it is taken from the ring,** so constants can change between two draws of one pass. A draw whose vertices, indices or constants overlap what the pass has drawn waits for the store. Its programs are not checked for that: the record names a 64 KiB window, which may run into anything.
+- **Compiled on first use, and stalls.** Programs are known by their bytes, pipelines by their state; a cache that is full is emptied. No cache outlives the session. State that has not changed is not set again (gate 2).
+- **Right or skipped,** as for the records. Skipped and logged once per reason: programs the translator refuses, formats other than 8-bit RGBA and BGRA, more than 7 constant buffers or 8 vertex streams with a used attribute (WebGPU promises 8 of each, and the renderer takes one of the buffers), offsets and strides that are not multiples of 4, and flat inputs that take the last vertex's value. If the GPU refuses a pass or is lost, its pixels are dropped, and fences are still reached.
+- **`SetBindGroup` is replaced on web,** as the spike asked, by a binding that passes the offsets as an array. `e2e/draw-memory.spec.ts` draws with every input and the target below, across and above 2 GiB; it passes in Chromium, Firefox and WebKit (by hand on macOS; in CI only Chromium has an adapter).
+- **`voland-cli`** drains the ring after every slice of virtual time and waits for the GPU there, so a run is as repeatable as before. A failure of the GPU ends the run with the renderer's exit code.
+- **Measured** (1280x720 target, Apple M5, median): one frame from guest memory to the GPU and back takes 5 ms in Chromium, 4 ms in WebKit and 8 ms in Firefox, of which 3 to 4.5 ms is the renderer's own CPU time. 2,000 draws in that frame add 0.1 to 0.6 ms of CPU time when nothing changes between them or only constants do. Shader compiling is not included.
+- **Firefox looks for finished GPU work only every 100 ms,** or when something is submitted, so the same frame first took 100 ms there. `waitForQueue` (`src/gpu-drain.ts`) submits nothing every millisecond while it waits.
+- **Tried by hand** with Voxelcraft 1.0.0, a small deko3d program: the renderer accepts both of its shaders (built with `uam`), and its triangles come out right once the program gets that far. It does not run as is. It needs SetMemoryPermission, SetMemoryAttribute, a new kind for part of a GPU mapping (§12), and a depth buffer.
 
 WebGPU-in-worker (transferred OffscreenCanvas, `getContext("webgpu")`, adapter/device, render pass inside a DedicatedWorker) is verified working on current Chromium, Firefox, and Safari 26; the Playwright matrix is meant to assert it per engine as a regression guard (since v3.56 `e2e/framebuffer.spec.ts` draws a frame wherever the engine offers an adapter, which in CI is Chromium with its software adapter; §16 browser table), since worker-context capabilities have shifted across Safari point releases before.
 
@@ -2350,7 +2366,7 @@ The desktop core ships first as a CLI with **zero Qt dependency** — because th
 - **`run <file>`** loads a decrypted NCA or an NRO and calls `emulator_run_slice` one quantum at a time in deterministic mode, until the frame goal, the program's end, a stop, a deadlock or the virtual time limit (`runner.h`). The same file and options give the same result on every host.
 - **`test-frame`** publishes the core's diagnostic frame (§6) and takes it down the same path. `run --frames` has only synthesized programs in its tests; since v3.64 one of them shows its frame the way homebrew does, through `sm:`, `nvdrv` and `vi:` (`tests/frame_program.h`).
 - **Hash:** SHA-256 over the frame as a binary PPM, alpha left out. `--dump-frame` writes those exact bytes, so `sha256sum` on the dump gives the reported hash.
-- **`--renderer webgpu`** draws the frame into a texture and reads it back (`offscreen.h`). The colours must equal the published frame's exactly, on every adapter. Since v3.71 the drawing is the shared renderer's (§13), fed through the framebuffer slots as on the web; the CLI makes the device and reads the result back.
+- **`--renderer webgpu`** draws the frame into a texture and reads it back (`offscreen.h`). The colours must equal the published frame's exactly, on every adapter. Since v3.71 the drawing is the shared renderer's (§13), fed through the framebuffer slots as on the web; the CLI makes the device and reads the result back. Since v3.75 `run` also has it carry out the program's GPU commands; without the option draws are skipped.
 - **Dawn** is one release of `github.com/google/dawn`, pinned by tag, commit and SHA-256 in `cmake/Dawn.cmake`, used unmodified and downloaded only by the `native-cli` preset (§24). The code uses the standard `webgpu.h` and waits only with `wgpuInstanceProcessEvents`, to keep wgpu-native viable; it has not been built against wgpu-native.
 - **No binary linked with Dawn is distributed yet.** Voland's licence is GPL-2.0 without "or later". Dawn is BSD, but it contains Apache-2.0 code (Abseil, SPIRV-Tools), which the FSF considers incompatible with GPLv2 alone. The maintainers settle this before any such binary ships; the native apps above have the same question.
 - **Deviations:** one `platform/cli/` directory for all native hosts, not `platform/{windows,linux}/`; no host thread yet (§6); only `run`, `test-frame` and `help`, the other subcommands wait for the subsystems behind them.
@@ -2877,7 +2893,7 @@ Build-verified: both the `native-noop` and `web` presets configure, compile, and
 ### Phase 4 — First Boot
 
 - [x] **GPU command ring** (§13): versioned records, CPU-side decode, GPU-side drain. *v3.69 to v3.72. Draws are recorded since v3.74.*
-- [ ] Minimal shader path (stall-on-compile, no cache yet)
+- [x] Minimal shader path (stall-on-compile, no cache yet). *v3.73 to v3.75: translator, draw records, renderer (§13, as landed). Programs with branches or textures are still refused, and so are blending and depth.*
 - [ ] Black output from the NVDEC/VIC stub: read the command buffers far enough to find the output surface (§13; zeroed NV12 shows as green)
 - [x] **vi: + buffer queue (nvnflinger)** — the present contract; without it Phase 4 has no screen. *v3.64: §12 item 7 and §13, as landed. Frames are copied by the CPU; composition of several layers is not done.*
 - [x] fsp-srv (RomFS on decrypted input), hid: **shared-memory writer (N independent npads + style bits — enables same-console multiplayer, §20)**, applet, time (virtual-time-backed). *v3.65: applet and time have landed, with the `set:sys` and `apm` commands and the shared memory SVCs libnx needs (§12 items 8 and 11, as landed). v3.66: fsp-srv and hid complete the box (§12 item 5 and "hid: is a shared-memory service"). Motion, an SD card and saves are not in it.*
@@ -3013,9 +3029,14 @@ The format of this register is "what could go wrong," not "what will go wrong." 
 
 ---
 
-*Document version: 3.74.0*
+*Document version: 3.75.0*
 *Last updated: December 2026*
 *Maintained by: proxy-alt and Null6598*
+
+### Changelog v3.74 → v3.75 (summary)
+
+- **§13: the renderer draws,** on web and in `voland-cli --renderer webgpu`; §25's shader box is ticked. The test with data above 2 GiB that v3.71 postponed has landed with it.
+- **§17:** `voland-cli run --renderer webgpu` has the renderer carry out GPU commands, between slices of virtual time.
 
 ### Changelog v3.73 → v3.74 (summary)
 

@@ -4,9 +4,9 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import { GPU_RING_HEADER_BYTES, GPU_RING_READ_WORD, GPU_RING_WRITE_WORD } from "../../bindings/gpu-ring.ts";
-import { DRAIN_RETRY_MS, startDrain, waitForIdle, type Drain } from "../../src/gpu-drain.ts";
+import { DRAIN_RETRY_MS, startDrain, waitForIdle, waitForQueue, type Drain } from "../../src/gpu-drain.ts";
 
-interface Ring { write: number; read: number; stuck: boolean }
+interface Ring { write: number; read: number; stuck: boolean; pixels?: boolean }
 
 /** Runs the loop with a share of two records per call. Step k's action happens
  * at the k-th await; after the last, it stops. */
@@ -28,10 +28,12 @@ async function run(start: Ring, steps: ReadonlyArray<(ring: Ring) => void>): Pro
     readRead: () => ring.read,
     drain: () => {
       if (!ring.stuck) ring.read += Math.min(2, ring.write - ring.read);
-      return ring.read !== ring.write;
+      if (ring.pixels === true) return "waits-for-gpu";
+      return ring.read !== ring.write ? "more" : "empty";
     },
     wakeCore: () => { events.push("wake"); },
     waitForWrite: (observed, timeoutMs) => advance(`wait ${observed} ${timeoutMs}`),
+    waitForGpu: () => advance("gpu"),
     yieldToEvents: () => advance("yield"),
   });
   await drain.done;
@@ -60,19 +62,46 @@ test("records that cannot be carried out are tried again after a while", async (
     [`wait 2 ${DRAIN_RETRY_MS}`, `wait 2 ${DRAIN_RETRY_MS}`, "wake", "wait 2 undefined"]);
 });
 
+test("waits for the GPU when a record needs its pixels, moved or not", async () => {
+  const start = { write: 1, read: 0, stuck: false, pixels: true };
+  assert.deepEqual(await run(start, [nothing, (ring) => { ring.pixels = false; }]),
+    ["wake", "gpu", "gpu", "wait 1 undefined"]);
+});
+
 test("waits on the index from before the call, so a late record is not missed", async () => {
   const waits: number[] = [];
   let write = 1;
   const drain: Drain = startDrain({
     readWrite: () => write,
     readRead: () => 1,
-    drain: () => { write = 2; return false; }, // one arrives as the call ends
+    drain: () => { write = 2; return "empty"; }, // one arrives as the call ends
     wakeCore: nothing,
     waitForWrite: async (observed) => { waits.push(observed); await Promise.resolve(); drain.stop(); },
+    waitForGpu: () => Promise.resolve(),
     yieldToEvents: () => Promise.resolve(),
   });
   await drain.done;
   assert.deepEqual(waits, [1]);
+});
+
+test("waitForQueue nudges the browser until the work is done or fails", async () => {
+  for (const isLost of [false, true]) {
+    let pauses = 0;
+    let nudges = 0;
+    let settle = nothing;
+    await waitForQueue({
+      workDone: () => new Promise<void>((resolve, reject) => {
+        settle = isLost ? () => reject(new Error("lost")) : resolve;
+      }),
+      nudge: () => { nudges += 1; },
+      pause: async () => {
+        pauses += 1;
+        if (pauses === 3) settle();
+        await new Promise((resolve) => setImmediate(resolve));
+      },
+    });
+    assert.deepEqual([pauses, nudges], [3, 2]);
+  }
 });
 
 test("waitForIdle returns at once, after a wake, or at the limit", async () => {

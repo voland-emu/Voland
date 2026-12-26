@@ -73,7 +73,8 @@ static Error create(uint32_t layout, WGPUDevice device, uint32_t format, bool dr
   if (adopted.code != RESULT_OK) return adopted;
   const Renderer_Config config = {.device = device,
                                   .target_format = (WGPUTextureFormat)format,
-                                  .drains_ring = drains_ring};
+                                  .drains_ring = drains_ring,
+                                  .callback_mode = WGPUCallbackMode_AllowSpontaneous};
   const Error created = renderer_create(&config, &g_renderer);
   if (created.code != RESULT_OK) layout_destroy();
   return created;

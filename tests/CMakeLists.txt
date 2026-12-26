@@ -78,13 +78,14 @@ foreach(cli_unit_test cli_options_test frame_image_test file_source_test runner_
   add_test(NAME ${cli_unit_test} COMMAND ${cli_unit_test})
 endforeach()
 
-# gpu_program.h's and gpu_loop_program.h's programs as the browser test reads
-# them (§13). After changing one: gpu_program_test --write
+# The programs of gpu_program.h, gpu_loop_program.h and gpu_draw_program.h as
+# the browser test reads them (§13). After changing one: gpu_program_test --write
 add_executable(gpu_program_test gpu_program_test.c)
 target_link_libraries(gpu_program_test PRIVATE switch_core loader_fixtures)
 target_compile_definitions(gpu_program_test PRIVATE
   GPU_PROGRAM_TEXT="${CMAKE_CURRENT_SOURCE_DIR}/gpu_program.txt"
   GPU_LOOP_PROGRAM_TEXT="${CMAKE_CURRENT_SOURCE_DIR}/gpu_loop_program.txt"
+  GPU_DRAW_PROGRAM_TEXT="${CMAKE_CURRENT_SOURCE_DIR}/gpu_draw_program.txt"
   $<$<C_COMPILER_ID:MSVC>:_CRT_SECURE_NO_WARNINGS>)
 add_test(NAME gpu_program_test COMMAND gpu_program_test)
 
@@ -99,6 +100,10 @@ if(GPU_BACKEND STREQUAL "webgpu")
   target_link_libraries(offscreen_test PRIVATE voland_cli)
   add_test(NAME offscreen_test COMMAND offscreen_test)
   set_tests_properties(offscreen_test PROPERTIES SKIP_RETURN_CODE 77)
+  add_executable(guest_draw_test guest_draw_test.c)
+  target_link_libraries(guest_draw_test PRIVATE switch_renderer)
+  add_test(NAME guest_draw_test COMMAND guest_draw_test)
+  set_tests_properties(guest_draw_test PROPERTIES SKIP_RETURN_CODE 77)
   add_executable(shader_wgsl_test shader_wgsl_test.c)
   target_link_libraries(shader_wgsl_test PRIVATE switch_renderer)
   add_test(NAME shader_wgsl_test COMMAND shader_wgsl_test)

@@ -4,7 +4,7 @@
 # It links switch_core for the few files both sides share (layout, framebuffer
 # slots, log): the linker takes only those out of the archive.
 
-add_library(switch_renderer STATIC renderer.c)
+add_library(switch_renderer STATIC renderer.c guest_draw.c)
 target_link_libraries(switch_renderer PUBLIC switch_core)
 
 if(EMSCRIPTEN)

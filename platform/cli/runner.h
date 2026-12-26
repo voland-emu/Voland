@@ -36,9 +36,9 @@ typedef enum Runner_Outcome {
   RUNNER_FRAME_GOAL,   /* frame number `frames` was handled */
   RUNNER_FRAME_MISSED, /* it was replaced before the loop saw it */
   RUNNER_STOPPED,      /* fault, halt or breakpoint: see stop_reason */
-  RUNNER_DEADLOCK,     /* every thread waits, with no timeout */
+  RUNNER_DEADLOCK,     /* every thread waits, with no timeout, and the GPU is idle */
   RUNNER_TIME_LIMIT,   /* max_ms of virtual time have passed */
-  RUNNER_HANDLER_FAILED, /* the frame handler returned an error */
+  RUNNER_HANDLER_FAILED, /* the frame or GPU handler returned an error */
 } Runner_Outcome;
 
 /* `number` counts from 1. The pixels are the framebuffer slot's and are
@@ -46,11 +46,20 @@ typedef enum Runner_Outcome {
 typedef Error (*Runner_Frame_Handler)(void *userdata, uint32_t number,
                                       const Framebuffer_Info *info, const uint8_t *pixels);
 
+/* Carries out all GPU commands there are, waiting for the GPU, and returns
+ * how many. An error ends the run. */
+typedef Error (*Runner_Gpu_Handler)(void *userdata, uint32_t *out_records);
+
 typedef struct Runner_Config {
   uint32_t frames;                    /* 0: no goal */
   uint32_t max_ms;                    /* virtual time from the call; at least 1 */
   Runner_Frame_Handler frame_handler; /* NULL: frames are only counted */
   void *frame_userdata;
+  /* NULL: the core does it itself. Else the emulator must have been given an
+   * external GPU (emulator_set_external_gpu). Called after every slice, so
+   * when a fence is reached depends on virtual time only. */
+  Runner_Gpu_Handler gpu_handler;
+  void *gpu_userdata;
 } Runner_Config;
 
 typedef struct Runner_Result {

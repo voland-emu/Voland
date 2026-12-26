@@ -1,9 +1,7 @@
-import { readFileSync } from "node:fs";
-import { fileURLToPath } from "node:url";
-
 import { expect, test, type Page } from "@playwright/test";
 
 import type { VolandE2EBootMilestone } from "../src/e2e-hooks";
+import { readProgram } from "./program-text";
 
 declare global {
   interface Window {
@@ -21,29 +19,23 @@ type Rgb = readonly [number, number, number];
 const SLEEP_SHORT = Buffer.from([0xa0, 0xbe, 0xa0, 0xf2]);
 const SLEEP_LONG = Buffer.from([0xa0, 0xbe, 0xc0, 0xf2]);
 
-/** An NRO that tests/gpu_program_test.c has written as text. */
-function readProgram(name: string): Buffer {
-  const text = readFileSync(fileURLToPath(new URL(`../../../tests/${name}`, import.meta.url)), "utf8");
-  const [size, ...lines] = text.trimEnd().split(/\r?\n/).map((line) => line.split(" "));
-  if (size?.[0] !== "size") throw new Error(`tests/${name}: no size`);
-  const nro = Buffer.alloc(Number(size[1]));
-  for (const [offset = "", hex = ""] of lines) nro.write(hex, Number.parseInt(offset, 16), "hex");
-  return nro;
-}
-
-/** tests/gpu_program.h's program, sleeping at its end. */
-function gpuProgram(): Buffer {
-  const nro = readProgram("gpu_program.txt");
+/** A program that ends once its frame is out, made to sleep there instead. */
+function sleepingProgram(name: string): Buffer {
+  const nro = readProgram(name);
   const sleep = nro.indexOf(SLEEP_SHORT);
   if (sleep < 0) throw new Error("tests/frame_program.h: the end of the code has changed");
   SLEEP_LONG.copy(nro, sleep);
   return nro;
 }
 
+/** tests/gpu_program.h's program. */
+const gpuProgram = (): Buffer => sleepingProgram("gpu_program.txt");
+
 const PICTURE_WIDTH = 64;
 const PICTURE_HEIGHT = 32;
 /* gpu_program_pixel: the copy, the first clear, the second clear. */
-const PIXELS: ReadonlyArray<{ readonly at: readonly [number, number]; readonly colour: Rgb }> = [
+interface Sample { readonly at: readonly [number, number]; readonly colour: Rgb }
+const PIXELS: readonly Sample[] = [
   { at: [4, 4], colour: [16, 32, 128] },
   { at: [28, 28], colour: [112, 224, 128] },
   { at: [35, 4], colour: [51, 102, 153] },
@@ -51,11 +43,29 @@ const PIXELS: ReadonlyArray<{ readonly at: readonly [number, number]; readonly c
   { at: [48, 16], colour: [255, 128, 0] },
 ];
 
+/* gpu_draw_program_pixel: around every shape's edges. */
+const CLEARED: Rgb = [51, 102, 153];
+const TRIANGLE: Rgb = [255, 128, 0];
+const STRIP: Rgb = [0, 255, 102];
+const DRAW_PIXELS: readonly Sample[] = [
+  { at: [0, 0], colour: TRIANGLE }, { at: [31, 0], colour: TRIANGLE }, { at: [0, 31], colour: TRIANGLE },
+  { at: [16, 15], colour: TRIANGLE }, { at: [32, 0], colour: CLEARED }, { at: [16, 16], colour: CLEARED },
+  { at: [36, 8], colour: STRIP }, { at: [47, 23], colour: STRIP }, { at: [35, 8], colour: CLEARED },
+  { at: [48, 23], colour: CLEARED }, { at: [40, 7], colour: CLEARED }, { at: [40, 24], colour: CLEARED },
+  { at: [50, 4], colour: [255, 0, 0] }, { at: [55, 27], colour: [255, 0, 0] },
+  { at: [56, 4], colour: [0, 0, 255] }, { at: [61, 27], colour: [0, 0, 255] },
+  { at: [49, 4], colour: CLEARED }, { at: [62, 4], colour: CLEARED }, { at: [56, 28], colour: CLEARED },
+];
+
+/* The page enlarges the picture smoothly, which mixes a little of a pixel's
+ * neighbours into it. cli_test compares the picture itself. */
+const SCALING_ERROR = 16;
+
 /* gpu_loop_program_color. */
 const LOOP_COLOUR: Rgb = [0, 255, 102];
 
 /** The picture's colours at those pixels, from a real screenshot. */
-async function samplePicture(page: Page): Promise<Rgb[]> {
+async function samplePicture(page: Page, samples: readonly Sample[] = PIXELS): Promise<Rgb[]> {
   const png = await page.screenshot();
   return page.evaluate(async ({ bytes, at, width, height }) => {
     const bitmap = await createImageBitmap(new Blob([new Uint8Array(bytes)], { type: "image/png" }));
@@ -71,7 +81,7 @@ async function samplePicture(page: Page): Promise<Rgb[]> {
         Math.floor(left + (x + 0.5) * scale), Math.floor(top + (y + 0.5) * scale), 1, 1);
       return [data[0] ?? 0, data[1] ?? 0, data[2] ?? 0] as const;
     });
-  }, { bytes: [...png], at: PIXELS.map(({ at }) => at), width: PICTURE_WIDTH, height: PICTURE_HEIGHT });
+  }, { bytes: [...png], at: samples.map(({ at }) => at), width: PICTURE_WIDTH, height: PICTURE_HEIGHT });
 }
 
 /** Boots the page. Skips the test where the engine has no WebGPU, there is
@@ -114,6 +124,20 @@ test("a frame that a program drew with the GPU reaches the screen", async ({ pag
   await load(page, "gpu.nro", gpuProgram());
   await expect.poll(() => frameCounters(page), { timeout: 15_000 }).toEqual({ published: 1, consumed: 1 });
   await expect.poll(() => samplePicture(page), { timeout: 10_000 }).toEqual(PIXELS.map(({ colour }) => colour));
+});
+
+/* The same with triangles: tests/gpu_draw_program.h, also cli_test's. */
+test("a program's triangles reach the screen", async ({ page, browserName }) => {
+  await boot(page, browserName, true);
+  await expect.poll(() => gpuCommands(page)).toBe("renderer");
+  await load(page, "draw.nro", sleepingProgram("gpu_draw_program.txt"));
+  await expect.poll(() => frameCounters(page), { timeout: 15_000 }).toEqual({ published: 1, consumed: 1 });
+  await expect.poll(async () => {
+    const shown = await samplePicture(page, DRAW_PIXELS);
+    return DRAW_PIXELS.filter(({ colour }, i) =>
+      colour.some((value, channel) => Math.abs(value - (shown[i]?.[channel] ?? NaN)) > SCALING_ERROR))
+      .map(({ at }) => at);
+  }, { timeout: 10_000 }).toEqual([]);
 });
 
 /*

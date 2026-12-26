@@ -4,8 +4,8 @@
  * acquires a WebGPU device, and loads the renderer: a second C module in the
  * core's memory (bindings/renderer.ts), which shows the frames the core
  * publishes into the framebuffer slots (src/presenter.ts is the loop) and,
- * once the core has handed it over, carries out the GPU command ring
- * (src/gpu-drain.ts). Draws and shader translation are still to come (§13).
+ * once the core has handed it over, carries out the GPU command ring, draws
+ * included (src/gpu-drain.ts).
  */
 
 import { ResultCode } from "@bindings/core";
@@ -14,9 +14,9 @@ import { GPU_RING_READ_WORD, GPU_RING_WRITE_WORD, gpuRingWords } from "@bindings
 import { CONTROL_WAKE_WORD, controlRegionView, type MemoryLayout } from "@bindings/layout";
 import type { GPUToMainMessage, MainToGPUMessage } from "@bindings/protocol";
 import {
-  frameSize, loadRendererModule, RENDERER_MODULE_URL, textureFormatNumber, type SwitchRendererExports,
+  drainState, frameSize, loadRendererModule, RENDERER_MODULE_URL, textureFormatNumber, type SwitchRendererExports,
 } from "@bindings/renderer";
-import { startDrain } from "@/gpu-drain";
+import { startDrain, waitForQueue } from "@/gpu-drain";
 import { startPresenter, type Presenter } from "@/presenter";
 import { waitForChange } from "@/wait-async";
 import { yieldToEvents } from "@/yield";
@@ -44,16 +44,27 @@ function wakeCore(control: Int32Array): void {
 let startDraining: (() => void) | null = null;
 
 /** Carries out GPU commands from now on. It goes on when the device is lost:
- * so far they only touch memory, and the program waits for them. */
-function drainRing(renderer: SwitchRendererExports, memory: WebAssembly.Memory, layout: MemoryLayout): void {
+ * draws are then skipped, and the program waits for the rest. */
+function drainRing(
+  renderer: SwitchRendererExports, device: GPUDevice, memory: WebAssembly.Memory, layout: MemoryLayout,
+): void {
   const ring = gpuRingWords(memory, layout);
   const control = controlRegionView(memory, layout);
   startDrain({
     readWrite: () => Atomics.load(ring, GPU_RING_WRITE_WORD),
     readRead: () => Atomics.load(ring, GPU_RING_READ_WORD),
-    drain: () => renderer._renderer_drain_ffi() !== 0,
+    drain: () => drainState(renderer._renderer_drain_ffi()),
     wakeCore: () => wakeCore(control),
     waitForWrite: (observed, timeoutMs) => waitForChange(ring, GPU_RING_WRITE_WORD, observed, timeoutMs),
+    // Its own callbacks have run by then or will in the next turn.
+    waitForGpu: async () => {
+      await waitForQueue({
+        workDone: () => device.queue.onSubmittedWorkDone(),
+        nudge: () => device.queue.submit([]),
+        pause: (milliseconds) => new Promise((resolve) => { setTimeout(resolve, milliseconds); }),
+      });
+      await yieldToEvents();
+    },
     yieldToEvents,
   }).done.catch((e: unknown) => {
     postError(`GPU commands stopped: ${e instanceof Error ? e.message : String(e)}`);
@@ -158,7 +169,7 @@ async function init(
   }
 
   log("info", `WebGPU ready, format=${format}, renderer heap left=${renderer._renderer_heap_left_ffi()} bytes`);
-  startDraining = () => drainRing(renderer, memory, layout);
+  startDraining = () => drainRing(renderer, device, memory, layout);
   const ready: GPUToMainMessage = {
     type: "ready",
     adapterName: ((adapter as unknown as { info?: { vendor?: string } }).info?.vendor) ?? null,

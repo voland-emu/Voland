@@ -22,6 +22,7 @@ typedef struct Session {
   Offscreen *offscreen; /* NULL without a renderer */
   uint8_t *pixels;      /* the last frame, room for the largest one */
   Frame_Image image;    /* over `pixels`; pixels NULL while there is none */
+  bool gpu_failed;
 } Session;
 
 static Cli_Exit fail(const Session *session, Cli_Exit code, const char *what, const char *why) {
@@ -38,6 +39,13 @@ static Error keep_frame(void *userdata, uint32_t number, const Framebuffer_Info 
   session->image =
       (Frame_Image){.width = info->width, .height = info->height, .pixels = session->pixels};
   return OK;
+}
+
+static Error run_gpu(void *userdata, uint32_t *out_records) {
+  Session *session = userdata;
+  const Error error = offscreen_run_gpu(session->offscreen, out_records);
+  session->gpu_failed = !error_is_ok(error);
+  return error;
 }
 
 static bool same_colours(const Frame_Image *a, const Frame_Image *b) {
@@ -119,10 +127,15 @@ static Cli_Exit run_loaded(Session *session, Emulator *emulator) {
   const Runner_Config config = {.frames = options->frames,
                                 .max_ms = options->max_ms,
                                 .frame_handler = keep_frame,
-                                .frame_userdata = session};
+                                .frame_userdata = session,
+                                .gpu_handler = session->offscreen ? run_gpu : NULL,
+                                .gpu_userdata = session};
   Runner_Result result;
   const Error error = runner_run(emulator, &config, &result);
   if (!error_is_ok(error)) return fail(session, CLI_EXIT_HOST_ERROR, "run", error.message);
+  if (session->gpu_failed) {
+    return fail(session, CLI_EXIT_RENDER_FAILED, "GPU commands", result.handler_error.message);
+  }
   fprintf(session->out, "outcome=%s frames=%" PRIu32 " virtual_ms=%" PRIu64,
           runner_outcome_name(result.outcome), result.frames, result.virtual_ms);
   if (result.outcome == RUNNER_STOPPED) {
@@ -147,7 +160,8 @@ static Cli_Exit command_run(Session *session) {
     return fail(session, CLI_EXIT_HOST_ERROR, "starting the emulator", error.message);
   }
   emulator.deterministic_time = true;
-  error = emulator_load_program(&emulator, &file.source, options->aslr_seed);
+  if (session->offscreen) error = emulator_set_external_gpu(&emulator, true);
+  if (error_is_ok(error)) error = emulator_load_program(&emulator, &file.source, options->aslr_seed);
   const Cli_Exit code =
       error_is_ok(error) ? run_loaded(session, &emulator)
                          : fail(session, CLI_EXIT_LOAD_FAILED, options->input_path, error.message);

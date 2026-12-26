@@ -131,14 +131,22 @@ static inline void gp_open_channel(FP_Builder *b) {
   fp_ioctl(b, 3, 0xC0104809u, object_context);
 }
 
+/* SUBMIT_GPFIFO: two entries, and two increments among their commands. */
+static inline void gp_submit(FP_Builder *b, const GP_Words *first, const GP_Words *second) {
+  CHECK(first->count * 4u <= GP_SECOND && second->count * 4u <= GP_SECOND);
+  memcpy(b->data + GP_COMMANDS, first->words, first->count * 4u);
+  memcpy(b->data + GP_COMMANDS + GP_SECOND, second->words, second->count * 4u);
+  const uint32_t submit[10] = {0, 0, 2, 0x100, 0, 2,
+                               GP_COMMANDS_VA, first->count << 10,
+                               GP_COMMANDS_VA + GP_SECOND, second->count << 10};
+  fp_ioctl(b, 3, 0xC0284808u, submit);
+}
+
 static inline void gp_draw(FP_Builder *b) {
   static GP_Words first, second;
   first.count = second.count = 0;
   gp_first_commands(&first);
   gp_second_commands(&second);
-  CHECK(first.count * 4u <= GP_SECOND && second.count * 4u <= GP_SECOND);
-  memcpy(b->data + GP_COMMANDS, first.words, first.count * 4u);
-  memcpy(b->data + GP_COMMANDS + GP_SECOND, second.words, second.count * 4u);
   for (uint32_t y = 0; y < GP_COPY_SIZE; y++) {
     for (uint32_t x = 0; x < GP_COPY_SIZE; x++) {
       uint8_t *pixel = b->data + GP_PICTURE + (y * GP_COPY_SIZE + x) * 4;
@@ -148,11 +156,7 @@ static inline void gp_draw(FP_Builder *b) {
   }
 
   gp_open_channel(b);
-  /* SUBMIT_GPFIFO: two entries, and two increments among their commands. */
-  const uint32_t submit[10] = {0, 0, 2, 0x100, 0, 2,
-                               GP_COMMANDS_VA, first.count << 10,
-                               GP_COMMANDS_VA + GP_SECOND, second.count << 10};
-  fp_ioctl(b, 3, 0xC0284808u, submit);
+  gp_submit(b, &first, &second);
 }
 
 /* The NRO. Free it with fixture_buffer_free. */
