@@ -290,6 +290,19 @@
 #define MAXWELL_3D_BIND_SLOT_SHIFT 4u
 #define MAXWELL_3D_BIND_SLOT_MASK 0x1Fu
 
+/* 3D: textures. A handle in a constant buffer picks a header and a sampler
+ * out of two pools; texture/decode.h knows what is in them. */
+#define MAXWELL_3D_SAMPLER_POOL_ADDRESS_HIGH 0x557u
+#define MAXWELL_3D_SAMPLER_POOL_ADDRESS_LOW 0x558u
+#define MAXWELL_3D_SAMPLER_POOL_LAST 0x559u /* the highest index */
+#define MAXWELL_3D_HEADER_POOL_ADDRESS_HIGH 0x55Du
+#define MAXWELL_3D_HEADER_POOL_ADDRESS_LOW 0x55Eu
+#define MAXWELL_3D_HEADER_POOL_LAST 0x55Fu
+#define MAXWELL_3D_SAMPLER_BINDING 0x48Du
+#define MAXWELL_3D_SAMPLER_BINDING_BY_HEADER (1u << 0) /* the header's index picks both */
+#define MAXWELL_3D_TEXTURE_CONSTANTS 0x982u /* the slot that holds the handles */
+#define MAXWELL_3D_TEXTURE_CONSTANTS_MASK 0x1Fu
+
 /* 3D: from clip space to pixels, viewport 0; six floats. */
 #define MAXWELL_3D_VIEWPORT_SCALE 0x280u
 #define MAXWELL_3D_VIEWPORT_OFFSET 0x283u

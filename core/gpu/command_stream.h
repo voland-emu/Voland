@@ -20,9 +20,14 @@
  * or BARRIER is carried out, or a record that touches the same target. Its
  * depths are pixels like its colors.
  *
- * Records name guest memory by guest physical range, never by pointer or
- * GPU address, and hold no host state. A consumer checks every range and
- * size against guest RAM again before it touches memory.
+ * Records name guest memory by guest physical range, never by pointer, and
+ * hold no host state. A consumer checks every range and size against guest RAM
+ * again before it touches memory.
+ *
+ * Textures are the exception. A draw names them by GPU address, because what
+ * they are is only known once the records before it are carried out. MAP
+ * records tell the consumer what GPU addresses mean (memory/address_map.h).
+ * They are the only state it keeps from one record to the next.
  *
  * Records are 8-byte aligned and never wrap: where one would not fit before
  * the end of the ring, a PAD record fills the rest. Both indices count bytes
@@ -37,7 +42,7 @@
 #include "common/layout.h"
 #include "gpu/memory/gmmu.h"
 
-#define GPU_COMMAND_STREAM_VERSION 4u
+#define GPU_COMMAND_STREAM_VERSION 5u
 
 /* Region offsets, in bytes from Memory_Layout.gpu_ring_base. */
 #define GPU_RING_WRITE_INDEX_OFFSET 0u /* u32; the producer's */
@@ -62,6 +67,7 @@ typedef enum Gpu_Command_Type {
   GPU_COMMAND_DRAW = 6,
   GPU_COMMAND_BARRIER = 7, /* only a header: what was drawn is in guest memory */
   GPU_COMMAND_CLEAR_DEPTH = 8,
+  GPU_COMMAND_MAP = 9,
 } Gpu_Command_Type;
 
 typedef struct Gpu_Command_Header {
@@ -158,6 +164,19 @@ typedef struct Gpu_Command_Clear_Depth {
   float value;     /* as the register has it: the consumer clamps it to [0, 1], NaN to 0 */
   uint32_t x, y, width, height; /* pixels; inside the target */
 } Gpu_Command_Clear_Depth;
+
+/* From here on, [gpu_va, gpu_va + size) of an address space is these ranges,
+ * one after the other, whatever it was before. Then: Gpu_Range[range_count],
+ * which together have `size` bytes; none if it is not mapped any more. A long
+ * mapping takes several records. For the consumer that draws; the others
+ * skip it. */
+typedef struct Gpu_Command_Map {
+  Gpu_Command_Header header;
+  uint64_t gpu_va;
+  uint64_t size; /* not 0 */
+  uint32_t space;
+  uint32_t range_count; /* up to GPU_COMMAND_MAX_RANGES */
+} Gpu_Command_Map;
 
 /* Some of the ranges behind a draw: `size` bytes, from the first one on. */
 typedef struct Gpu_Memory {
@@ -266,8 +285,20 @@ typedef struct Gpu_Draw_Blend {
   float constant[4]; /* red to alpha; 0 if no factor uses it */
 } Gpu_Draw_Blend;
 
+/* Where a draw's programs find their textures. The handles are words of the
+ * constant buffer `constant_slot` of each stage, at offsets the program has. A
+ * pool is an array of 32-byte entries (texture/decode.h). */
+typedef struct Gpu_Draw_Textures {
+  uint64_t header_pool, sampler_pool; /* GPU addresses */
+  uint32_t header_last, sampler_last; /* the highest index of each */
+  uint32_t space; /* of all GPU addresses here and in the headers */
+  uint32_t constant_slot;
+  uint32_t sampler_is_header; /* 1: a handle's header index picks the sampler too */
+  uint32_t reserved;
+} Gpu_Draw_Textures;
+
 /* One draw of one instance to one color target, with all the state it needs:
- * nothing carries over from an earlier record. Then:
+ * but for MAP, nothing carries over from an earlier record. Then:
  *   Gpu_Range[range_count]
  *   Gpu_Draw_Constant[constant_count]
  *   Gpu_Draw_Stream[stream_count]
@@ -301,14 +332,16 @@ typedef struct Gpu_Command_Draw {
   uint32_t constant_count, stream_count, attribute_count, range_count;
   Gpu_Draw_Depth depth;
   Gpu_Draw_Blend blend;
+  Gpu_Draw_Textures textures; /* whether a program uses any is not known here */
 } Gpu_Command_Draw;
 
 _Static_assert(sizeof(Gpu_Command_Header) == 8 && sizeof(Gpu_Command_Syncpoint) == 16 &&
                    sizeof(Gpu_Command_Semaphore) == 32 && sizeof(Gpu_Surface) == 32 &&
                    sizeof(Gpu_Command_Write) == 56 && sizeof(Gpu_Command_Copy) == 96 &&
-                   sizeof(Gpu_Command_Clear_Color) == 80 && sizeof(Gpu_Command_Draw) == 280 &&
+                   sizeof(Gpu_Command_Clear_Color) == 80 && sizeof(Gpu_Command_Draw) == 320 &&
                    sizeof(Gpu_Command_Clear_Depth) == 64 && sizeof(Gpu_Draw_Depth) == 48 &&
-                   sizeof(Gpu_Draw_Blend) == 40 &&
+                   sizeof(Gpu_Draw_Blend) == 40 && sizeof(Gpu_Draw_Textures) == 40 &&
+                   sizeof(Gpu_Command_Map) == 32 &&
                    sizeof(Gpu_Draw_Constant) == 20 && sizeof(Gpu_Draw_Stream) == 20 &&
                    sizeof(Gpu_Draw_Attribute) == 8 && sizeof(Gpu_Range) == 16,
                "record layouts are shared with the GPU worker's module");

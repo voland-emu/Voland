@@ -28,6 +28,25 @@
  * draw's inputs are copied when it is added, so a program can go on changing
  * constants between draws without that.
  *
+ * Textures. The consumer finds them, as the hardware does: the handle in the
+ * constant buffer, the header and the sampler in their pools, then the pixels,
+ * by way of the address map that MAP records fill. A texture is uploaded with
+ * the levels the program can see, and kept. If the open pass has drawn over any
+ * of its memory, that is stored first, so drawing to a texture and then
+ * reading it works, through guest memory.
+ *
+ * Guest memory can change without anyone telling. A program may only change a
+ * texture that no draw under way reads, so it waits for a fence or does it by
+ * command. A kept texture is therefore trusted until a fence, semaphore or
+ * barrier, or a record that writes to its memory, has been carried out. The
+ * next draw that uses it hashes its memory, and uploads it again if the hash is
+ * another one. A program that breaks the rule sees the old pixels for up to a
+ * frame. Cost: every texture in use is read once per fence.
+ *
+ * BC formats need the device feature "texture-compression-bc", which whoever
+ * makes the device asks for if the adapter has it. Without it, or if such a
+ * texture's size is not a multiple of 4, the draw is skipped.
+ *
  * Costs: one load and one store of each target per frame, for a program that
  * draws it in one go. Presenting without the way through guest memory, and
  * keeping several targets, come later.
@@ -60,7 +79,14 @@
 /* Vertices, indices and constants between two stores; more of them cause
  * one. */
 #define GUEST_DRAW_STREAM_BYTES (8u * 1024u * 1024u)
-#define GUEST_DRAW_ARENA_BYTES (3u * 1024u * 1024u)
+/* Textures: the ones unused for longest make room, but none that the open pass
+ * uses. If those alone take it all, the pass is stored first. A texture
+ * larger than the limit is refused. */
+#define GUEST_DRAW_TEXTURE_CAPACITY 1024u
+#define GUEST_DRAW_TEXTURE_BYTES (256u * 1024u * 1024u) /* of the GPU's memory */
+#define GUEST_DRAW_SAMPLER_CAPACITY 256u
+#define GUEST_DRAW_ADDRESS_CAPACITY 32768u /* entries of the address map: 1 MiB */
+#define GUEST_DRAW_ARENA_BYTES (6u * 1024u * 1024u)
 
 typedef struct Guest_Draw Guest_Draw;
 
@@ -68,6 +94,8 @@ typedef struct Guest_Draw_Counters {
   uint64_t draws, skipped, loads, stores;
   uint64_t depth_loads, depth_stores; /* of those, with a depth target */
   uint32_t shaders, pipelines; /* compiled */
+  uint64_t texture_uploads, texture_checks; /* a check hashes the memory of one */
+  uint64_t texture_bytes; /* kept now */
 } Guest_Draw_Counters;
 
 typedef enum Guest_Draw_Result {
@@ -81,6 +109,11 @@ Error guest_draw_create(WGPUDevice device, WGPUQueue queue, WGPUCallbackMode cal
 void guest_draw_destroy(Guest_Draw *draw); /* NULL is a no-op */
 
 Guest_Draw_Result guest_draw_add(Guest_Draw *draw, const Gpu_Command_Draw *record);
+
+/* For every record but DRAW, once it does not have to wait and before it is
+ * carried out: takes in MAP, and notes which textures may have changed. Also
+ * after the device was lost. */
+void guest_draw_observe(Guest_Draw *draw, const Gpu_Command_Header *record);
 
 /* Whether `record` has to wait until the drawn pixels are in guest memory. */
 bool guest_draw_blocks(const Guest_Draw *draw, const Gpu_Command_Header *record);

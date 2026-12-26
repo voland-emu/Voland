@@ -1163,11 +1163,92 @@ static void write_draw(Gpu_Decoder *decoder, const Draw_Parts *parts, Gpu_Comman
   decoder->unsettled = true;
 }
 
+/* The first part of a change that one record can say, into decoder->ranges:
+ * all of it mapped, or none of it (no ranges). The answer is its size. */
+static uint64_t first_part(Gpu_Decoder *decoder, const Gmmu_Change *change, uint32_t *out_count) {
+  Gpu_Range *ranges = decoder->ranges;
+  uint32_t count = 0;
+  uint64_t done = 0;
+  while (done < change->size) {
+    const uint64_t gpu_va = change->gpu_va + done;
+    const uint64_t left = change->size - done;
+    const Gmmu_Mapping *mapping = gmmu_find_next(&decoder->gmmu, change->space, gpu_va);
+    uint64_t hole = left;
+    if (mapping && mapping->gpu_va <= gpu_va) {
+      hole = 0;
+    } else if (mapping && mapping->gpu_va - gpu_va < left) {
+      hole = mapping->gpu_va - gpu_va;
+    }
+    Gpu_Range range = {0};
+    if (hole == 0) {
+      const uint64_t into = gpu_va - mapping->gpu_va;
+      const uint64_t gva = mapping->gva + into;
+      const uint64_t span = mapping->size - into < left ? mapping->size - into : left;
+      if (vmm_guest_to_physical(decoder->vmm, gva, span, VMM_PERM_R, &range.guest_pa, &range.size)
+              .code != RESULT_OK) {
+        const uint64_t page = VMM_PAGE_SIZE - gva % VMM_PAGE_SIZE;
+        hole = page < span ? page : span;
+      }
+    }
+    if (hole > 0) {
+      if (count > 0) break;
+      done += hole;
+      continue;
+    }
+    if (count == 0 && done > 0) break; /* behind a hole */
+    if (count > 0 && ranges[count - 1u].guest_pa + ranges[count - 1u].size == range.guest_pa) {
+      ranges[count - 1u].size += range.size;
+    } else if (count < GPU_COMMAND_MAX_RANGES) {
+      ranges[count++] = range;
+    } else {
+      break;
+    }
+    done += range.size;
+  }
+  *out_count = count;
+  return done;
+}
+
+/* What changed in the address spaces since the last draw. False: the ring has
+ * no room for all of it; what is recorded stays so. */
+static bool publish_changes(Gpu_Decoder *decoder) {
+  Gmmu_Change change;
+  while (gmmu_next_change(&decoder->gmmu, &change)) {
+    uint32_t count = 0;
+    if (!room_for(1)) return false;
+    const uint64_t size = first_part(decoder, &change, &count);
+    const size_t range_bytes = count * sizeof decoder->ranges[0];
+    Gpu_Command_Map *record =
+        gpu_ring_reserve(GPU_COMMAND_MAP, (uint32_t)(sizeof *record + range_bytes));
+    if (!record) return false;
+    record->gpu_va = change.gpu_va;
+    record->size = size;
+    record->space = change.space;
+    record->range_count = count;
+    memcpy(record + 1, decoder->ranges, range_bytes);
+    gpu_ring_commit();
+    gmmu_change_published(&decoder->gmmu, size);
+  }
+  return true;
+}
+
+static void set_textures(const Gpu_Channel *channel, Gpu_Draw_Textures *out) {
+  const uint32_t *registers = channel->registers[GPU_ENGINE_3D];
+  out->header_pool = address_at(registers, MAXWELL_3D_HEADER_POOL_ADDRESS_HIGH);
+  out->sampler_pool = address_at(registers, MAXWELL_3D_SAMPLER_POOL_ADDRESS_HIGH);
+  out->header_last = registers[MAXWELL_3D_HEADER_POOL_LAST];
+  out->sampler_last = registers[MAXWELL_3D_SAMPLER_POOL_LAST];
+  out->space = channel->space;
+  out->constant_slot = registers[MAXWELL_3D_TEXTURE_CONSTANTS] & MAXWELL_3D_TEXTURE_CONSTANTS_MASK;
+  out->sampler_is_header =
+      registers[MAXWELL_3D_SAMPLER_BINDING] & MAXWELL_3D_SAMPLER_BINDING_BY_HEADER;
+}
+
 static bool draw(Gpu_Decoder *decoder, Gpu_Channel *channel, bool indexed, uint32_t count) {
   const uint32_t *registers = channel->registers[GPU_ENGINE_3D];
-  if (!room_for(1)) return false;
   /* Nothing to see, whatever the rest of the state is. */
   if (count == 0 || !(registers[MAXWELL_3D_RASTER_ENABLE] & 1u)) return true;
+  if (!publish_changes(decoder) || !room_for(1)) return false;
 
   Gpu_Command_Draw draw = {.topology =
                                registers[MAXWELL_3D_BEGIN] & MAXWELL_3D_BEGIN_TOPOLOGY_MASK,
@@ -1201,6 +1282,7 @@ static bool draw(Gpu_Decoder *decoder, Gpu_Channel *channel, bool indexed, uint3
   memcpy(draw.viewport_scale, registers + MAXWELL_3D_VIEWPORT_SCALE, sizeof draw.viewport_scale);
   memcpy(draw.viewport_offset, registers + MAXWELL_3D_VIEWPORT_OFFSET, sizeof draw.viewport_offset);
   set_vertex_numbers(registers, indexed, count, &draw);
+  set_textures(channel, &draw.textures);
 
   Surface surface;
   Placement place;

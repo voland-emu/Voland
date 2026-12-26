@@ -18,6 +18,7 @@
 #include "gpu/renderer/renderer.h"
 #include "gpu/shader/decompiler.h"
 #include "gpu/surface.h"
+#include "gpu/texture/decode.h"
 #include "shader_assembler.h"
 
 #define SKIP_EXIT_CODE 77
@@ -33,6 +34,10 @@
 #define FRAGMENT_CONSTANTS 0x150000u
 #define INDICES 0x160000u
 #define VERTICES 0x200000u
+#define HANDLES 0x3F0000u
+#define HEADERS 0x400000u
+#define SAMPLERS 0x410000u
+#define TEXELS 0x500000u
 #define MEMORY 0x2000000u
 #define BACKGROUND 0x40302010u
 
@@ -43,6 +48,7 @@ typedef struct Gpu {
   WGPUQueue queue;
   bool done;
   bool errors_expected;
+  bool has_bc;
   uint32_t errors;
 } Gpu;
 
@@ -79,8 +85,19 @@ static void wait_done(void) {
   g_gpu.done = false;
 }
 
-static void open_device(void) {
+static void open_adapter(void) { /* good for one device */
+  const WGPURequestAdapterCallbackInfo adapter = {.mode = WGPUCallbackMode_AllowProcessEvents,
+                                                  .callback = on_adapter};
+  (void)wgpuInstanceRequestAdapter(g_gpu.instance, NULL, adapter);
+  wait_done();
+}
+
+static void open_device(bool with_bc) {
   WGPUDeviceDescriptor descriptor = WGPU_DEVICE_DESCRIPTOR_INIT;
+  const WGPUFeatureName bc = WGPUFeatureName_TextureCompressionBC;
+  g_gpu.has_bc = with_bc && wgpuAdapterHasFeature(g_gpu.adapter, bc);
+  descriptor.requiredFeatureCount = g_gpu.has_bc;
+  descriptor.requiredFeatures = &bc;
   descriptor.uncapturedErrorCallbackInfo.callback = on_error;
   const WGPURequestDeviceCallbackInfo device = {.mode = WGPUCallbackMode_AllowProcessEvents,
                                                 .callback = on_device};
@@ -93,12 +110,9 @@ static void open_device(void) {
 static bool open_gpu(void) {
   g_gpu.instance = wgpuCreateInstance(NULL);
   CHECK(g_gpu.instance != NULL);
-  const WGPURequestAdapterCallbackInfo adapter = {.mode = WGPUCallbackMode_AllowProcessEvents,
-                                                  .callback = on_adapter};
-  (void)wgpuInstanceRequestAdapter(g_gpu.instance, NULL, adapter);
-  wait_done();
+  open_adapter();
   if (!g_gpu.adapter) return false;
-  open_device();
+  open_device(true);
   return true;
 }
 
@@ -1467,20 +1481,926 @@ static void test_large_target(void) {
 
 /* A piece of every skip, and that it leaves the target alone. */
 /* Translated, but a record cannot say yet which texture. */
-static void test_textured_programs(void) {
+/* ---- Textures ----------------------------------------------------------- */
+
+/* All of the memory, at this address of this space. */
+#define TEXTURE_SPACE 3u
+#define TEXTURE_VA 0x1000000000ull
+#define SCATTERED_VA 0x2000000000ull
+#define SAMPLE_WORD 8u /* the handle's place in its constant buffer */
+
+typedef struct Words {
+  uint32_t w[TEXTURE_DESCRIPTOR_WORDS];
+} Words;
+
+static void observe_map(uint64_t gpu_va, uint64_t size, uint32_t count, const Gpu_Range *ranges) {
+  static struct {
+    Gpu_Command_Map record;
+    Gpu_Range ranges[GPU_COMMAND_MAX_RANGES];
+  } map;
+  map.record = (Gpu_Command_Map){
+      .header = {GPU_COMMAND_MAP, (uint32_t)(sizeof map.record + count * sizeof *ranges)},
+      .gpu_va = gpu_va, .size = size, .space = TEXTURE_SPACE, .range_count = count};
+  if (count > 0) memcpy(map.ranges, ranges, count * sizeof *ranges);
+  guest_draw_observe(g_draw, &map.record.header);
+}
+
+static void observe_fence(void) {
+  const Gpu_Command_Syncpoint fence = {.header = {GPU_COMMAND_SYNCPOINT, sizeof fence}};
+  if (guest_draw_blocks(g_draw, &fence.header)) store();
+  guest_draw_observe(g_draw, &fence.header);
+}
+
+/* 2D, RGBA8, all its levels in view. Block-linear if `pitch` is 0. */
+static Words texture_header(uint32_t guest_pa, uint32_t width, uint32_t height, uint32_t block_height,
+                            uint32_t pitch, uint32_t levels) {
+  const uint64_t va = TEXTURE_VA + guest_pa;
+  Words words = {{0x08 | 02222u << 7 | 05432u << 19, (uint32_t)va,
+                  (uint32_t)(va >> 32) | (pitch ? 2u : 3u) << 21,
+                  pitch ? pitch / 32 : block_height << 3 | (levels - 1) << 28,
+                  (width - 1) | 1u << 23, (height - 1) | 1u << 31, 0, (levels - 1) << 4}};
+  return words;
+}
+
+static Words with_format(Words words, uint32_t number, uint32_t type) {
+  words.w[0] = (words.w[0] & ~0x7FFFFu) | number | type * 01111u << 7;
+  return words;
+}
+
+/* Clamped, nearest, all levels, converts sRGB. */
+static const Words k_nearest = {{2u | 2u << 3 | 1u << 13, 1u | 1u << 4 | 2u << 6, 0xFFFu << 12}};
+static const Words k_linear = {{2u | 2u << 3 | 1u << 13, 2u | 2u << 4 | 3u << 6, 0xFFFu << 12}};
+
+static void put_header(uint32_t index, Words words) { memcpy(at(HEADERS) + index * 32, words.w, 32); }
+static void put_sampler(uint32_t index, Words words) { memcpy(at(SAMPLERS) + index * 32, words.w, 32); }
+static void put_handle(uint32_t place, uint32_t header, uint32_t sampler) {
+  const uint32_t handle = header | sampler << 20;
+  memcpy(at(HANDLES) + place * 256 + SAMPLE_WORD * 4, &handle, 4);
+}
+
+/* Attribute 0's first two components are the coordinates; `op` samples to 0. */
+static void put_sampling_program(uint64_t op) {
   Assembled program;
-  restart();
-  put_rectangle(0, 0, 0, 64, 64, 0, 0, 0);
-  const Draw draw = vertex_draw(6);
-  CHECK(draw_alone(&draw));
   sa_begin_fragment(&program);
-  sa_op(&program, SA_TEX(0, 255, 255, 8, 15));
+  sa_interpolate(&program, 0, 2);
+  sa_op(&program, SA_IPA_PASS(4, SA_POSITION + 12));
+  sa_op(&program, SA_RCP(4, 4));
+  sa_op(&program, SA_IPA_MULTIPLY(0, SA_GENERIC(0) + 0, 4));
+  sa_op(&program, SA_IPA_MULTIPLY(1, SA_GENERIC(0) + 4, 4));
+  sa_op(&program, SA_IPA_MULTIPLY(5, SA_GENERIC(0) + 8, 4)); /* a level or a bias */
+  sa_op(&program, op);
   sa_op(&program, SA_EXIT);
   put_program(FRAGMENT_PROGRAM, &program);
-  CHECK(!draw_alone(&draw));
-  put_plain_programs();
+}
+#define SAMPLE SA_TEX(0, 0, 255, SAMPLE_WORD, 15)
+#define SAMPLE_LEVEL (SA_TEX(0, 0, 5, SAMPLE_WORD, 15) | SA_TEX_LL)
+
+static void put_textured(uint32_t first, float x0, float y0, float x1, float y1, float u0, float v0,
+                         float u1, float v1, float level) {
+  const Vertex a = corner(x0, y0, u0, v0, level), b = corner(x1, y0, u1, v0, level);
+  const Vertex c = corner(x0, y1, u0, v1, level), d = corner(x1, y1, u1, v1, level);
+  put_vertices(first, (const Vertex[]){a, b, c, c, b, d}, 6);
+}
+
+/* With the handle at `place`. Six vertices of twelve. */
+static Draw textured_draw(uint32_t place) {
+  Draw draw = vertex_draw(12);
+  draw.record.count = 6;
+  add_constant(&draw, 1, 2, HANDLES + place * 256, 256);
+  draw.record.textures = (Gpu_Draw_Textures){.header_pool = TEXTURE_VA + HEADERS,
+                                             .sampler_pool = TEXTURE_VA + SAMPLERS,
+                                             .header_last = 0x7FF,
+                                             .sampler_last = 0x7FF,
+                                             .space = TEXTURE_SPACE,
+                                             .constant_slot = 2};
+  return draw;
+}
+
+/* Header 0, sampler 0 (nearest) and 1 (linear), handle 0 for both 0. */
+static void restart_textures(void) {
+  restart();
+  observe_map(TEXTURE_VA, MEMORY, 1, &(Gpu_Range){0, MEMORY});
+  memset(at(HEADERS), 0, 0x20000);
+  put_sampler(0, k_nearest);
+  put_sampler(1, k_linear);
+  put_handle(0, 0, 0);
+  put_sampling_program(SAMPLE);
+}
+
+/* Where byte x of row y of a level is. Block-linear: GOBs of 64 bytes by 8
+ * rows, in blocks one GOB wide; in a GOB, bits x0-3 y0 x4 y1 y2 x5. */
+static uint32_t place_of(const Texture_Info *info, const Texture_Level *level, uint32_t x, uint32_t y) {
+  if (info->pitch) return (uint32_t)level->offset + y * info->pitch + x;
+  const uint32_t gobs = 1u << level->block_height_log2;
+  const uint32_t across = (level->row_bytes + 63) / 64;
+  const uint32_t gob = (y / 8 / gobs * across + x / 64) * gobs + y / 8 % gobs;
+  return (uint32_t)level->offset + gob * 512 + (x & 15) + (y & 1) * 16 + (x >> 4 & 1) * 32 +
+         (y >> 1 & 3) * 64 + (x >> 5 & 1) * 256;
+}
+
+static Texture_Info info_of(Words words) {
+  Texture_Info info;
+  uint32_t failed;
+  CHECK_OK(texture_decode_header(words.w, &info, &failed));
+  return info;
+}
+
+/* One texel or block. */
+static void put_block(const Texture_Info *info, uint32_t level_number, uint32_t guest_pa, uint32_t x,
+                      uint32_t y, const void *bytes) {
+  const uint32_t size = texture_format_block_bytes((Texture_Format)info->format);
+  Texture_Level level;
+  texture_level(info, level_number, &level);
+  for (uint32_t i = 0; i < size; i++) {
+    *at(guest_pa + place_of(info, &level, x * size + i, y)) = ((const uint8_t *)bytes)[i];
+  }
+}
+
+static void put_solid(Words words, uint32_t level_number, uint32_t guest_pa, uint32_t color) {
+  const Texture_Info info = info_of(words);
+  Texture_Level level;
+  texture_level(&info, level_number, &level);
+  for (uint32_t y = 0; y < level.height; y++) {
+    for (uint32_t x = 0; x < level.width; x++) put_block(&info, level_number, guest_pa, x, y, &color);
+  }
+}
+
+static bool is_near(uint32_t a, uint32_t b, int32_t steps) {
+  for (uint32_t i = 0; i < 32; i += 8) {
+    const int32_t difference = (int32_t)(a >> i & 0xFF) - (int32_t)(b >> i & 0xFF);
+    if (difference < -steps || difference > steps) return false;
+  }
+  return true;
+}
+
+static uint32_t to_rgba(const float color[4]) {
+  uint32_t value = 0;
+  for (uint32_t i = 0; i < 4; i++) {
+    const float c = color[i] > 1 ? 1 : color[i] > 0 ? color[i] : 0;
+    value |= (uint32_t)(c * 255.0f + 0.5f) << i * 8;
+  }
+  return value;
+}
+
+/* A float of 5 bits of exponent and `mantissa` bits; no infinities. */
+static float small_float(uint32_t bits, uint32_t mantissa, bool has_sign) {
+  const uint32_t exponent = bits >> mantissa & 31, fraction = bits & ((1u << mantissa) - 1);
+  const float one = (float)(1u << mantissa);
+  const float value = exponent == 0 ? ldexpf((float)fraction / one, -14)
+                                    : ldexpf(1.0f + (float)fraction / one, (int)exponent - 15);
+  return has_sign && bits >> (mantissa + 5) & 1 ? -value : value;
+}
+
+static float from_srgb(float c) { return c <= 0.04045f ? c / 12.92f : powf((c + 0.055f) / 1.055f, 2.4f); }
+
+/* A texel, or a block of one color, at random; and what the shader gets. */
+static void make_block(Texture_Format format, uint64_t *state, uint8_t bytes[16], float color[4]) {
+  const uint64_t random = sa_random(state);
+  color[0] = color[1] = color[2] = 0;
+  color[3] = 1;
+  memset(bytes, 0, 16);
+  memcpy(bytes, &random, 8);
+  const uint32_t word = (uint32_t)random;
+  const uint32_t channels = texture_format_block_bytes(format);
+  switch (format) {
+    case TEXTURE_FORMAT_R8_UNORM:
+    case TEXTURE_FORMAT_RG8_UNORM:
+    case TEXTURE_FORMAT_RGBA8_UNORM:
+      for (uint32_t i = 0; i < channels; i++) color[i] = bytes[i] / 255.0f;
+      return;
+    case TEXTURE_FORMAT_R8_SNORM:
+    case TEXTURE_FORMAT_RG8_SNORM:
+    case TEXTURE_FORMAT_RGBA8_SNORM:
+      for (uint32_t i = 0; i < channels; i++) color[i] = (float)(int8_t)bytes[i] / 127.0f;
+      return;
+    case TEXTURE_FORMAT_RGB10A2_UNORM:
+      for (uint32_t i = 0; i < 3; i++) color[i] = (float)(word >> 10 * i & 1023) / 1023.0f;
+      color[3] = (float)(word >> 30) / 3.0f;
+      return;
+    case TEXTURE_FORMAT_RG11B10_FLOAT: {
+      /* Exponents up to 14: below 1. */
+      const uint32_t value = word & ~(1u << 10 | 1u << 21 | 1u << 31);
+      memcpy(bytes, &value, 4);
+      color[0] = small_float(value & 0x7FF, 6, false);
+      color[1] = small_float(value >> 11 & 0x7FF, 6, false);
+      color[2] = small_float(value >> 22, 5, false);
+      return;
+    }
+    case TEXTURE_FORMAT_RGB9E5_FLOAT: {
+      const uint32_t value = (word & 0x7FFFFFF) | (13u + word % 3) << 27;
+      memcpy(bytes, &value, 4);
+      for (uint32_t i = 0; i < 3; i++) {
+        color[i] = ldexpf((float)(value >> 9 * i & 511), (int)(value >> 27) - 15 - 9);
+      }
+      return;
+    }
+    case TEXTURE_FORMAT_R16_FLOAT:
+    case TEXTURE_FORMAT_RG16_FLOAT:
+    case TEXTURE_FORMAT_RGBA16_FLOAT:
+      for (uint32_t i = 0; i < channels / 2; i++) {
+        uint16_t half = (uint16_t)((random >> 16 * i & 0xBFFF));
+        memcpy(bytes + 2 * i, &half, 2);
+        color[i] = small_float(half, 10, true);
+      }
+      return;
+    /* The first of a block's two colors, for all its pixels. */
+    case TEXTURE_FORMAT_BC1_UNORM:
+    case TEXTURE_FORMAT_BC2_UNORM:
+    case TEXTURE_FORMAT_BC3_UNORM: {
+      memset(bytes, 0, 16);
+      const uint32_t at_color = format == TEXTURE_FORMAT_BC1_UNORM ? 0 : 8;
+      const uint16_t packed = (uint16_t)word;
+      memcpy(bytes + at_color, &packed, 2);
+      color[0] = (float)(packed >> 11) / 31.0f;
+      color[1] = (float)(packed >> 5 & 63) / 63.0f;
+      color[2] = (float)(packed & 31) / 31.0f;
+      if (format == TEXTURE_FORMAT_BC2_UNORM) memset(bytes, (int)(word >> 16 & 15) * 17, 8);
+      if (format == TEXTURE_FORMAT_BC2_UNORM) color[3] = (float)(word >> 16 & 15) / 15.0f;
+      if (format == TEXTURE_FORMAT_BC3_UNORM) bytes[0] = (uint8_t)(word >> 16);
+      if (format == TEXTURE_FORMAT_BC3_UNORM) color[3] = bytes[0] / 255.0f;
+      return;
+    }
+    case TEXTURE_FORMAT_BC4_UNORM:
+    case TEXTURE_FORMAT_BC4_SNORM:
+    case TEXTURE_FORMAT_BC5_UNORM:
+    case TEXTURE_FORMAT_BC5_SNORM: {
+      const bool is_signed = format == TEXTURE_FORMAT_BC4_SNORM || format == TEXTURE_FORMAT_BC5_SNORM;
+      const uint8_t values[2] = {(uint8_t)word, (uint8_t)(word >> 8)};
+      memset(bytes, 0, 16);
+      for (uint32_t i = 0; i < channels / 8; i++) {
+        bytes[8 * i] = values[i];
+        color[i] = is_signed ? (float)(int8_t)values[i] / 127.0f : values[i] / 255.0f;
+      }
+      return;
+    }
+    case TEXTURE_FORMAT_BC6H_FLOAT:
+    case TEXTURE_FORMAT_BC6H_UFLOAT: {
+      /* Mode 11: two colors of 3 times 10 bits. */
+      uint64_t low = 3;
+      for (uint32_t i = 0; i < 3; i++) {
+        const uint32_t x = word >> 10 * i & 511;
+        low |= (uint64_t)x << (5 + 10 * i);
+        const bool is_signed = format == TEXTURE_FORMAT_BC6H_FLOAT;
+        const uint32_t wide = x == 0 ? 0 : is_signed ? x == 511 ? 0x7FFF : ((x << 15) + 0x4000) >> 9
+                                                     : ((x << 16) + 0x8000) >> 10;
+        color[i] = small_float(is_signed ? wide * 31 >> 5 : wide * 31 >> 6, 10, false);
+      }
+      memset(bytes, 0, 16);
+      memcpy(bytes, &low, 8);
+      return;
+    }
+    case TEXTURE_FORMAT_BC7_UNORM: {
+      /* Mode 6: two colors of 4 times 7 bits, and a lowest bit for each. */
+      uint64_t low = 1u << 6, high = random >> 32 & 1;
+      for (uint32_t i = 0; i < 4; i++) {
+        const uint32_t x = word >> 7 * i & 127;
+        low |= (uint64_t)x << (7 + 14 * i);
+        color[i] = (float)(x << 1 | (uint32_t)(low >> 63)) / 255.0f;
+      }
+      low |= (random >> 33 & 1) << 63;
+      for (uint32_t i = 0; i < 4; i++) {
+        color[i] = (float)((word >> 7 * i & 127) << 1 | (uint32_t)(low >> 63)) / 255.0f;
+      }
+      memset(bytes, 0, 16);
+      memcpy(bytes, &low, 8);
+      (void)high; /* the second color's: not used */
+      return;
+    }
+    case TEXTURE_FORMAT_NONE:
+    case TEXTURE_FORMAT_COUNT: break;
+  }
+  CHECK(false);
+}
+
+/* Every format, block-linear and with a pitch, also as sRGB. */
+static void test_texture_formats(void) {
+  static const struct {
+    uint8_t format, number, type, has_srgb;
+  } k_formats[] = {
+      {TEXTURE_FORMAT_R8_UNORM, 0x1D, 2, 0},     {TEXTURE_FORMAT_R8_SNORM, 0x1D, 1, 0},
+      {TEXTURE_FORMAT_RG8_UNORM, 0x18, 2, 0},    {TEXTURE_FORMAT_RG8_SNORM, 0x18, 1, 0},
+      {TEXTURE_FORMAT_RGBA8_UNORM, 0x08, 2, 1},  {TEXTURE_FORMAT_RGBA8_SNORM, 0x08, 1, 0},
+      {TEXTURE_FORMAT_RGB10A2_UNORM, 0x09, 2, 0}, {TEXTURE_FORMAT_RG11B10_FLOAT, 0x21, 7, 0},
+      {TEXTURE_FORMAT_RGB9E5_FLOAT, 0x20, 7, 0}, {TEXTURE_FORMAT_R16_FLOAT, 0x1B, 7, 0},
+      {TEXTURE_FORMAT_RG16_FLOAT, 0x0C, 7, 0},   {TEXTURE_FORMAT_RGBA16_FLOAT, 0x03, 7, 0},
+      {TEXTURE_FORMAT_BC1_UNORM, 0x24, 2, 1},    {TEXTURE_FORMAT_BC2_UNORM, 0x25, 2, 1},
+      {TEXTURE_FORMAT_BC3_UNORM, 0x26, 2, 1},    {TEXTURE_FORMAT_BC4_UNORM, 0x27, 2, 0},
+      {TEXTURE_FORMAT_BC4_SNORM, 0x27, 1, 0},    {TEXTURE_FORMAT_BC5_UNORM, 0x28, 2, 0},
+      {TEXTURE_FORMAT_BC5_SNORM, 0x28, 1, 0},    {TEXTURE_FORMAT_BC6H_FLOAT, 0x10, 7, 0},
+      {TEXTURE_FORMAT_BC6H_UFLOAT, 0x11, 7, 0},  {TEXTURE_FORMAT_BC7_UNORM, 0x17, 2, 1},
+  };
+  const uint32_t count = sizeof k_formats / sizeof k_formats[0];
+  CHECK(count == TEXTURE_FORMAT_COUNT - 1);
+  restart_textures();
+  put_textured(0, 0, 0, 32, 32, 0, 0, 1, 1, 0);
+  const Draw draw = textured_draw(0);
+  uint64_t state = 7;
+  for (uint32_t i = 0; i < count * 4; i++) {
+    const uint32_t row = i % count;
+    const bool is_srgb = i >= 2 * count, has_pitch = i / count % 2 != 0;
+    const Texture_Format format = (Texture_Format)k_formats[row].format;
+    const uint32_t block = texture_format_block_size(format);
+    if ((is_srgb && !k_formats[row].has_srgb) || (block > 1 && !g_gpu.has_bc)) continue;
+    Words words = texture_header(TEXELS, 32, 32, 1, has_pitch ? 288 : 0, 1);
+    words = with_format(words, k_formats[row].number, k_formats[row].type);
+    if (is_srgb) words.w[4] |= 1u << 22;
+    const Texture_Info info = info_of(words);
+    uint32_t expected[32][32];
+    for (uint32_t y = 0; y < 32 / block; y++) {
+      for (uint32_t x = 0; x < 32 / block; x++) {
+        uint8_t bytes[16];
+        float color[4];
+        make_block(format, &state, bytes, color);
+        for (uint32_t k = 0; is_srgb && k < 3; k++) color[k] = from_srgb(color[k]);
+        put_block(&info, 0, TEXELS, x, y, bytes);
+        for (uint32_t k = 0; k < block * block; k++) {
+          expected[y * block + k / block][x * block + k % block] = to_rgba(color);
+        }
+      }
+    }
+    put_header(0, words);
+    observe_fence();
+    CHECK(draw_alone(&draw));
+    for (uint32_t k = 0; k < 32 * 32; k++) {
+      const uint32_t shown = pixel(k % 32, k / 32), wanted = expected[k / 32][k % 32];
+      /* BC1 to 3: GPUs round 5 and 6 bits to 8 before they decode sRGB. */
+      const int32_t steps = is_srgb && block > 1 ? 3 : 1;
+      if (!is_near(shown, wanted, steps)) {
+        fprintf(stderr, "format %u, texel %u: %08x, not %08x\n", format, k, shown, wanted);
+      }
+      CHECK(is_near(shown, wanted, steps));
+    }
+  }
+}
+
+/* RGBA8 at random; two windows of the target's size show all of 100x70. */
+static void check_texels(Words words, uint32_t guest_pa, uint32_t mask) {
+  const Texture_Info info = info_of(words);
+  Texture_Level level;
+  texture_level(&info, 0, &level);
+  const Draw draw = textured_draw(0);
+  for (uint32_t window = 0; window < 4; window++) {
+    const uint32_t x0 = window % 2 ? info.width - SIZE : 0, y0 = window / 2 ? info.height - SIZE : 0;
+    const float width = (float)info.width, height = (float)info.height;
+    put_textured(0, 0, 0, SIZE, SIZE, (float)x0 / width, (float)y0 / height,
+                 (float)(x0 + SIZE) / width, (float)(y0 + SIZE) / height, 0);
+    CHECK(draw_alone(&draw));
+    for (uint32_t i = 0; i < SIZE * SIZE; i++) {
+      uint32_t wanted, x = x0 + i % SIZE, y = y0 + i / SIZE;
+      uint32_t place = place_of(&info, &level, x * 4, y);
+      if (mask) place = (place & 0xFFF) | (place >> 12 ^ mask) << 12;
+      memcpy(&wanted, at(guest_pa) + place, 4);
+      CHECK(pixel(i % SIZE, i / SIZE) == wanted);
+    }
+  }
+}
+
+static void test_texture_layouts(void) {
+  restart_textures();
+  uint64_t state = 3;
+  for (uint32_t i = 0; i < 0x40000; i++) *at(TEXELS + i) = (uint8_t)sa_random(&state);
+  for (uint32_t block_height = 0; block_height <= 5; block_height++) {
+    const Words words = texture_header(TEXELS, 100, 70, block_height, 0, 1);
+    put_header(0, words);
+    check_texels(words, TEXELS, 0);
+  }
+  Words words = texture_header(TEXELS + 32, 100, 70, 0, 416, 1);
+  put_header(0, words);
+  check_texels(words, TEXELS + 32, 0);
+
+  /* Its pages in another order: page n at n ^ 5. */
+  Gpu_Range ranges[16];
+  for (uint32_t i = 0; i < 16; i++) ranges[i] = (Gpu_Range){TEXELS + (i ^ 5) * 0x1000, 0x1000};
+  observe_map(SCATTERED_VA, 0x10000, 16, ranges);
+  words = texture_header(0, 100, 70, 2, 0, 1);
+  words.w[2] = (words.w[2] & ~0xFFFFu) | (uint32_t)(SCATTERED_VA >> 32);
+  put_header(0, words);
+  check_texels(words, TEXELS, 5);
+
+  /* One wider than a window of the upload ring has rows for at once. */
+  words = texture_header(TEXELS, 2048, 1024, 4, 0, 1);
+  put_header(0, words);
+  const Texture_Info info = info_of(words);
+  Texture_Level level;
+  texture_level(&info, 0, &level);
+  for (uint32_t y = 0; y < 1024; y++) {
+    for (uint32_t x = 0; x < 2048; x += 32) {
+      const uint32_t value = x << 16 | y;
+      memcpy(at(TEXELS) + place_of(&info, &level, x * 4, y), &value, 4);
+    }
+  }
+  observe_fence();
+  put_textured(0, 0, 0, SIZE, SIZE, 0.5f / 2048 - 0.5f / 64, 0.5f / 1024 - 0.5f / 64,
+               1 + 0.5f / 2048 - 0.5f / 64, 1 + 0.5f / 1024 - 0.5f / 64, 0);
+  const Draw draw = textured_draw(0);
   CHECK(draw_alone(&draw));
-  CHECK(g_gpu.errors == 0);
+  for (uint32_t i = 0; i < SIZE * SIZE; i++) {
+    CHECK(pixel(i % SIZE, i / SIZE) == ((i % SIZE * 32) << 16 | i / SIZE * 16));
+  }
+}
+
+static void test_texture_filters(void) {
+  restart_textures();
+  /* Black and white halves, 2x1. */
+  const uint32_t texels[2] = {0xFF000000, 0xFFFFFFFF};
+  memcpy(at(TEXELS), texels, 8);
+  put_header(0, texture_header(TEXELS, 2, 1, 0, 32, 1));
+  put_textured(0, 0, 0, SIZE, SIZE, -1, 0, 3, 1, 0); /* 16 pixels for each 1 */
+  const Draw draw = textured_draw(0);
+  static const char *const k_nearest_shows[3] = {"01010101", "10011001", "00011111"};
+  for (uint32_t wrap = 0; wrap < 3; wrap++) {
+    for (uint32_t is_v = 0; is_v < 2; is_v++) {
+      Words sampler = k_nearest;
+      sampler.w[0] = (sampler.w[0] & ~(7u | 7u << 3)) | (is_v ? 2u | wrap << 3 : wrap | 2u << 3);
+      put_sampler(0, sampler);
+      put_header(0, is_v ? texture_header(TEXELS + 0x100, 1, 2, 0, 32, 1)
+                         : texture_header(TEXELS, 2, 1, 0, 32, 1));
+      memcpy(at(TEXELS + 0x100), &texels[0], 4);
+      memcpy(at(TEXELS + 0x120), &texels[1], 4);
+      put_textured(0, 0, 0, SIZE, SIZE, is_v ? 0 : -1, is_v ? -1 : 0, is_v ? 1 : 3, is_v ? 3 : 1, 0);
+      CHECK(draw_alone(&draw));
+      for (uint32_t i = 0; i < SIZE; i++) {
+        const uint32_t shown = is_v ? pixel(9, i) : pixel(i, 9);
+        CHECK(shown == texels[k_nearest_shows[wrap][i / 8] - '0']);
+      }
+    }
+  }
+  /* Linear, made larger: a ramp between the texels' centers. */
+  put_handle(0, 0, 1);
+  put_header(0, texture_header(TEXELS, 2, 1, 0, 32, 1));
+  put_textured(0, 0, 0, SIZE, SIZE, 0, 0, 1, 1, 0);
+  CHECK(draw_alone(&draw));
+  CHECK(pixel(5, 9) == texels[0] && pixel(60, 9) == texels[1] && is_near(pixel(32, 9), 0xFF828282, 3));
+  /* Only for one of the directions. */
+  for (uint32_t i = 0; i < 4; i++) {
+    Words sampler = k_nearest;
+    const bool magnify = i & 1, minify = i >> 1;
+    sampler.w[1] = (magnify ? 2u : 1u) | (minify ? 2u : 1u) << 4 | 1u << 6;
+    put_sampler(1, sampler);
+    put_textured(0, 0, 0, SIZE, SIZE, 0, 0, 1, 1, 0);
+    CHECK(draw_alone(&draw));
+    const uint32_t large = pixel(32, 9);
+    CHECK((large != texels[0] && large != texels[1]) == magnify);
+    /* Smaller: a texel's edge is in the middle of one of 4 pixels. */
+    put_header(0, texture_header(TEXELS + 0x1000, 8, 8, 0, 32, 1));
+    for (uint32_t k = 0; k < 64; k++) memcpy(at(TEXELS + 0x1000) + k * 4, &texels[k % 2], 4);
+    put_textured(0, 0, 0, 4, 4, 0, 0, 1, 1, 0);
+    observe_fence();
+    CHECK(draw_alone(&draw));
+    CHECK((pixel(1, 1) != texels[0] && pixel(1, 1) != texels[1]) == minify);
+    put_header(0, texture_header(TEXELS, 2, 1, 0, 32, 1));
+  }
+}
+
+/* 32x32, a color for each of six levels. */
+static uint32_t level_color(uint32_t level) { return 0xFF000000u | (level * 40 + 20) | (250 - level * 40) << 8; }
+
+static void test_texture_levels(void) {
+  restart_textures();
+  Words words = texture_header(TEXELS, 32, 32, 2, 0, 6);
+  for (uint32_t i = 0; i < 6; i++) put_solid(words, i, TEXELS, level_color(i));
+  put_header(0, words);
+  Draw draw = textured_draw(0);
+
+  put_sampling_program(SAMPLE_LEVEL);
+  for (uint32_t i = 0; i < 8; i++) {
+    put_textured(0, 0, 0, 32, 32, 0, 0, 1, 1, (float)i);
+    CHECK(draw_alone(&draw) && pixel(9, 9) == level_color(i < 5 ? i : 5));
+  }
+  /* Part of the chain, as if there were nothing else. */
+  words.w[7] = 2 | 3u << 4;
+  put_header(0, words);
+  for (uint32_t i = 0; i < 4; i++) {
+    put_textured(0, 0, 0, 32, 32, 0, 0, 1, 1, (float)i);
+    CHECK(draw_alone(&draw) && pixel(9, 9) == level_color(i == 0 ? 2 : 3));
+  }
+  words.w[7] = 5u << 4;
+  put_header(0, words);
+  /* The sampler's limits; and halfway between two levels. */
+  Words sampler = k_nearest;
+  sampler.w[2] = 256 | 768u << 12;
+  put_sampler(0, sampler);
+  put_textured(0, 0, 0, 32, 32, 0, 0, 1, 1, 0);
+  CHECK(draw_alone(&draw) && pixel(9, 9) == level_color(1));
+  put_textured(0, 0, 0, 32, 32, 0, 0, 1, 1, 5);
+  CHECK(draw_alone(&draw) && pixel(9, 9) == level_color(3));
+  put_sampler(0, k_linear);
+  put_textured(0, 0, 0, 32, 32, 0, 0, 1, 1, 1.5f);
+  CHECK(draw_alone(&draw) && is_near(pixel(9, 9), 0xFF000000 | 80 | 190 << 8, 2));
+  /* Without levels. */
+  sampler = k_nearest;
+  sampler.w[1] = 1 | 1u << 4 | 1u << 6;
+  put_sampler(0, sampler);
+  put_textured(0, 0, 0, 32, 32, 0, 0, 1, 1, 3);
+  CHECK(draw_alone(&draw) && pixel(9, 9) == level_color(0));
+
+  /* From the size on the screen: with each kind of bias, one level each. */
+  put_sampler(0, k_nearest);
+  put_sampling_program(SAMPLE);
+  put_textured(0, 0, 0, 16, 16, 0, 0, 1, 1, 0);
+  CHECK(draw_alone(&draw) && pixel(9, 9) == level_color(1));
+  words.w[6] = 256u << 6;
+  put_header(0, words);
+  CHECK(draw_alone(&draw) && pixel(9, 9) == level_color(2));
+  sampler = k_nearest;
+  sampler.w[1] |= 256u << 12;
+  put_sampler(0, sampler);
+  CHECK(draw_alone(&draw) && pixel(9, 9) == level_color(3));
+  put_sampling_program(SA_TEX(0, 0, 5, SAMPLE_WORD, 15) | SA_TEX_LB);
+  put_textured(0, 0, 0, 16, 16, 0, 0, 1, 1, 1);
+  CHECK(draw_alone(&draw) && pixel(9, 9) == level_color(4));
+  words.w[6] = (uint32_t)(-512 & 0x1FFF) << 6;
+  put_header(0, words);
+  CHECK(draw_alone(&draw) && pixel(9, 9) == level_color(1));
+
+  /* Longer and longer chains, as long as sizes allow. */
+  put_sampling_program(SAMPLE_LEVEL);
+  put_sampler(0, k_nearest);
+  words = texture_header(TEXELS, 200, 60, 3, 0, 8);
+  for (uint32_t i = 0; i < 8; i++) put_solid(words, i, TEXELS, level_color(i % 6));
+  put_header(0, words);
+  observe_fence();
+  for (uint32_t i = 0; i < 8; i++) {
+    put_textured(0, 0, 0, 32, 32, 0, 0, 1, 1, (float)i);
+    CHECK(draw_alone(&draw) && pixel(31, 31) == level_color(i % 6));
+  }
+}
+
+static void test_texture_components(void) {
+  restart_textures();
+  Words words = texture_header(TEXELS, 4, 4, 0, 0, 1);
+  put_solid(words, 0, TEXELS, 0x40302010);
+  put_textured(0, 0, 0, SIZE, 32, 0, 0, 1, 1, 0);
+  put_textured(6, 0, 32, SIZE, SIZE, 0, 0, 1, 1, 0);
+  static const struct {
+    uint32_t swizzle, shows;
+  } k_cases[] = {{05432, 0x40302010}, {02345, 0x10203040}, {07432, 0xFF302010},
+                 {00000, 0x00000000}, {05252, 0x40104010}, {07777, 0xFFFFFFFF}};
+  Draw draw = textured_draw(0);
+  for (uint32_t i = 0; i < 6; i++) {
+    words.w[0] = (words.w[0] & 0x7FFFF) | k_cases[i].swizzle << 19;
+    put_header(0, words);
+    CHECK(draw_alone(&draw) && shows_rectangle(0, 0, 64, 32, k_cases[i].shows));
+  }
+  CHECK(counters().texture_uploads == 1 && counters().pipelines == 6);
+
+  /* The sampler with the header's number. */
+  put_header(3, words);
+  put_sampler(3, k_nearest);
+  put_sampler(9, (Words){{7}}); /* no such way to wrap */
+  put_handle(0, 3, 9);
+  CHECK(!draw_alone(&draw));
+  draw.record.textures.sampler_is_header = 1;
+  CHECK(draw_alone(&draw) && shows_rectangle(0, 0, 64, 32, 0xFFFFFFFF));
+
+  /* Two textures in a fragment program, one also in the vertex program, which
+   * takes its color for the coordinates. */
+  Assembled program;
+  sa_begin_vertex(&program);
+  sa_op(&program, SA_ALD(0, SA_GENERIC(0), 3));
+  sa_op(&program, SA_ALD(4, SA_GENERIC(1), 2));
+  sa_op(&program, SA_MOV32I(3, 0x3F800000));
+  sa_op(&program, SA_AST(SA_POSITION, 0, 4));
+  sa_op(&program, SA_TEX(4, 4, 255, SAMPLE_WORD, 15) | SA_TEX_LZ);
+  sa_op(&program, SA_AST(SA_GENERIC(0), 4, 4));
+  sa_op(&program, SA_EXIT);
+  put_program(VERTEX_PROGRAM, &program);
+  sa_begin_fragment(&program);
+  sa_interpolate(&program, 0, 2);
+  sa_op(&program, SA_IPA_PASS(4, SA_POSITION + 12));
+  sa_op(&program, SA_RCP(4, 4));
+  for (uint32_t i = 0; i < 4; i++) sa_op(&program, SA_IPA_MULTIPLY(i, SA_GENERIC(0) + 4 * i, 4));
+  sa_op(&program, SA_MOV32I(8, 0));
+  sa_op(&program, SA_MOV32I(9, 0));
+  sa_op(&program, SA_TEX(2, 8, 255, SAMPLE_WORD, 1));     /* red */
+  sa_op(&program, SA_TEX(3, 8, 255, SAMPLE_WORD + 1, 2)); /* green */
+  sa_op(&program, SA_EXIT);
+  put_program(FRAGMENT_PROGRAM, &program);
+  const uint32_t colors[3] = {0x00000011 | 0x2200, 0x33, 0x4400};
+  for (uint32_t i = 0; i < 3; i++) {
+    const Words header = texture_header(TEXELS + 0x1000 + i * 0x1000, 4, 4, 0, 0, 1);
+    put_solid(header, 0, TEXELS + 0x1000 + i * 0x1000, colors[i]);
+    put_header(4 + i, header);
+  }
+  const uint32_t handles[3] = {4, 5, 6};
+  memcpy(at(HANDLES) + SAMPLE_WORD * 4, &handles[1], 8);
+  memcpy(at(HANDLES) + 256 + SAMPLE_WORD * 4, &handles[0], 4);
+  draw = textured_draw(0);
+  add_constant(&draw, 0, 2, HANDLES + 256, 256);
+  CHECK(draw_alone(&draw) && shows_rectangle(0, 0, 64, 32, 0x44332211));
+}
+
+/* Two rectangles that show their textures' first texel. */
+static void test_texture_order(void) {
+  restart_textures();
+  const Words red = texture_header(TEXELS, SIZE, SIZE, 0, SIZE * 4, 1);
+  const Words target = texture_header(OTHER_TARGET, SIZE, SIZE, 0, SIZE * 4, 1);
+  put_solid(red, 0, TEXELS, 0xFF0000FF);
+  fill(OTHER_TARGET, 0xFF00FF00);
+  put_header(0, red);
+  put_header(1, target);
+  put_handle(1, 1, 0);
+  put_textured(0, 0, 0, 32, SIZE, 0, 0, 1, 1, 0);
+  put_textured(6, 32, 0, SIZE, SIZE, 0, 0, 1, 1, 0);
+  Draw left = textured_draw(0), right = textured_draw(1);
+  right.record.first = 6;
+
+  /* Different ones in one pass. */
+  fill(TARGET, BACKGROUND);
+  CHECK(add(&left) && add(&right) && counters().stores == 0);
+  store();
+  CHECK(pixel(5, 5) == 0xFF0000FF && pixel(40, 5) == 0xFF00FF00 && counters().texture_uploads == 2);
+
+  /* Written by a command between two draws of one pass: each has its own. */
+  Draw again = textured_draw(0);
+  again.record.first = 6;
+  fill(TARGET, BACKGROUND);
+  CHECK(add(&left));
+  struct {
+    Gpu_Command_Write record;
+    Gpu_Range range;
+  } write = {.record = {.header = {GPU_COMMAND_WRITE, sizeof write},
+                        .destination = {.range_count = 1, .pitch = 4, .rows = 1},
+                        .rect = {.width_bytes = 4, .rows = 1}},
+             .range = {TEXELS + SIZE * SIZE * 4 - 4, 4}};
+  CHECK(!guest_draw_blocks(g_draw, &write.record.header));
+  guest_draw_observe(g_draw, &write.record.header);
+  put_solid(red, 0, TEXELS, 0xFFFF0000);
+  const uint64_t stores = counters().stores;
+  CHECK(add(&again) && counters().stores == stores + 1);
+  store();
+  CHECK(pixel(5, 5) == 0xFF0000FF && pixel(40, 5) == 0xFFFF0000);
+  /* Written, but the same: nothing to do. */
+  CHECK(add(&left));
+  guest_draw_observe(g_draw, &write.record.header);
+  const Guest_Draw_Counters before = counters();
+  CHECK(add(&again) && counters().stores == before.stores &&
+        counters().texture_uploads == before.texture_uploads &&
+        counters().texture_checks == before.texture_checks + 1);
+  store();
+
+  /* The handle and the header are read at the draw. */
+  fill(TARGET, BACKGROUND);
+  CHECK(add(&left));
+  put_handle(0, 1, 0);
+  CHECK(add(&again));
+  store();
+  CHECK(pixel(5, 5) == 0xFFFF0000 && pixel(40, 5) == 0xFF00FF00);
+  put_handle(0, 0, 0);
+
+  /* Drawn to, then read. */
+  Draw to_texture = textured_draw(0);
+  to_texture.ranges[to_texture.record.target.first_range].guest_pa = OTHER_TARGET;
+  fill(TARGET, BACKGROUND);
+  CHECK(add(&to_texture) && add(&right));
+  store();
+  CHECK(pixel(40, 0) == 0xFFFF0000 && pixel(63, 0) == 0xFF00FF00);
+  /* From the target itself: what was there before. */
+  fill(OTHER_TARGET, 0xFF00FF00);
+  observe_fence();
+  Draw to_itself = textured_draw(1);
+  to_itself.record.first = 6;
+  to_itself.ranges[to_itself.record.target.first_range].guest_pa = OTHER_TARGET;
+  CHECK(add(&to_texture) && add(&to_itself));
+  store();
+  uint32_t shown;
+  memcpy(&shown, at(OTHER_TARGET) + 40 * 4, 4);
+  CHECK(shown == 0xFFFF0000); /* the left half of the texture is in the right */
+  /* Its header drawn over: stored first, and then it is no header. */
+  Draw to_headers = textured_draw(0);
+  to_headers.ranges[to_headers.record.target.first_range].guest_pa = HEADERS;
+  CHECK(add(&to_headers) && !add(&left));
+  store();
+}
+
+static void test_texture_cache(void) {
+  restart_textures();
+  const Words words = texture_header(TEXELS, 16, 16, 0, 0, 1);
+  put_solid(words, 0, TEXELS, 0xFF0000FF);
+  put_header(0, words);
+  put_textured(0, 0, 0, SIZE, SIZE, 0, 0, 1, 1, 0);
+  const Draw draw = textured_draw(0);
+  Guest_Draw_Counters now;
+#define EXPECT(uploads, checks, bytes)                                            \
+  do {                                                                            \
+    now = counters();                                                             \
+    CHECK(now.texture_uploads == (uploads) && now.texture_checks == (checks) &&   \
+          now.texture_bytes == (bytes));                                          \
+  } while (0)
+  for (uint32_t i = 0; i < 3; i++) CHECK(draw_alone(&draw));
+  EXPECT(1, 1, 1024);
+  /* After a fence it is looked at, and uploaded if it is another. */
+  observe_fence();
+  CHECK(draw_alone(&draw) && draw_alone(&draw));
+  EXPECT(1, 2, 1024);
+  put_solid(words, 0, TEXELS, 0xFF00FF00);
+  observe_fence();
+  CHECK(draw_alone(&draw) && shows_rectangle(0, 0, 64, 64, 0xFF00FF00));
+  EXPECT(2, 3, 1024);
+  /* One byte, the last of its padding too: only what it may show counts. */
+  *at(TEXELS + 1023) ^= 1;
+  observe_fence();
+  CHECK(draw_alone(&draw) && pixel(63, 63) == 0xFE00FF00 && pixel(0, 0) == 0xFF00FF00);
+  EXPECT(3, 4, 1024);
+  /* A copy from it leaves it alone, one to it does not; nor does a clear. */
+  struct {
+    Gpu_Command_Copy record;
+    Gpu_Range ranges[2];
+  } copy = {.record = {.header = {GPU_COMMAND_COPY, sizeof copy},
+                       .source = {.range_count = 1, .pitch = 64, .rows = 16},
+                       .destination = {.first_range = 1, .range_count = 1, .pitch = 64, .rows = 16}},
+            .ranges = {{TEXELS, 1024}, {OTHER_TARGET, 1024}}};
+  guest_draw_observe(g_draw, &copy.record.header);
+  CHECK(draw_alone(&draw));
+  EXPECT(3, 4, 1024);
+  copy.ranges[1].guest_pa = TEXELS - 1000;
+  guest_draw_observe(g_draw, &copy.record.header);
+  CHECK(draw_alone(&draw));
+  EXPECT(3, 5, 1024);
+  copy.record.header.size = sizeof copy.record - 8; /* not one that is carried out */
+  guest_draw_observe(g_draw, &copy.record.header);
+  CHECK(draw_alone(&draw));
+  EXPECT(3, 5, 1024);
+  /* Another place behind the same address, and none. */
+  put_solid(texture_header(TEXELS + 0x4000, 16, 16, 0, 0, 1), 0, TEXELS + 0x4000, 0xFFFF00FF);
+  observe_map(TEXTURE_VA + TEXELS, 0x1000, 1, &(Gpu_Range){TEXELS + 0x4000, 0x1000});
+  CHECK(draw_alone(&draw) && shows_rectangle(0, 0, 64, 64, 0xFFFF00FF));
+  observe_map(TEXTURE_VA + TEXELS, 0x1000, 0, NULL);
+  CHECK(!draw_alone(&draw));
+  observe_map(TEXTURE_VA, MEMORY, 1, &(Gpu_Range){0, MEMORY});
+  CHECK(draw_alone(&draw) && pixel(0, 0) == 0xFF00FF00);
+#undef EXPECT
+
+  /* More textures than are kept, then the first again. */
+  for (uint32_t i = 0; i < GUEST_DRAW_TEXTURE_CAPACITY + 10; i++) {
+    const uint32_t color = 0xFF000000 | i;
+    memcpy(at(TEXELS + 0x10000) + i * 32, &color, 4);
+    put_header(0, texture_header(TEXELS + 0x10000 + i * 32, 1, 1, 0, 32, 1));
+    CHECK(add(&draw));
+    if (i % 100 == 0) store();
+    if (i % 100 == 0) CHECK(pixel(9, 9) == color);
+  }
+  store();
+  CHECK(pixel(9, 9) == (0xFF000000 | (GUEST_DRAW_TEXTURE_CAPACITY + 9)));
+  CHECK(counters().texture_bytes == GUEST_DRAW_TEXTURE_CAPACITY * 4);
+  put_header(0, words);
+  const uint64_t uploads = counters().texture_uploads;
+  CHECK(draw_alone(&draw) && pixel(0, 0) == 0xFF00FF00 && counters().texture_uploads == uploads + 1);
+
+  /* 64 MiB each: four fit. The memory behind them is the same 16 MiB. */
+  for (uint32_t i = 0; i < 6; i++) {
+    for (uint32_t k = 0; k < 4; k++) {
+      observe_map(SCATTERED_VA + (uint64_t)i * 0x4000000 + k * 0x1000000, 0x1000000, 1,
+                  &(Gpu_Range){0x1000000, 0x1000000});
+    }
+  }
+  for (uint32_t i = 0; i < 6; i++) {
+    Words large = texture_header(0, 4096, 4096, 4, 0, 1);
+    const uint64_t va = SCATTERED_VA + (uint64_t)i * 0x4000000;
+    large.w[1] = (uint32_t)va;
+    large.w[2] = (uint32_t)(va >> 32) | 3u << 21;
+    put_header(0, large);
+    CHECK(add(&draw) && counters().texture_bytes <= GUEST_DRAW_TEXTURE_BYTES);
+  }
+  store();
+  CHECK(counters().texture_bytes == GUEST_DRAW_TEXTURE_BYTES);
+
+  /* More samplers than are kept. */
+  restart_textures();
+  put_header(0, words);
+  for (uint32_t i = 0; i < GUEST_DRAW_SAMPLER_CAPACITY + 50; i++) {
+    Words sampler = k_nearest;
+    sampler.w[2] = i << 12;
+    put_sampler(0, sampler);
+    CHECK(add(&draw));
+  }
+  store();
+  CHECK(pixel(0, 0) == 0xFF00FF00 && counters().texture_uploads == 1);
+}
+
+static void test_texture_skips(void) {
+  restart_textures();
+  const Words good = texture_header(TEXELS, 16, 16, 0, 0, 1);
+  put_textured(0, 0, 0, SIZE, SIZE, 0, 0, 1, 1, 0);
+#define SKIPS(...)                                       \
+  do {                                                   \
+    Draw draw = textured_draw(0);                        \
+    Gpu_Draw_Textures *t = &draw.record.textures;        \
+    Words h = good, s = k_nearest;                       \
+    (void)t, (void)h, (void)s;                           \
+    put_handle(0, 0, 0);                                 \
+    __VA_ARGS__;                                         \
+    put_header(0, h);                                    \
+    put_sampler(0, s);                                   \
+    CHECK(!draw_alone(&draw) && shows_nothing());        \
+  } while (0)
+  /* No handle. */
+  SKIPS(draw.record.constant_count = 0);
+  SKIPS(t->constant_slot = 3);
+  SKIPS(draw.constants[0].stage = 0);
+  SKIPS(draw.constants[0].memory.size = SAMPLE_WORD * 4 + 3);
+  /* Not in the pools, or those not in memory. */
+  SKIPS(t->header_last = 0; put_header(1, good); put_handle(0, 1, 0));
+  SKIPS(t->sampler_last = 0; put_sampler(1, k_nearest); put_handle(0, 0, 1));
+  SKIPS(t->header_pool = 0);
+  SKIPS(t->header_pool = UINT64_MAX - 7);
+  SKIPS(t->sampler_pool = TEXTURE_VA + MEMORY - 16);
+  SKIPS(t->space = TEXTURE_SPACE + 1);
+  SKIPS(t->space = UINT32_MAX);
+  /* What decode.h refuses: one of each. */
+  SKIPS(h.w[4] = (h.w[4] & ~(15u << 23)) | 2u << 23);
+  SKIPS(h.w[0] = (h.w[0] & ~127u) | 1);
+  SKIPS(h.w[7] = 1);
+  SKIPS(s.w[0] = 3);
+  SKIPS(s.w[1] = 0);
+  /* sRGB as it is stored. */
+  SKIPS(h.w[4] |= 1u << 22; s.w[0] &= ~(1u << 13));
+  /* Not all of it mapped. */
+  SKIPS(h = texture_header(MEMORY - 512, 16, 16, 0, 0, 1));
+  SKIPS(h.w[2] = 3u << 21);
+  /* Blocks of 4 pixels, but not a whole number of them. */
+  SKIPS(h = with_format(texture_header(TEXELS, 18, 16, 0, 0, 1), 0x24, 2));
+  SKIPS(h = with_format(texture_header(TEXELS, 16, 1, 0, 0, 1), 0x24, 2));
+  /* More than the cache holds: 512 MiB, all of it mapped. */
+  for (uint32_t i = 0; i < 32; i++) {
+    observe_map(SCATTERED_VA + i * 0x1000000ull, 0x1000000, 1, &(Gpu_Range){0x1000000, 0x1000000});
+  }
+  SKIPS(h = with_format(texture_header(0, 8192, 8192, 4, 0, 1), 0x03, 7);
+        h.w[1] = 0; h.w[2] = (uint32_t)(SCATTERED_VA >> 32) | 3u << 21);
+  /* In more pieces than are looked at. */
+  static Gpu_Range pieces[GPU_COMMAND_MAX_RANGES];
+  for (uint32_t i = 0; i < GPU_COMMAND_MAX_RANGES; i++) pieces[i] = (Gpu_Range){0x1000000 + i % 2 * 0x2000, 0x1000};
+  for (uint32_t i = 0; i < 2; i++) {
+    observe_map(SCATTERED_VA + i * (uint64_t)GPU_COMMAND_MAX_RANGES * 0x1000,
+                (uint64_t)GPU_COMMAND_MAX_RANGES * 0x1000, GPU_COMMAND_MAX_RANGES, pieces);
+  }
+  SKIPS(h = texture_header(0, 4096, 2048, 4, 0, 1);
+        h.w[1] = 0; h.w[2] = (uint32_t)(SCATTERED_VA >> 32) | 3u << 21);
+#undef SKIPS
+  CHECK(counters().draws == 0 && counters().texture_uploads == 0 && counters().texture_bytes == 0);
+  /* A bad MAP record changes nothing. */
+  Gpu_Command_Map bad = {.header = {GPU_COMMAND_MAP, sizeof bad}, .gpu_va = TEXTURE_VA,
+                         .size = MEMORY, .space = TEXTURE_SPACE, .range_count = 5};
+  guest_draw_observe(g_draw, &bad.header);
+  put_solid(good, 0, TEXELS, 0xFF0000FF);
+  put_header(0, good);
+  const Draw draw = textured_draw(0);
+  CHECK(draw_alone(&draw) && shows_rectangle(0, 0, 64, 64, 0xFF0000FF));
+}
+
+/* Headers and samplers with bits changed: nothing WebGPU refuses. */
+static void test_texture_noise(void) {
+  restart_textures();
+  put_textured(0, 0, 0, SIZE, SIZE, 0, 0, 1, 1, 0);
+  const Draw draw = textured_draw(0);
+  uint64_t state = 11;
+  for (uint32_t i = 0; i < 4000; i++) {
+    const uint32_t levels = 1 + (uint32_t)sa_random(&state) % 5;
+    Words header = texture_header(TEXELS, 16 + (uint32_t)sa_random(&state) % 80, 16, i % 6, i % 4 ? 0 : 512,
+                                  i % 4 ? levels : 1);
+    static const uint8_t k_numbers[][2] = {{0x08, 2}, {0x24, 2}, {0x17, 2}, {0x03, 7}, {0x20, 7}, {0x10, 7}};
+    header = with_format(header, k_numbers[i % 6][0], k_numbers[i % 6][1]);
+    Words sampler = i % 2 ? k_linear : k_nearest;
+    for (uint32_t k = 0; k < i % 3; k++) {
+      header.w[sa_random(&state) % 8] ^= 1u << sa_random(&state) % 32;
+      sampler.w[sa_random(&state) % 3] ^= 1u << sa_random(&state) % 32;
+    }
+    put_header(0, header);
+    put_sampler(0, sampler);
+    (void)add(&draw);
+    if (i % 50 == 0) observe_fence();
+  }
+  store();
+  if (counters().draws < 1500 || counters().skipped < 500) {
+    fprintf(stderr, "%u drawn\n", (uint32_t)counters().draws);
+  }
+  CHECK(counters().draws > 1500 && counters().skipped > 500);
+}
+
+/* A device that was not asked for BC formats. */
+static void test_no_bc(void) {
+  const Gpu before = g_gpu;
+  open_adapter();
+  CHECK(g_gpu.adapter != NULL);
+  open_device(false);
+  restart_textures();
+  put_textured(0, 0, 0, SIZE, SIZE, 0, 0, 1, 1, 0);
+  const Draw draw = textured_draw(0);
+  put_header(0, with_format(texture_header(TEXELS, 16, 16, 0, 0, 1), 0x24, 2));
+  CHECK(!draw_alone(&draw) && shows_nothing());
+  const Words words = texture_header(TEXELS, 16, 16, 0, 0, 1);
+  put_solid(words, 0, TEXELS, 0xFF0000FF);
+  put_header(0, words);
+  CHECK(draw_alone(&draw) && shows_rectangle(0, 0, 64, 64, 0xFF0000FF));
+  guest_draw_destroy(g_draw);
+  g_draw = NULL;
+  wgpuQueueRelease(g_gpu.queue);
+  wgpuDeviceRelease(g_gpu.device);
+  wgpuAdapterRelease(g_gpu.adapter);
+  g_gpu.adapter = before.adapter;
+  g_gpu.device = before.device;
+  g_gpu.queue = before.queue;
+  g_gpu.has_bc = before.has_bc;
 }
 
 static void test_skips(void) {
@@ -1992,20 +2912,89 @@ static void test_order(void) {
   CHECK(g_gpu.errors == 0);
 }
 
+static void push_map(uint64_t gpu_va, uint32_t guest_pa, uint32_t size) {
+  struct {
+    Gpu_Command_Map record;
+    Gpu_Range range;
+  } *map = reserve(GPU_COMMAND_MAP, sizeof *map);
+  map->record.gpu_va = gpu_va;
+  map->record.size = size;
+  map->record.space = TEXTURE_SPACE;
+  map->record.range_count = 1;
+  map->range = (Gpu_Range){guest_pa, size};
+  gpu_ring_commit();
+}
+
+/* Handle, header, sampler and texels all written right before the draw. */
+static void push_textured(const Draw *draw, uint32_t color) {
+  static uint32_t texels[16];
+  const Words header = texture_header(TEXELS, 4, 4, 0, 32, 1);
+  const uint32_t handle = 5 | 6u << 20;
+  for (uint32_t i = 0; i < 4; i++) texels[i] = color;
+  for (uint32_t i = 0; i < 4; i++) push_write(TEXELS + i * 32, texels, 16);
+  push_write(HEADERS + 5 * 32, header.w, 32);
+  push_write(SAMPLERS + 6 * 32, k_nearest.w, 32);
+  push_write(HANDLES + SAMPLE_WORD * 4, &handle, 4);
+  push_draw(draw);
+}
+
+static void test_textured_order(void) {
+  Renderer *renderer = open_renderer();
+  put_sampling_program(SAMPLE);
+  memset(at(HANDLES), 0xEE, 256);
+  memset(at(HEADERS), 0xEE, 0x20000);
+  put_textured(0, 0, 0, 32, SIZE, 0, 0, 1, 1, 0);
+  put_textured(6, 32, 0, SIZE, SIZE, 0, 0, 1, 1, 0);
+  Draw left = textured_draw(0), right = textured_draw(0);
+  right.record.first = 6;
+  fill(TARGET, BACKGROUND);
+  push_map(TEXTURE_VA, 0, MEMORY);
+  push_textured(&left, 0xFF0000FF);
+  push_textured(&right, 0xFF00FF00);
+  push_syncpoint(1);
+  (void)drain(renderer);
+  CHECK(pixel(5, 5) == 0xFF0000FF &&
+        pixel(40, 5) == 0xFF00FF00);
+  /* The other memory behind the addresses, between two draws. */
+  memcpy(at(TEXELS + 0x100000), &(uint32_t){0xFFFFFF00}, 4);
+  fill(TARGET, BACKGROUND);
+  put_textured(6, 32, 0, SIZE, SIZE, 0, 0, 0.125f, 0.125f, 0);
+  push_draw(&left);
+  push_map(TEXTURE_VA + TEXELS, TEXELS + 0x100000, 0x1000);
+  push_draw(&right);
+  push_syncpoint(2);
+  (void)drain(renderer);
+  CHECK(pixel(5, 5) == 0xFF00FF00 && pixel(40, 5) == 0xFFFFFF00);
+  CHECK(g_gpu.errors == 0);
+  renderer_destroy(renderer);
+}
+
 static void test_lost_device(void) {
   Renderer *renderer = open_renderer();
   put_rectangle(0, 0, 0, 64, 64, 1, 1, 1);
   Draw draw = vertex_draw(6);
+  Assembled program;
+  sa_begin_fragment(&program);
+  sa_op(&program, SA_TEX(0, 255, 255, SAMPLE_WORD, 15));
+  sa_op(&program, SA_EXIT);
+  put_program(FRAGMENT_PROGRAM + 0x8000, &program);
+  Draw textured = textured_draw(0);
+  textured.ranges[textured.record.programs[1].first_range].guest_pa = FRAGMENT_PROGRAM + 0x8000;
+  put_header(0, texture_header(TEXELS, 4, 4, 0, 32, 1));
+  put_sampler(0, k_nearest);
+  put_handle(0, 0, 0);
   set_depth(&draw, DEPTH, GPU_DRAW_COMPARE_ALWAYS, true);
   fill_depth(DEPTH, 0.75f);
   fill(TARGET, BACKGROUND);
   g_gpu.errors_expected = true;
   push_draw(&draw);
+  push_map(TEXTURE_VA, 0, MEMORY);
   CHECK(renderer_drain(renderer) == RENDERER_DRAIN_EMPTY);
   wgpuDeviceDestroy(g_gpu.device);
   for (uint32_t i = 1; i <= 5; i++) {
     push_syncpoint(i);
     push_draw(&draw);
+    push_draw(&textured);
   }
   push_clear(OTHER_TARGET, 1.0f);
   push_syncpoint(6);
@@ -2047,13 +3036,23 @@ int main(void) {
   test_targets();
   test_overlaps();
   test_large_target();
-  test_textured_programs();
+  test_texture_formats();
+  test_texture_layouts();
+  test_texture_filters();
+  test_texture_levels();
+  test_texture_components();
+  test_texture_order();
+  test_texture_cache();
+  test_texture_skips();
+  test_texture_noise();
+  test_no_bc();
   test_skips();
   test_large();
   test_caches();
   test_noise();
   guest_draw_destroy(g_draw);
   test_order();
+  test_textured_order();
   test_lost_device(); /* last: the device is gone */
   arena_destroy(&g_arena);
   layout_destroy();

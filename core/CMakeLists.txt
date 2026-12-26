@@ -20,6 +20,7 @@ set(SWITCH_CORE_SOURCES
   gpu/executor.c
   gpu/surface.c
   gpu/macro.c
+  gpu/memory/address_map.c
   gpu/memory/gmmu.c
   gpu/push_buffer.c
   gpu/shader/decompiler.c
@@ -120,6 +121,7 @@ set(SWITCH_CORE_PUBLIC_HEADERS
   gpu/surface.h
   gpu/macro.h
   gpu/maxwell.h
+  gpu/memory/address_map.h
   gpu/memory/gmmu.h
   gpu/push_buffer.h
   gpu/shader/decompiler.h

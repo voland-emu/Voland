@@ -51,7 +51,10 @@ const DRAW_PIXELS: readonly Sample[] = [
   { at: [0, 0], colour: TRIANGLE }, { at: [31, 0], colour: TRIANGLE }, { at: [0, 31], colour: TRIANGLE },
   { at: [16, 15], colour: TRIANGLE }, { at: [32, 0], colour: CLEARED }, { at: [16, 16], colour: CLEARED },
   { at: [36, 8], colour: STRIP }, { at: [47, 23], colour: STRIP }, { at: [35, 8], colour: CLEARED },
-  { at: [48, 23], colour: CLEARED }, { at: [40, 7], colour: CLEARED }, { at: [40, 24], colour: CLEARED },
+  { at: [48, 23], colour: CLEARED }, { at: [40, 7], colour: CLEARED },
+  // The texture's quarters: two are opaque, two add to the background.
+  { at: [37, 25], colour: [255, 255, 0] }, { at: [41, 25], colour: [111, 132, 153] },
+  { at: [41, 29], colour: [0, 128, 255] }, { at: [45, 29], colour: [151, 202, 253] },
   { at: [50, 4], colour: [255, 0, 0] }, { at: [55, 27], colour: [255, 0, 0] },
   { at: [56, 4], colour: [0, 0, 255] }, { at: [61, 27], colour: [0, 0, 255] },
   { at: [49, 4], colour: CLEARED }, { at: [62, 4], colour: CLEARED }, { at: [56, 28], colour: CLEARED },

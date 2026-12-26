@@ -187,6 +187,11 @@ static bool request_device(Offscreen *o) {
   const WGPURequestDeviceCallbackInfo callback = {.mode = WGPUCallbackMode_AllowProcessEvents,
                                                   .callback = on_device,
                                                   .userdata1 = o};
+  const WGPUFeatureName bc = WGPUFeatureName_TextureCompressionBC;
+  if (wgpuAdapterHasFeature(o->adapter, bc)) { /* for the guest's textures */
+    descriptor.requiredFeatureCount = 1;
+    descriptor.requiredFeatures = &bc;
+  }
   begin_wait(o);
   (void)wgpuAdapterRequestDevice(o->adapter, &descriptor, callback);
   if (!wait_done(o)) return false;

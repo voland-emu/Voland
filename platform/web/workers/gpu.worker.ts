@@ -125,7 +125,11 @@ async function init(
     return;
   }
 
-  const device = await adapter.requestDevice();
+  // For the guest's textures; draws that need it are skipped without it.
+  const wanted: readonly GPUFeatureName[] = ["texture-compression-bc"];
+  const device = await adapter.requestDevice({
+    requiredFeatures: wanted.filter((feature) => adapter.features.has(feature)),
+  });
   const context = canvas.getContext("webgpu") as GPUCanvasContext | null;
   if (!context) {
     postError("getContext('webgpu') returned null");
