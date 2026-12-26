@@ -31,6 +31,43 @@ static uint32_t find_start(const Gmmu *gmmu, uint32_t space, uint64_t gpu_va) {
   return gmmu->count;
 }
 
+/* Too many to remember: every space with one is published as a whole. */
+static void merge_changes(Gmmu *gmmu) {
+  bool changed[GMMU_SPACE_COUNT] = {false};
+  for (uint32_t i = 0; i < gmmu->change_count; i++) {
+    changed[gmmu->changes[(gmmu->first_change + i) % GMMU_CHANGE_CAPACITY].space] = true;
+  }
+  gmmu->first_change = gmmu->change_count = 0;
+  for (uint32_t space = 0; space < GMMU_SPACE_COUNT; space++) {
+    if (!changed[space]) continue;
+    gmmu->changes[gmmu->change_count++] = (Gmmu_Change){.size = ADDRESS_LIMIT, .space = space};
+  }
+}
+
+static void add_change(Gmmu *gmmu, uint32_t space, uint64_t gpu_va, uint64_t size) {
+  if (gmmu->change_count == GMMU_CHANGE_CAPACITY) merge_changes(gmmu);
+  gmmu->changes[(gmmu->first_change + gmmu->change_count++) % GMMU_CHANGE_CAPACITY] =
+      (Gmmu_Change){.gpu_va = gpu_va, .size = size, .space = space};
+}
+
+bool gmmu_next_change(const Gmmu *gmmu, Gmmu_Change *out) {
+  if (gmmu->change_count == 0) return false;
+  *out = gmmu->changes[gmmu->first_change];
+  return true;
+}
+
+void gmmu_change_published(Gmmu *gmmu, uint64_t size) {
+  if (gmmu->change_count == 0) return;
+  Gmmu_Change *change = &gmmu->changes[gmmu->first_change];
+  if (size < change->size) {
+    change->gpu_va += size;
+    change->size -= size;
+    return;
+  }
+  gmmu->first_change = (gmmu->first_change + 1u) % GMMU_CHANGE_CAPACITY;
+  gmmu->change_count--;
+}
+
 static void remove_mappings(Gmmu *gmmu, uint32_t at, uint32_t count) {
   memmove(&gmmu->mappings[at], &gmmu->mappings[at + count],
           (size_t)(gmmu->count - at - count) * sizeof gmmu->mappings[0]);
@@ -63,19 +100,24 @@ Error gmmu_map(Gmmu *gmmu, uint32_t space, uint64_t gpu_va, uint64_t size, uint6
   gmmu->mappings[at] =
       (Gmmu_Mapping){.gpu_va = gpu_va, .size = size, .gva = gva, .space = space};
   gmmu->count++;
+  add_change(gmmu, space, gpu_va, size);
   return OK;
 }
 
 bool gmmu_unmap(Gmmu *gmmu, uint32_t space, uint64_t gpu_va) {
   const uint32_t at = find_start(gmmu, space, gpu_va);
   if (at == gmmu->count) return false;
+  add_change(gmmu, space, gpu_va, gmmu->mappings[at].size);
   remove_mappings(gmmu, at, 1);
   return true;
 }
 
 void gmmu_unmap_space(Gmmu *gmmu, uint32_t space) {
   const uint32_t first = lower_bound(gmmu, space, 0);
-  remove_mappings(gmmu, first, lower_bound(gmmu, space + 1u, 0) - first);
+  const uint32_t count = lower_bound(gmmu, space + 1u, 0) - first;
+  if (count == 0) return;
+  add_change(gmmu, space, 0, ADDRESS_LIMIT);
+  remove_mappings(gmmu, first, count);
 }
 
 const Gmmu_Mapping *gmmu_find(const Gmmu *gmmu, uint32_t space, uint64_t gpu_va) {
@@ -87,6 +129,13 @@ const Gmmu_Mapping *gmmu_find(const Gmmu *gmmu, uint32_t space, uint64_t gpu_va)
   if (at == 0) return NULL;
   const Gmmu_Mapping *previous = &gmmu->mappings[at - 1u];
   return previous->space == space && gpu_va - previous->gpu_va < previous->size ? previous : NULL;
+}
+
+const Gmmu_Mapping *gmmu_find_next(const Gmmu *gmmu, uint32_t space, uint64_t gpu_va) {
+  const Gmmu_Mapping *here = gmmu_find(gmmu, space, gpu_va);
+  if (here) return here;
+  const uint32_t at = lower_bound(gmmu, space, gpu_va);
+  return at < gmmu->count && gmmu->mappings[at].space == space ? &gmmu->mappings[at] : NULL;
 }
 
 /* The guest memory at gpu_va: up to `size` bytes, no further than the end of

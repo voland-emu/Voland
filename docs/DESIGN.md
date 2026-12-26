@@ -275,6 +275,7 @@ voland/
         engine_2d.c  engine_3d.c  engine_compute.c
       memory/
         gmmu.{h,c}           # GPU memory management unit: GPU address → guest physical ranges
+        address_map.{h,c}    # the renderer's copy of that, from MAP records
       renderer/              # links webgpu.h; its own wasm module on web (§13)
         renderer.{h,c}         # drains the ring, shows frames
         guest_draw.{h,c}       # draw records on WebGPU
@@ -1690,7 +1691,7 @@ flowchart LR
     ENC --> OFF
 ```
 
-Command records reference guest memory (vertex/index/uniform data, textures) by guest physical ranges resolved by the CPU-side decoder; the GPU Worker reads them through its guest-RAM view. Record format is versioned so the two workers can never silently disagree.
+Command records reference guest memory (vertex/index/uniform data) by guest physical ranges resolved by the CPU-side decoder; textures are the exception and are named by GPU address (v3.80, below); the GPU Worker reads them through its guest-RAM view. Record format is versioned so the two workers can never silently disagree.
 
 *As landed (v3.69), the parts of the decoder that stand alone:*
 - **`core/gpu/command_stream.{h,c}`**: the ring and version 1 of its records, for syncpoints, semaphores, inline writes, copies and color clears ([GPU_COMMAND_STREAM.md](GPU_COMMAND_STREAM.md)). Records vary in size, so this is its own ring, not `common/ring_buffer`. The region has a 64-byte header in front of its 4 MiB (§4), so that the capacity stays a power of two.
@@ -1706,7 +1707,7 @@ Command records reference guest memory (vertex/index/uniform data, textures) by 
 
 *As landed (v3.74), draw records.* The CPU side turns a draw into one record. The renderer carries it out (v3.75, below). Where none runs, the executor logs the first one and skips them all.
 - **One self-contained record** (version 2 of the stream, [GPU_COMMAND_STREAM.md](GPU_COMMAND_STREAM.md)): target, viewport, scissor, culling, attributes, and the memory of its programs, constants, vertices and indices. The consumer keeps no state from one record to the next.
-- **Right or skipped.** A draw that needs something the record cannot say is skipped as a whole, and logged with the reason: textures (v3.79, below), some blending (v3.78, below), stencil tests with a depth target, some depth tests (v3.77, below), several targets or samples, other shader stages, per-instance streams, primitive restart, fans and quads, wide lines and points, and rarer state (the table in `decoder.c`).
+- **Right or skipped.** A draw that needs something the record cannot say is skipped as a whole, and logged with the reason: some blending (v3.78, below), stencil tests with a depth target, some depth tests (v3.77, below), several targets or samples, other shader stages, per-instance streams, primitive restart, fans and quads, wide lines and points, and rarer state (the table in `decoder.c`).
 - **Drawn pixels reach guest memory at the next fence,** or before another record touches them. BARRIER is for what no fence follows. Unloading a program records one if needed and waits for it.
 - **`core/gpu/surface.{h,c}`**: reading and writing surfaces, taken out of the executor for the renderer to share.
 - **Deterministic mode** (§17): while another consumer of the ring has records left, idle time passes one round at a time.
@@ -1894,7 +1895,7 @@ Three gates before renderer C is written (Phase 3 spike; clean fallback = the TS
 - **Skipped, and logged once per reason:** a second source color, "advanced" equations, and a color function that takes both the constant's color and its alpha, since WebGPU has one constant for both.
 - **Accuracy:** the test compares every pair of factors with a simple reference, on random pixels. An Apple GPU stays within one step of 255; the test allows three, because software adapters round every product to 8 bits. The last bits can differ from the Tegra X1's.
 
-*As landed (v3.79), textures: decoding and sampling.* Pieces that no draw uses yet: a draw whose program has textures is still skipped.
+*As landed (v3.79), textures: decoding and sampling.* Draws use them since v3.80, below.
 
 - **`core/gpu/texture/decode.{h,c}`**: what the guest says about a texture (its header and its sampler, 32 bytes each), and where each mip level lies. Two-dimensional textures of one layer and one sample, up to 8192 pixels, pitch or block-linear, in 22 formats: 8-bit, 10-bit, 16-bit float and packed float ones, and BC1 to BC7. WebGPU has all of them, so no texel is converted. Field positions are from NVIDIA's `clb197tex.h`; format numbers and the shrinking of blocks in small levels were read from deko3d.
 - **Refused by name and number,** so that the draw is skipped: ASTC, integer, 16-bit normalized and depth formats, arrays, cubes, 3D, multisampled and sparse textures, coordinates in pixels, borders, and the "mirror once" and "clamp" wraps. Comparison samplers are read as plain ones, since only programs that compare are refused.
@@ -1903,6 +1904,19 @@ Three gates before renderer C is written (Phase 3 spike; clean fallback = the TS
 - **Vertex programs** have no automatic level, so they use level 0. Biases are cut to WebGPU's range, -16 to 15.99.
 - **`texture_hash`** is Voland's own and not cryptographic. It is for noticing that a texture's memory has changed.
 - **Checked** against sizes and hashes from a separate script, and by sampling a small texture on a real adapter, from both stages. No header, sampler or program made by a real program has been tried.
+
+*As landed (v3.80), textured draws.* Version 5 of the command stream adds the MAP record, and to DRAW where the texture pools and the handles are.
+
+- **The renderer finds a draw's textures.** *Deviation:* every other input of a draw is named by guest physical ranges, but its textures are named by GPU address. Programs write handles, headers and pixels by command, often right before the draw. When the CPU side decodes the draw, those writes are still in the ring, so it would read old values. The consumer reads them in order: the handle in the constant buffer, header and sampler in their pools, then the pixels.
+- **MAP records** give it the addresses. The CPU side notes what programs map and unmap, and publishes that before the next draw. `core/gpu/memory/address_map.{h,c}` keeps it: 32768 entries, 1 MiB. More than 256 changes between two draws, and the address spaces they are in are published anew.
+- **Textures are kept** in up to 256 MiB of the GPU's memory, 1024 of them. Those unused for longest go first. A texture has the levels its header shows; textures that differ only in component order or bias share their pixels.
+- **When a kept texture is checked.** Nothing tells the renderer when a program changes a texture from the CPU. So it trusts a texture until a fence, semaphore, barrier or MAP record, or a record that writes to its memory. The next draw that uses it hashes its memory, and uploads it again if the hash is another one. A program that changes a texture while a draw may still read it can see the old pixels until the next fence.
+- **Drawing to a texture and then reading it** works through guest memory: the open pass is stored first. That is also so if a texture that the pass uses has changed, so earlier draws keep the old pixels. A draw that reads its own target sees what was there before it.
+- **BC formats** need the WebGPU feature `texture-compression-bc`. The page and `voland-cli` ask for it if the adapter has it.
+- **Skipped, and logged once per reason:** what the header, the sampler or the instruction is refused for (above); BC textures without the feature, or whose size is not a multiple of 4; an sRGB texture whose sampler asks for the stored values; textures not wholly mapped, in more than 4096 pieces, or larger than the cache; and handles outside their buffer or pool.
+- **Known limit:** the renderer keeps the addresses of a closed address space until they are mapped again. They always lead to guest RAM, so at worst a broken program draws with the wrong pixels.
+- **Measured** (Apple M5, median): in `voland-cli`'s renderer, a 1280x720 frame of one draw takes 2.9 ms, and a texture of the same size or blending adds nothing measurable. Checking that texture each frame adds 0.15 ms, uploading it each frame 1.7 ms. In the browser, checking costs 2.6 ms per frame for 20 MiB of textures in use and 13 ms for 100 MiB in Chromium; 3.7 and 18 ms in WebKit. *So a program that uses 100 MiB per frame does not reach 60 frames per second this way.*
+- **Checked** on a real adapter: every format in both layouts, against values worked out by the test; scattered pages, all levels, filters, wraps, component orders, both stages, and the order of commands and draws. `voland-cli`, Chromium and WebKit draw the shared test program's texture, which the copy engine uploads right before the draw. Not tried: a real program with textures, and Firefox.
 
 WebGPU-in-worker (transferred OffscreenCanvas, `getContext("webgpu")`, adapter/device, render pass inside a DedicatedWorker) is verified working on current Chromium, Firefox, and Safari 26; the Playwright matrix is meant to assert it per engine as a regression guard (since v3.56 `e2e/framebuffer.spec.ts` draws a frame wherever the engine offers an adapter, which in CI is Chromium with its software adapter; §16 browser table), since worker-context capabilities have shifted across Safari point releases before.
 
@@ -2931,7 +2945,7 @@ Build-verified: both the `native-noop` and `web` presets configure, compile, and
 ### Phase 4 — First Boot
 
 - [x] **GPU command ring** (§13): versioned records, CPU-side decode, GPU-side drain. *v3.69 to v3.72. Draws are recorded since v3.74.*
-- [x] Minimal shader path (stall-on-compile, no cache yet). *v3.73 to v3.75: translator, draw records, renderer (§13, as landed). Programs with branches are still refused, draws with textures skipped, and so is some blending. Depth: v3.77. Blending: v3.78. Texture decoding and sampling instructions: v3.79.*
+- [x] Minimal shader path (stall-on-compile, no cache yet). *v3.73 to v3.75: translator, draw records, renderer (§13, as landed). Programs with branches are still refused, and some blending is skipped. Depth: v3.77. Blending: v3.78. Textures: v3.79 and v3.80.*
 - [ ] Black output from the NVDEC/VIC stub: read the command buffers far enough to find the output surface (§13; zeroed NV12 shows as green)
 - [x] **vi: + buffer queue (nvnflinger)** — the present contract; without it Phase 4 has no screen. *v3.64: §12 item 7 and §13, as landed. Frames are copied by the CPU; composition of several layers is not done.*
 - [x] fsp-srv (RomFS on decrypted input), hid: **shared-memory writer (N independent npads + style bits — enables same-console multiplayer, §20)**, applet, time (virtual-time-backed). *v3.65: applet and time have landed, with the `set:sys` and `apm` commands and the shared memory SVCs libnx needs (§12 items 8 and 11, as landed). v3.66: fsp-srv and hid complete the box (§12 item 5 and "hid: is a shared-memory service"). Motion, an SD card and saves are not in it.*
@@ -3067,9 +3081,13 @@ The format of this register is "what could go wrong," not "what will go wrong." 
 
 ---
 
-*Document version: 3.79.0*
+*Document version: 3.80.0*
 *Last updated: December 2026*
 *Maintained by: proxy-alt and Null6598*
+
+### Changelog v3.79 → v3.80 (summary)
+
+- **§13: textured draws.** Version 5 of the command stream, with MAP records; the renderer finds, uploads and keeps textures. *Deviation:* a draw's textures are named by GPU address, not by guest physical ranges.
 
 ### Changelog v3.78 → v3.79 (summary)
 

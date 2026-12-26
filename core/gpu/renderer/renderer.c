@@ -150,8 +150,9 @@ Renderer_Drain renderer_drain(Renderer *r) {
     if (!store_first && header->type == GPU_COMMAND_DRAW) {
       store_first = guest_draw_add(r->draws, (const void *)header) == GUEST_DRAW_STORE_FIRST;
       if (!store_first) gpu_ring_consume();
-    } else if (!store_first && gpu_executor_run(1) == 0) {
-      return RENDERER_DRAIN_MORE; /* the completion ring is full */
+    } else if (!store_first) {
+      guest_draw_observe(r->draws, header);
+      if (gpu_executor_run(1) == 0) return RENDERER_DRAIN_MORE; /* the completion ring is full */
     }
     if (store_first) {
       guest_draw_store(r->draws);

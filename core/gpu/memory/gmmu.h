@@ -15,6 +15,11 @@
  * per 4 KiB page to save a dozen comparisons on a lookup that happens per
  * segment or surface, never per access.
  *
+ * The consumer of command records needs some of this too, for textures. The
+ * table notes which parts of the address spaces have changed; the decoder
+ * publishes those as MAP records before the next draw, so they take effect
+ * behind the work that still meant the old mapping.
+ *
  * Guest pages are translated when a command is decoded, as if the GPU had
  * the page tables loaded then. A guest that unmaps memory under running GPU
  * work gets the old pages written, as on hardware; they are always guest
@@ -42,10 +47,23 @@ typedef struct Gmmu_Mapping {
   uint32_t space;
 } Gmmu_Mapping;
 
+/* A part of an address space that is mapped or unmapped since it was last
+ * published. */
+typedef struct Gmmu_Change {
+  uint64_t gpu_va;
+  uint64_t size;
+  uint32_t space;
+} Gmmu_Change;
+
+/* More changes than this, and whole address spaces are published anew. */
+#define GMMU_CHANGE_CAPACITY 256u
+
 /* All zero is empty. */
 typedef struct Gmmu {
   Gmmu_Mapping mappings[GMMU_MAPPING_CAPACITY];
   uint32_t count;
+  Gmmu_Change changes[GMMU_CHANGE_CAPACITY]; /* a ring; the oldest at first_change */
+  uint32_t first_change, change_count;
 } Gmmu;
 
 /* Physically contiguous guest memory. */
@@ -64,6 +82,15 @@ void gmmu_unmap_space(Gmmu *gmmu, uint32_t space);
 /* The mapping gpu_va falls in; NULL if none. Good until the next call that
  * changes the table. */
 const Gmmu_Mapping *gmmu_find(const Gmmu *gmmu, uint32_t space, uint64_t gpu_va);
+/* The same, or the next mapping after gpu_va in that space. */
+const Gmmu_Mapping *gmmu_find_next(const Gmmu *gmmu, uint32_t space, uint64_t gpu_va);
+
+/* The oldest change not yet published, whole or what is left of it; false if
+ * there is none. What is mapped there is to be looked up when it is published,
+ * not remembered from when it changed. */
+bool gmmu_next_change(const Gmmu *gmmu, Gmmu_Change *out);
+/* The first `size` bytes of that change have been published. */
+void gmmu_change_published(Gmmu *gmmu, uint64_t size);
 
 /* [gpu_va, gpu_va + size) as guest physical ranges, in address order, with
  * neighbors merged. It may cross from one mapping into the next. Every guest
