@@ -87,6 +87,14 @@ bool gpu_ring_has_room(uint32_t count, uint32_t bytes) {
   return true;
 }
 
+bool gpu_ring_is_empty(void) {
+  const Memory_Layout *layout = layout_get();
+  if (!layout) return true;
+  const uint32_t write =
+      atomic_load_explicit(word_at(layout, GPU_RING_WRITE_INDEX_OFFSET), memory_order_relaxed);
+  return free_bytes(layout, write) == GPU_RING_CAPACITY_BYTES;
+}
+
 void gpu_ring_commit(void) {
   const Memory_Layout *layout = layout_get();
   if (!layout || g_reserved_bytes == 0) return;

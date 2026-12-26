@@ -33,6 +33,10 @@ uint64_t block_linear_size(uint32_t pitch, uint32_t rows, uint32_t block_height_
 uint64_t block_linear_gob_offset(uint32_t pitch, uint32_t block_height_log2, uint32_t x,
                                  uint32_t y);
 
+/* Byte offset inside a GOB of byte column `x` (below 64) of row `y` (below 8).
+ * Columns that share a multiple of 16 are together in memory. */
+uint32_t block_linear_offset_in_gob(uint32_t x, uint32_t y);
+
 /* One GOB as BLOCK_LINEAR_GOB_ROWS rows of 64 bytes, packed. */
 void block_linear_untile_gob(const uint8_t gob[BLOCK_LINEAR_GOB_BYTES],
                              uint8_t out[BLOCK_LINEAR_GOB_BYTES]);

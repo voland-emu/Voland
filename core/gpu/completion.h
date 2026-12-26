@@ -12,12 +12,12 @@
  *             (release), then bump and notify the driver's wake word
  *             (LAYOUT_CONTROL_WAKE_WORD, section 6)
  *   consumer  the CPU worker, completion_pop() until empty at every
- *             scheduler round (nvdrv_drain_completions)
+ *             scheduler round (nvdrv_update)
  *
- * There is exactly one producer at a time. Until the GPU command ring has
- * a consumer (Phase 4) it is the CPU worker itself, in nvhost_gpu.c and
- * nvhost_host1x.c, which complete work as soon as it is submitted. From
- * Phase 4 it is the GPU worker. The guest-visible path is the same for both.
+ * There is exactly one producer: whoever consumes the GPU command ring
+ * (command_stream.h), as it carries out SYNCPOINT records. That is
+ * executor.h on the CPU worker, and the GPU worker once the renderer lands.
+ * Nothing else pushes here; the video stubs send SYNCPOINT records too.
  *
  * Both indices count records and wrap at 2^32; only their difference and
  * their value modulo COMPLETION_RING_CAPACITY are used. layout_create()

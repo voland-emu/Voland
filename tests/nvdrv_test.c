@@ -1171,31 +1171,182 @@ static void test_submit(void) {
   CHECK(syncpoint(c.ctrl, SYNCPT_READ, c.syncpoint) == 7);
 }
 
+typedef struct Pushbuffer {
+  Channel c;
+  uint32_t object;
+  uint64_t gpu_va;
+} Pushbuffer;
+
+static uint64_t segment(const Pushbuffer *p, uint32_t offset, uint32_t words) {
+  return (p->gpu_va + offset) | (uint64_t)words << 42;
+}
+
+/* An object of 64 KiB at MEMORY_GVA, mapped for a new channel. */
+static Pushbuffer create_pushbuffer(void) {
+  Pushbuffer p = {.c = create_channel()};
+  p.object = create_object(p.c.nvmap, 0x10000, 0x1000, 0);
+  CHECK(map(p.c.as, (Map_Args){.handle = p.object}, &p.gpu_va) == NV_OK);
+  return p;
+}
+
+static uint32_t kickoff_segment(const Channel *c, uint64_t entry, uint32_t flags, Fence *fence) {
+  write_guest(INLINE_GVA, &entry, 8);
+  Submit_Args args = {.entries = 1, .flags = flags, .fence = *fence};
+  const uint32_t error = ioctl_ex(11, c->file, GPU_KICKOFF, &args, (Buffer){INLINE_GVA, 8}, false);
+  *fence = args.fence;
+  return error;
+}
+
+static uint32_t guest_u32(uint64_t gva) {
+  uint32_t value = 0;
+  read_guest(gva, &value, 4);
+  return value;
+}
+
+/* At `at`: commands that write `payload` to the object's `target`. */
+static void put_release(const Pushbuffer *p, uint32_t at, uint32_t target, uint32_t payload) {
+  const uint64_t va = p->gpu_va + target;
+  const uint32_t words[5] = {0x20040004, (uint32_t)(va >> 32), (uint32_t)va, payload,
+                             2 | 1u << 24};
+  write_guest(MEMORY_GVA + at, words, sizeof words);
+}
+
+static void test_commands(void) {
+  restart();
+  const Pushbuffer p = create_pushbuffer();
+  const Channel *c = &p.c;
+  const uint32_t zero = 0;
+  write_guest(MEMORY_GVA + 0x8000, &zero, 4);
+
+  /* What the commands write is there when the fence is reached, and nothing
+   * has happened before the scheduler's next round. */
+  put_release(&p, 0, 0x8000, 0x1234);
+  Fence fence = {0, 1};
+  CHECK(kickoff_segment(c, segment(&p, 0, 5), SUBMIT_COUNT, &fence) == NV_OK);
+  CHECK(guest_u32(MEMORY_GVA + 0x8000) == 0);
+  round_();
+  CHECK(guest_u32(MEMORY_GVA + 0x8000) == 0x1234);
+  CHECK(syncpoint(c->ctrl, SYNCPT_READ, c->syncpoint) == 1);
+
+  /* Entries behind the argument are read as well. */
+  put_release(&p, 0, 0x8000, 0x2345);
+  Submit_Args submit = {.entries = 1, .flags = SUBMIT_COUNT, .fence = {0, 1},
+                        .entry = {segment(&p, 0, 5)}};
+  CHECK(nv_ioctl(c->file, IOWR(0x48, 0x08, 24 + 8), &submit) == NV_OK);
+  round_();
+  CHECK(guest_u32(MEMORY_GVA + 0x8000) == 0x2345);
+
+  /* An input fence holds the commands back, not the program. */
+  put_release(&p, 0, 0x8000, 0x3456);
+  fence = (Fence){60, 1};
+  CHECK(kickoff_segment(c, segment(&p, 0, 5), 1 | 2, &fence) == NV_OK && fence.value == 3);
+  for (int i = 0; i < 3; i++) round_();
+  CHECK(guest_u32(MEMORY_GVA + 0x8000) == 0x2345);
+  CHECK(syncpoint(c->ctrl, SYNCPT_READ, c->syncpoint) == 2);
+  CHECK(ioctl_u32(c->ctrl, SYNCPT_INCR, 60) == NV_OK);
+  round_();
+  CHECK(guest_u32(MEMORY_GVA + 0x8000) == 0x3456);
+  CHECK(syncpoint(c->ctrl, SYNCPT_READ, c->syncpoint) == 3);
+
+  /* Commands that count for themselves are not counted twice. */
+  const uint32_t twice[4] = {0x2001001D, 1 | c->syncpoint << 8, 0x2001001D, 1 | c->syncpoint << 8};
+  write_guest(MEMORY_GVA, twice, sizeof twice);
+  fence = (Fence){0, 2};
+  CHECK(kickoff_segment(c, segment(&p, 0, 4), SUBMIT_COUNT, &fence) == NV_OK && fence.value == 5);
+  round_();
+  CHECK(syncpoint(c->ctrl, SYNCPT_READ, c->syncpoint) == 5);
+
+  /* An entry list the guest does not have: nothing is queued or promised. */
+  submit = (Submit_Args){.entries = 1, .flags = 1 | 2, .fence = {60, 1}};
+  const uint32_t error = ioctl_ex(11, c->file, GPU_KICKOFF, &submit, (Buffer){UNMAPPED, 8}, false);
+  CHECK(error != NV_OK || g_ioctl_result != 0);
+  CHECK(syncpoint(c->ctrl, SYNCPT_READ_MAX, c->syncpoint) == 5);
+  uint32_t queued = 0;
+  for (uint32_t i = 0; i < GPU_CHANNEL_COUNT; i++) {
+    queued += 4096 - gpu_channel_room(&emu.nvdrv->gpu, i);
+  }
+  CHECK(queued == 0);
+
+  /* Timestamps are GPU time, 614.4 MHz against the CPU's 1020. */
+  const uint64_t stamped = p.gpu_va + 0x8010;
+  const uint32_t timed[5] = {0x20040004, (uint32_t)(stamped >> 32), (uint32_t)stamped, 5, 2};
+  write_guest(MEMORY_GVA, timed, sizeof timed);
+  fence = (Fence){0, 1};
+  CHECK(kickoff_segment(c, segment(&p, 0, 5), SUBMIT_COUNT, &fence) == NV_OK && fence.value == 6);
+  const uint64_t time_before = emu.scheduler.vt * 400 / 663;
+  round_();
+  uint64_t semaphore[2] = {0, 0};
+  read_guest(MEMORY_GVA + 0x8010, semaphore, 16);
+  CHECK(semaphore[0] == 5);
+  CHECK(semaphore[1] >= time_before && semaphore[1] <= emu.scheduler.vt * 400 / 663);
+
+  /* A mapping at an offset of its object; unmapped, the GPU no longer writes. */
+  uint64_t part = 0;
+  CHECK(map(c->as, (Map_Args){.handle = p.object, .buffer_offset = 0x9000, .size = 0x1000},
+            &part) == NV_OK);
+  const uint32_t release[5] = {0x20040004, (uint32_t)(part >> 32), (uint32_t)part, 77,
+                               2 | 1u << 24};
+  write_guest(MEMORY_GVA, release, sizeof release);
+  fence = (Fence){0, 1};
+  CHECK(kickoff_segment(c, segment(&p, 0, 5), SUBMIT_COUNT, &fence) == NV_OK);
+  round_();
+  CHECK(guest_u32(MEMORY_GVA + 0x9000) == 77);
+  CHECK(unmap(c->as, part) == NV_OK);
+  write_guest(MEMORY_GVA + 0x9000, &zero, 4);
+  fence = (Fence){0, 1};
+  CHECK(kickoff_segment(c, segment(&p, 0, 5), SUBMIT_COUNT, &fence) == NV_OK && fence.value == 8);
+  round_();
+  CHECK(guest_u32(MEMORY_GVA + 0x9000) == 0);
+  CHECK(syncpoint(c->ctrl, SYNCPT_READ, c->syncpoint) == 8);
+
+  /* A channel closed while it waits: its fence is still reached. */
+  put_release(&p, 0, 0x8000, 0x9999);
+  fence = (Fence){61, 1};
+  CHECK(kickoff_segment(c, segment(&p, 0, 5), 1 | 2, &fence) == NV_OK && fence.value == 9);
+  round_();
+  CHECK(close_file(c->file) == NV_OK);
+  round_();
+  CHECK(syncpoint(c->ctrl, SYNCPT_READ, c->syncpoint) == 9);
+  CHECK(guest_u32(MEMORY_GVA + 0x8000) == 0x3456);
+
+  /* Closing the address space takes its mappings along. */
+  CHECK(close_file(c->as) == NV_OK);
+  Gpu_Range range;
+  uint32_t count = 0;
+  for (uint32_t space = 0; space < 8; space++) {
+    CHECK(gmmu_translate(&emu.nvdrv->gpu.gmmu, emu.vmm, space, p.gpu_va, 4, VMM_PERM_R, &range, 1,
+                         &count)
+              .code != RESULT_OK);
+  }
+}
+
 static void test_full_ring_and_late_completions(void) {
   restart();
   const Channel c = create_channel();
   Fence fence;
-  for (uint32_t i = 1; i <= 4096; i++) {
+  /* A submission takes a segment and a finish in the channel's queue of 4096,
+   * and needs room for a wait too. */
+  for (uint32_t i = 1; i <= 2047; i++) {
     fence = (Fence){0, 1};
     CHECK(kickoff(&c, 1, SUBMIT_COUNT, &fence) == NV_OK && fence.value == i);
   }
   fence = (Fence){0, 1};
   CHECK(kickoff(&c, 1, SUBMIT_COUNT, &fence) == NV_BUSY);
-  CHECK(syncpoint(c.ctrl, SYNCPT_READ_MAX, c.syncpoint) == 4096); /* nothing was submitted */
+  CHECK(syncpoint(c.ctrl, SYNCPT_READ_MAX, c.syncpoint) == 2047); /* nothing was submitted */
   round_(); /* libnx sleeps and tries again */
   fence = (Fence){0, 1};
-  CHECK(kickoff(&c, 1, SUBMIT_COUNT, &fence) == NV_OK && fence.value == 4097);
+  CHECK(kickoff(&c, 1, SUBMIT_COUNT, &fence) == NV_OK && fence.value == 2048);
 
   /* Closed with that in flight: its fence is still reached, and the
    * syncpoint's next owner carries on from there. */
   CHECK(close_file(c.file) == NV_OK);
   round_();
-  CHECK(syncpoint(c.ctrl, SYNCPT_READ, c.syncpoint) == 4097);
+  CHECK(syncpoint(c.ctrl, SYNCPT_READ, c.syncpoint) == 2048);
   const uint32_t file = open_device("/dev/nvhost-gpu");
   CHECK(ioctl_u32(c.as, IOW(0x41, 0x01, 4), file) == NV_OK);
   Gpfifo_Args gpfifo = {.entries = 1};
   CHECK(nv_ioctl(file, GPU_ALLOC_GPFIFO, &gpfifo) == NV_OK);
-  CHECK(gpfifo.fence.id == c.syncpoint && gpfifo.fence.value == 4097);
+  CHECK(gpfifo.fence.id == c.syncpoint && gpfifo.fence.value == 2048);
 
   /* A record that names no syncpoint is dropped, the next one is not. */
   CHECK(completion_push((Completion_Record){.syncpoint_id = 192, .value = 1}));
@@ -1406,13 +1557,14 @@ static void test_video_full_ring(void) {
   (void)open_video(VIC, nvmap, &b);
   const Video_Submit one = {.increments = 1, .increment = {{a, 1}}};
   const Video_Submit two = {.increments = 2, .fences = 2, .increment = {{a, 1}, {b, 1}}};
-  for (uint32_t i = 0; i < 4095; i++) CHECK(video_submit(nvdec, &one, NULL) == NV_OK);
+  /* The command ring holds 2^18 records of 16 bytes. */
+  for (uint32_t i = 0; i < 262143; i++) CHECK(video_submit(nvdec, &one, NULL) == NV_OK);
   CHECK(video_submit(nvdec, &two, NULL) == NV_BUSY); /* room for one record */
-  CHECK(syncpoint(ctrl, SYNCPT_READ_MAX, a) == 4095 && syncpoint(ctrl, SYNCPT_READ_MAX, b) == 0);
+  CHECK(syncpoint(ctrl, SYNCPT_READ_MAX, a) == 262143 && syncpoint(ctrl, SYNCPT_READ_MAX, b) == 0);
   CHECK(video_submit(nvdec, &one, NULL) == NV_OK && video_submit(nvdec, &one, NULL) == NV_BUSY);
   round_();
-  CHECK(syncpoint(ctrl, SYNCPT_READ, a) == 4096);
-  CHECK(video_submit(nvdec, &two, t) == NV_OK && t[0] == 4097 && t[1] == 1);
+  CHECK(syncpoint(ctrl, SYNCPT_READ, a) == 262144);
+  CHECK(video_submit(nvdec, &two, t) == NV_OK && t[0] == 262145 && t[1] == 1);
 }
 
 static void test_video_map(void) {
@@ -1684,7 +1836,7 @@ static void test_idle_program(void) {
   (void)wait_handle(event, 1000000000u);
   CHECK(g_thread->run_state == THREAD_WAITING);
   /* The noop backend runs nothing, so look before the thread does more. */
-  nvdrv_drain_completions(emu.nvdrv);
+  nvdrv_update(emu.nvdrv, 0);
   CHECK(g_thread->run_state == THREAD_RUNNABLE && regs()->x[0] == 0);
 
   /* Again, through the driver's entry point. */
@@ -1697,6 +1849,27 @@ static void test_idle_program(void) {
   (void)emulator_run_slice(&emu, 1, 0);
   CHECK(g_thread->wait_status == THREAD_WAIT_SIGNALED);
   CHECK(emu.scheduler.vt - before < 100000000u); /* nowhere near the second it allowed */
+
+  /* Commands that take several rounds to decode: idle time is not skipped
+   * past them either. The macro is a branch to itself, stopped after 2^20. */
+  const Pushbuffer p = create_pushbuffer();
+  const uint32_t words[] = {0x20010000, 0xB197,                 /* the 3D engine */
+                            0x20010046, 0x27, 0x20020047, 0, 0, /* macro 0 */
+                            0x20010E00, 0};
+  write_guest(MEMORY_GVA, words, sizeof words);
+  regs()->x[0] = event;
+  CHECK(svc(SVC_RESET_SIGNAL) == 0);
+  fence = (Fence){0, 1};
+  CHECK(kickoff_segment(&p.c, segment(&p, 0, 9), SUBMIT_COUNT, &fence) == NV_OK);
+  CHECK(wait_event(c.ctrl, WAIT_EVENT_EX, &w, fence.id, fence.value, -1, 0) == NV_TIMEOUT);
+  (void)wait_handle(event, 1000000000u);
+  const uint64_t submitted = emu.scheduler.vt;
+  for (int i = 0; i < 10 && g_thread->run_state == THREAD_WAITING; i++) {
+    (void)emulator_run_slice(&emu, 1, 0);
+  }
+  CHECK(g_thread->wait_status == THREAD_WAIT_SIGNALED);
+  CHECK(emu.scheduler.vt - submitted >= 3u * 1020000u);
+  CHECK(emu.scheduler.vt - submitted < 100000000u);
   emu.deterministic_time = false;
 }
 
@@ -1746,6 +1919,7 @@ int main(void) {
   test_as_ranges();
   test_channel_setup();
   test_submit();
+  test_commands();
   test_full_ring_and_late_completions();
   test_video_open();
   test_video_submit();

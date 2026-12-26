@@ -5,6 +5,7 @@
 
 #include "cli.h"
 #include "cli_programs.h"
+#include "gpu_program.h"
 #include "startup_program.h"
 #include "cpu/cpu.h"
 #include "frame_image.h"
@@ -157,6 +158,16 @@ static void test_runs(void) {
 }
 
 /* A program's own picture, by way of the kernel, sm:, nvdrv and vi:. */
+/* The dumped 64x32 frame: a header of 13 bytes, then RGB. */
+static const uint8_t *read_dump(void) {
+  static uint8_t ppm[13 + FRAME_PROGRAM_WIDTH * FRAME_PROGRAM_HEIGHT * 3 + 1];
+  FILE *dump = fopen(DUMP_PATH, "rb");
+  CHECK(dump != NULL);
+  CHECK(fread(ppm, 1, sizeof ppm, dump) == sizeof ppm - 1 && fclose(dump) == 0);
+  CHECK(remove(DUMP_PATH) == 0 && memcmp(ppm, "P6\n64 32\n255\n", 13) == 0);
+  return ppm;
+}
+
 static void test_frame(void) {
   Fixture_Buffer image;
   build_frame_program(&image);
@@ -172,11 +183,7 @@ static void test_frame(void) {
   memcpy(expected, hash + 6, 64);
   expected[64] = '\0';
 
-  FILE *dump = fopen(DUMP_PATH, "rb");
-  CHECK(dump != NULL);
-  static uint8_t ppm[13 + FRAME_PROGRAM_WIDTH * FRAME_PROGRAM_HEIGHT * 3 + 1];
-  CHECK(fread(ppm, 1, sizeof ppm, dump) == sizeof ppm - 1 && fclose(dump) == 0);
-  CHECK(remove(DUMP_PATH) == 0 && memcmp(ppm, "P6\n64 32\n255\n", 13) == 0);
+  const uint8_t *ppm = read_dump();
   for (uint32_t y = 0; y < FRAME_PROGRAM_HEIGHT; y++) {
     for (uint32_t x = 0; x < FRAME_PROGRAM_WIDTH; x++) {
       const uint8_t *pixel = ppm + 13 + (y * FRAME_PROGRAM_WIDTH + x) * 3;
@@ -214,6 +221,30 @@ static void test_startup(void) {
   fixture_buffer_free(&romfs);
 }
 
+/* A frame the GPU drew (§13): deko3d-like commands from a program that runs. */
+static void test_gpu_frame(void) {
+  Fixture_Buffer image;
+  build_gpu_program(&image);
+  save(image.bytes, image.size);
+  fixture_buffer_free(&image);
+  CHECK(RUN("run", PROGRAM_PATH, "--frames", "1", "--dump-frame", DUMP_PATH) == CLI_EXIT_OK);
+  CHECK(reports("outcome=frame-goal frames=1 virtual_ms="));
+  char hash[65];
+  CHECK(strstr(g_out, " hash="));
+  memcpy(hash, strstr(g_out, " hash=") + 6, 64);
+  hash[64] = '\0';
+  const uint8_t *ppm = read_dump();
+  for (uint32_t y = 0; y < FRAME_PROGRAM_HEIGHT; y++) {
+    for (uint32_t x = 0; x < FRAME_PROGRAM_WIDTH; x++) {
+      uint8_t expected[3];
+      gpu_program_pixel(x, y, expected);
+      CHECK(memcmp(ppm + 13 + (y * FRAME_PROGRAM_WIDTH + x) * 3, expected, 3) == 0);
+    }
+  }
+  CHECK(RUN("run", PROGRAM_PATH, "--expect-hash", hash) == CLI_EXIT_OK);
+  CHECK(reports("outcome=exited frames=1 virtual_ms="));
+}
+
 int main(void) {
   test_usage();
   test_test_frame();
@@ -222,6 +253,7 @@ int main(void) {
     test_runs();
     test_frame();
     test_startup();
+    test_gpu_frame();
   } else {
     printf("[" CHECK_NAME "] this backend does not execute; the runs are skipped\n");
   }

@@ -6,6 +6,8 @@
 #include "common/assert.h"
 #include "common/log.h"
 #include "gpu/completion.h"
+#include "gpu/executor.h"
+#include "hle/kernel/scheduler.h"
 
 static const Nv_Device *const k_devices[] = {
     &nvmap_device,         &nvhost_ctrl_device, &nvhost_ctrl_gpu_device,
@@ -21,6 +23,8 @@ void nvdrv_init(Nvdrv_Context *nvdrv, HLE_Context *hle) {
   nvdrv->hle = hle;
   syncpoint_table_init(&nvdrv->syncpoints);
   nvmap_table_init(&nvdrv->nvmap);
+  gpu_decoder_init(&nvdrv->gpu, hle->vmm, &nvdrv->syncpoints);
+  gpu_ring_reset();
 }
 
 void nvdrv_reset(Nvdrv_Context *nvdrv) {
@@ -39,9 +43,12 @@ Error nvdrv_register(Nvdrv_Context *nvdrv, SM_Context *sm) {
   return OK;
 }
 
-void nvdrv_drain_completions(Nvdrv_Context *nvdrv) {
+/* True if there was any. */
+static bool drain_completions(Nvdrv_Context *nvdrv) {
+  bool any = false;
   Completion_Record record;
   while (completion_pop(&record)) {
+    any = true;
     if (!syncpoint_id_valid(record.syncpoint_id)) {
       log_warn("[nvdrv] completion for syncpoint %u dropped", record.syncpoint_id);
       continue;
@@ -50,6 +57,24 @@ void nvdrv_drain_completions(Nvdrv_Context *nvdrv) {
       nvhost_ctrl_syncpoint_advanced(nvdrv, record.syncpoint_id);
     }
   }
+  return any;
+}
+
+void nvdrv_update(Nvdrv_Context *nvdrv, uint64_t now) {
+  const uint64_t gpu_time = now * NVHOST_GPU_TIME_NUMERATOR / NVHOST_GPU_TIME_DENOMINATOR;
+  uint32_t steps = GPU_DECODER_STEPS_PER_UPDATE;
+  bool moved = true;
+  /* Each can be what another waits for: a channel for a semaphore or a
+   * syncpoint, the decoder and the executor for room in a ring. */
+  while (moved) {
+    moved = gpu_decoder_update(&nvdrv->gpu, gpu_time, &steps);
+    moved |= gpu_executor_run(nvdrv->hle->vmm);
+    moved |= drain_completions(nvdrv);
+  }
+}
+
+uint64_t nvdrv_next_deadline(const Nvdrv_Context *nvdrv, uint64_t now) {
+  return gpu_decoder_has_work(&nvdrv->gpu) ? now + VT_QUANTUM_CYCLES : UINT64_MAX;
 }
 
 static Nvdrv_File *file_at(Nvdrv_Context *nvdrv, uint32_t file) {

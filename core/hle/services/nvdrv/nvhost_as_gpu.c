@@ -70,7 +70,10 @@ static uint64_t find_free(Nvhost_As_Table *table, uint32_t address_space, uint32
 }
 
 static void drop_range(Nvdrv_Context *nvdrv, Nvhost_As_Range *range) {
-  if (range->kind == NVHOST_AS_RANGE_MAPPING) nvmap_release(&nvdrv->nvmap, range->nvmap_handle);
+  if (range->kind == NVHOST_AS_RANGE_MAPPING) {
+    (void)gmmu_unmap(&nvdrv->gpu.gmmu, range->address_space, range->offset);
+    nvmap_release(&nvdrv->nvmap, range->nvmap_handle);
+  }
   memset(range, 0, sizeof(*range));
 }
 
@@ -82,6 +85,7 @@ void nvhost_as_release(Nvdrv_Context *nvdrv, uint32_t address_space) {
   Nvhost_As_Table *table = &nvdrv->address_spaces;
   Nvhost_Address_Space *space = &table->spaces[address_space];
   if (--space->references > 0) return;
+  gmmu_unmap_space(&nvdrv->gpu.gmmu, address_space); /* at once, not one by one */
   for (uint32_t i = 0; i < NVHOST_AS_RANGE_CAPACITY; i++) {
     Nvhost_As_Range *range = &table->ranges[i];
     if (range->kind != NVHOST_AS_RANGE_FREE && range->address_space == address_space) {
@@ -206,7 +210,10 @@ static Nv_Error modify_mapping(Nvdrv_Context *nvdrv, uint32_t instance,
     log_warn("[nvhost-as-gpu] changing the kind of part of a mapping is not implemented");
     return NV_ERROR_NOT_SUPPORTED;
   }
-  if (args->kind != NVHOST_AS_KIND_DEFAULT) mapping->memory_kind = args->kind;
+  if (args->kind != NVHOST_AS_KIND_DEFAULT) {
+    mapping->memory_kind = args->kind;
+    (void)gmmu_set_kind(&nvdrv->gpu.gmmu, instance, mapping->offset, args->kind);
+  }
   return NV_ERROR_SUCCESS;
 }
 
@@ -257,6 +264,12 @@ static Nv_Error map_buffer(Nvdrv_Context *nvdrv, uint32_t instance,
   }
   Nvhost_As_Range *range = free_range(table);
   if (!range) return NV_ERROR_INSUFFICIENT_MEMORY;
+  const uint32_t kind = args->kind == NVHOST_AS_KIND_DEFAULT ? object->kind : args->kind;
+  if (gmmu_map(&nvdrv->gpu.gmmu, instance, offset, size, object->address + args->buffer_offset,
+               kind)
+          .code != RESULT_OK) {
+    return NV_ERROR_INSUFFICIENT_MEMORY;
+  }
   *range = (Nvhost_As_Range){
       .kind = NVHOST_AS_RANGE_MAPPING,
       .address_space = instance,
@@ -265,7 +278,7 @@ static Nv_Error map_buffer(Nvdrv_Context *nvdrv, uint32_t instance,
       .page_size = page_size,
       .flags = args->flags,
       .nvmap_handle = args->nvmap_handle,
-      .memory_kind = args->kind == NVHOST_AS_KIND_DEFAULT ? object->kind : args->kind,
+      .memory_kind = kind,
       .buffer_offset = args->buffer_offset,
   };
   (void)nvmap_retain(&nvdrv->nvmap, args->nvmap_handle);

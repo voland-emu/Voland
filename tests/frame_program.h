@@ -110,7 +110,7 @@ static const uint32_t k_frame_program_code[] = {
 
 typedef struct FP_Builder {
   uint8_t data[FP_DATA_BYTES];
-  uint32_t steps, parcels, ioctls;
+  uint32_t steps, parcels, ioctls, files;
 } FP_Builder;
 
 static inline FP_Step *fp_send(FP_Builder *b, FP_Slot session, FP_Slot save, const Message *m) {
@@ -127,12 +127,12 @@ static inline void fp_get_service(FP_Builder *b, const char *name, FP_Slot save)
   (void)fp_send(b, FP_SM, save, &(Message){.command = 1, .data = padded, .data_size = 8});
 }
 
-/* An ioctl on file 1. */
-static inline void fp_ioctl(FP_Builder *b, uint32_t request, const void *arg) {
+static inline void fp_ioctl(FP_Builder *b, uint32_t file, uint32_t request, const void *arg) {
   const uint32_t size = request >> 16 & 0x3FFFu;
   const uint32_t offset = FP_IOCTLS + 0x40u * b->ioctls++;
+  CHECK(size <= 0x40 && offset + size <= FP_WINDOW);
   memcpy(b->data + offset, arg, size);
-  const uint32_t words[2] = {1, request};
+  const uint32_t words[2] = {file, request};
   const Buffer buffer = {FP_DATA_GVA + offset, size};
   (void)fp_send(b, FP_NVDRV, FP_DISCARD,
                 &(Message){.command = 1, .data = words, .data_size = 8, .in_count = 1,
@@ -152,6 +152,26 @@ static inline void fp_transact(FP_Builder *b, uint32_t code, Test_Parcel *parcel
                            .out = {{FP_DATA_GVA + FP_REPLY, PARCEL_BYTES}}});
 }
 
+/* The n-th call opens file n. */
+static inline void fp_open_file(FP_Builder *b, const char *path) {
+  const uint32_t offset = FP_PATH + 0x20u * b->files++;
+  const uint32_t size = (uint32_t)strlen(path);
+  CHECK(size <= 0x20 && offset + size <= FP_IOCTLS);
+  memcpy(b->data + offset, path, size);
+  (void)fp_send(b, FP_NVDRV, FP_DISCARD,
+                &(Message){.command = 0, .plain_in = 1, .in_count = 1,
+                           .in = {{FP_DATA_GVA + offset, size}}});
+}
+
+/* An nvmap object, through file 1; the n-th call makes handle n. */
+static inline void fp_create_object(FP_Builder *b, uint32_t handle, uint32_t data_offset,
+                                    uint32_t size) {
+  const uint32_t create[2] = {size, 0};
+  fp_ioctl(b, 1, 0xC0080101u, create);
+  const uint32_t alloc[8] = {handle, 0, 0, 0x1000, 0, 0, FP_DATA_GVA + data_offset, 0};
+  fp_ioctl(b, 1, 0xC0200104u, alloc);
+}
+
 static inline void fp_open_driver(FP_Builder *b) {
   fp_get_service(b, "nvdrv", FP_NVDRV);
   const uint32_t size = 0x1000;
@@ -160,14 +180,8 @@ static inline void fp_open_driver(FP_Builder *b) {
                                            .handle_count = 2, .handles = {0xFFFF8001u, 0}});
   initialize->patch = FP_MEMORY;
   initialize->patch_offset = 16; /* two header words, the handle word, one handle */
-  memcpy(b->data + FP_PATH, "/dev/nvmap", 10);
-  (void)fp_send(b, FP_NVDRV, FP_DISCARD,
-                &(Message){.command = 0, .plain_in = 1, .in_count = 1,
-                           .in = {{FP_DATA_GVA + FP_PATH, 10}}});
-  const uint32_t create[2] = {FRAME_PROGRAM_OBJECT_BYTES, 0};
-  fp_ioctl(b, 0xC0080101u, create);
-  const uint32_t alloc[8] = {1, 0, 0, 0x1000, 0, 0, FP_DATA_GVA + FP_PIXELS, 0};
-  fp_ioctl(b, 0xC0200104u, alloc);
+  fp_open_file(b, "/dev/nvmap");
+  fp_create_object(b, 1, FP_PIXELS, FRAME_PROGRAM_OBJECT_BYTES);
 }
 
 static inline void fp_open_display(FP_Builder *b) {
@@ -184,16 +198,21 @@ static inline void fp_open_stray_layer(FP_Builder *b) {
                            .out = {{FP_DATA_GVA + FP_WINDOW, 0x100}}});
 }
 
-/* One frame through binder 1. */
-static inline void fp_show_frame(FP_Builder *b) {
+static inline Surface fp_surface(void) {
+  return (Surface){.nvmap_id = 1, .width = FRAME_PROGRAM_WIDTH, .height = FRAME_PROGRAM_HEIGHT,
+                   .format = 1, .layout = 3, .pitch = FRAME_PROGRAM_WIDTH * 4,
+                   .block_height_log2 = 1};
+}
+
+/* What object 1 holds as one frame through binder 1, once syncpoint 1 has
+ * reached `threshold` (0: at once). */
+static inline void fp_present(FP_Builder *b, uint32_t threshold) {
   Test_Parcel p = new_parcel();
   const uint32_t connect[3] = {0, 2, 0};
   add_bytes(&p, connect, sizeof connect);
   fp_transact(b, BQ_CONNECT, &p);
 
-  const Surface surface = {.nvmap_id = 1, .width = FRAME_PROGRAM_WIDTH,
-                           .height = FRAME_PROGRAM_HEIGHT, .format = 1, .layout = 3,
-                           .pitch = FRAME_PROGRAM_WIDTH * 4, .block_height_log2 = 1};
+  const Surface surface = fp_surface();
   uint32_t words[GRAPHIC_BUFFER_WORDS];
   build_graphic_buffer(&surface, words);
   p = new_parcel();
@@ -201,12 +220,6 @@ static inline void fp_show_frame(FP_Builder *b) {
   add_u32(&p, 1);
   add_object(&p, words, sizeof words);
   fp_transact(b, BQ_SET_PREALLOCATED_BUFFER, &p);
-  for (uint32_t y = 0; y < FRAME_PROGRAM_HEIGHT; y++) {
-    for (uint32_t x = 0; x < FRAME_PROGRAM_WIDTH; x++) {
-      const uint8_t pixel[4] = {(uint8_t)(4 * x), (uint8_t)(8 * y), 128, 0};
-      memcpy(b->data + FP_PIXELS + tiled_offset(&surface, 4 * x, y), pixel, 4);
-    }
-  }
 
   p = new_parcel();
   const uint32_t dequeue[5] = {0, surface.width, surface.height, 1, 0xB00};
@@ -216,10 +229,22 @@ static inline void fp_show_frame(FP_Builder *b) {
   add_u32(&p, 0);
   fp_transact(b, BQ_REQUEST_BUFFER, &p);
   p = new_parcel();
-  const Bq_Input input = {.swap_interval = 1};
+  const Bq_Input input = {.swap_interval = 1, .fence_count = threshold != 0,
+                          .fences = {threshold != 0, threshold}};
   add_u32(&p, 0);
   add_object(&p, &input, sizeof input);
   fp_transact(b, BQ_QUEUE_BUFFER, &p);
+}
+
+static inline void fp_show_frame(FP_Builder *b) {
+  const Surface surface = fp_surface();
+  for (uint32_t y = 0; y < FRAME_PROGRAM_HEIGHT; y++) {
+    for (uint32_t x = 0; x < FRAME_PROGRAM_WIDTH; x++) {
+      const uint8_t pixel[4] = {(uint8_t)(4 * x), (uint8_t)(8 * y), 128, 0};
+      memcpy(b->data + FP_PIXELS + tiled_offset(&surface, 4 * x, y), pixel, 4);
+    }
+  }
+  fp_present(b, 0);
 }
 
 static inline void fp_begin(FP_Builder *b) {

@@ -3,9 +3,9 @@
  * section 12, item 6. Each open file is one address space.
  *
  * This is the bookkeeping half of the GPU MMU: which GPU addresses are
- * reserved, and which nvmap object is mapped where. Nothing translates
- * through it yet. Phase 4's core/gpu/memory/gmmu.h builds its page tables
- * from these calls, and then replaces the linear lookups below.
+ * reserved, and which nvmap object is mapped where. Every mapping made,
+ * changed or removed here is passed on to core/gpu/memory/gmmu.h, which is
+ * what the GPU translates through.
  *
  * An address space has two regions, one per page size: small pages (4 KiB)
  * below the split, big pages (64 or 128 KiB) above it. ALLOC_SPACE reserves
@@ -24,7 +24,7 @@
  *
  * MODIFY changes the kind of a whole mapping only. For a part of one it is
  * NV_ERROR_NOT_SUPPORTED, logged: a range records a single kind, and a
- * silent success would show up as corruption once Phase 4 reads it.
+ * silent success would show up as corruption.
  *
  * A bound channel keeps the address space alive after its file is closed.
  */

@@ -154,22 +154,25 @@ static uint64_t program_core_mask(const NPDM* npdm) {
   return mask;
 }
 
-/* Scheduler_Round_Handler (§13): finished GPU work reaches the guest, then
+/* Scheduler_Round_Handler (§13): GPU work is done and reaches the guest, then
  * the vsync, which may be waiting for that work, then the controllers. */
 static void run_devices(Scheduler* sched, void* userdata) {
   Emulator* emulator = userdata;
-  nvdrv_drain_completions(emulator->nvdrv);
+  nvdrv_update(emulator->nvdrv, scheduler_now(sched));
   vi_update(emulator->vi, scheduler_now(sched));
   hid_update(emulator->hid, scheduler_now(sched));
 }
 
 /* Scheduler_Deadline_Handler: idle time is not skipped past a vsync, nor
- * past a controller sample that something waits for. */
+ * past a controller sample that something waits for, nor while pushbuffers
+ * are left to decode. */
 static uint64_t next_device_deadline(const Scheduler* sched, void* userdata) {
   const Emulator* emulator = userdata;
   const uint64_t vsync = vi_next_deadline(emulator->vi, scheduler_now(sched));
   const uint64_t sample = hid_next_deadline(emulator->hid, scheduler_now(sched));
-  return vsync < sample ? vsync : sample;
+  const uint64_t decoding = nvdrv_next_deadline(emulator->nvdrv, scheduler_now(sched));
+  const uint64_t device = vsync < sample ? vsync : sample;
+  return decoding < device ? decoding : device;
 }
 
 /* §7: a scheduler for the program's cores, with the main thread (the

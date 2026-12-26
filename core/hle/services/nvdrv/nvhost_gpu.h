@@ -2,14 +2,11 @@
  * /dev/nvhost-gpu: GPU channels. See docs/DESIGN.md sections 12 (item 6)
  * and 13. Each open file is one channel.
  *
- * THIS IS A STUB: nothing is drawn. A submission takes its fence from the
- * channel's syncpoint and completes at once, through the completion ring,
- * so the guest sees it at the next scheduler round. The pushbuffers the
- * entries point at are not read. Until Phase 4 decodes them:
- *   - semaphores and timestamps the commands would write stay unwritten,
- *     so a program that polls one waits forever;
- *   - only this channel's own syncpoint advances;
- *   - an input fence (FENCE_WAIT) is checked but not waited for.
+ * A submission takes its fence from the channel's syncpoint, joins the
+ * channel's queue and returns. core/gpu/decoder.h reads it from the next
+ * scheduler round on, and says which commands are carried out; nothing is
+ * drawn yet. An input fence (FENCE_WAIT) holds the submission back until it
+ * is reached.
  *
  * Fences. SUBMIT_GPFIFO (entries follow the argument) and KICKOFF_PB
  * (Ioctl2: entries in the second buffer) do the same thing. With INCREMENT,
@@ -65,8 +62,7 @@ typedef struct Nvhost_Gpu_Submit_Args {
   /* SUBMIT_GPFIFO: entry_count entries follow. */
 } Nvhost_Gpu_Submit_Args;
 
-/* One pushbuffer segment: GPU address [0:40), flags, size in words
- * [42:63), sync [63]. Phase 4 decodes it. */
+/* One pushbuffer segment; push_buffer_decode_entry (gpu/push_buffer.h). */
 typedef uint64_t Nvhost_Gpu_Gpfifo_Entry;
 
 typedef struct Nvhost_Gpu_Alloc_Obj_Ctx_Args {
@@ -159,7 +155,10 @@ Nv_Error nvhost_gpu_bind_address_space(Nvdrv_Context *nvdrv, uint32_t channel,
  *                     passed; BAD_PARAMETER for a fence to wait for that
  *                     names no syncpoint, FENCE_WAIT with INCREMENT, or
  *                     2^31 increments or more.
- *                     BUSY if the completion ring is full: nothing was
- *                     submitted, and libnx sleeps and tries again */
+ *                     INVALID_SIZE too for more entries than a channel's
+ *                     queue can ever hold (GPU_CHANNEL_QUEUE_CAPACITY less
+ *                     the wait and the finish).
+ *                     BUSY if the queue has no room now: nothing was
+ *                     submitted, and libnx sleeps 100 ms and tries again */
 
 #endif /* SWITCH_HLE_SERVICES_NVDRV_NVHOST_GPU_H */

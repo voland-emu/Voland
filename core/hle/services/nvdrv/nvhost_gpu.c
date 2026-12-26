@@ -1,12 +1,15 @@
 #include <string.h>
 
 #include "common/log.h"
-#include "gpu/completion.h"
+#include "gpu/decoder.h"
 #include "hle/kernel/svc_sync.h"
 #include "hle/services/nvdrv/nvdrv.h"
 
 /* A syncpoint compares as a signed difference: one step stays below this. */
 #define MAX_INCREMENTS ((uint64_t)INT32_MAX)
+/* What a submission can queue besides its segments: a wait and a finish. */
+#define SUBMIT_EXTRA_ITEMS 2u
+#define SUBMIT_CHUNK_ENTRIES 64u
 
 static const uint32_t k_classes[] = {0x902D, 0xB197, 0xB1C0, 0xB06F, 0xA140, 0xB0B5};
 
@@ -30,7 +33,10 @@ static Nv_Error gpu_open(Nvdrv_Context *nvdrv, uint32_t *out_instance) {
 
 static void gpu_close(Nvdrv_Context *nvdrv, uint32_t instance) {
   Nvhost_Channel *channel = channel_at(nvdrv, instance);
-  if (channel->address_space != NVHOST_AS_NONE) nvhost_as_release(nvdrv, channel->address_space);
+  if (channel->address_space != NVHOST_AS_NONE) {
+    gpu_channel_close(&nvdrv->gpu, instance);
+    nvhost_as_release(nvdrv, channel->address_space);
+  }
   if (channel->syncpoint_id != SYNCPOINT_NONE) {
     syncpoint_release(&nvdrv->syncpoints, channel->syncpoint_id);
   }
@@ -64,34 +70,83 @@ Nv_Error nvhost_gpu_bind_address_space(Nvdrv_Context *nvdrv, uint32_t channel_in
   if (channel->address_space != NVHOST_AS_NONE) return NV_ERROR_INVALID_STATE;
   nvhost_as_retain(nvdrv, address_space);
   channel->address_space = address_space;
+  gpu_channel_open(&nvdrv->gpu, channel_index, address_space);
   return NV_ERROR_SUCCESS;
 }
 
+/* Where a submission's entries are: behind the argument, or in the guest's
+ * second buffer (`buffer` not NULL). */
+typedef struct Entry_Source {
+  const uint8_t *data;
+  const IPC_Buffer *buffer;
+  uint64_t bytes;
+} Entry_Source;
+
+static bool append_segments(Nvdrv_Context *nvdrv, uint32_t instance, const Nv_Ioctl *ioctl,
+                            const Entry_Source *source, uint32_t count) {
+  Nvhost_Gpu_Gpfifo_Entry entries[SUBMIT_CHUNK_ENTRIES];
+  for (uint32_t done = 0; done < count;) {
+    const uint32_t left = count - done;
+    const uint32_t chunk = left < SUBMIT_CHUNK_ENTRIES ? left : SUBMIT_CHUNK_ENTRIES;
+    const uint64_t offset = (uint64_t)done * sizeof entries[0];
+    const uint64_t bytes = (uint64_t)chunk * sizeof entries[0];
+    if (!source->buffer) {
+      memcpy(entries, source->data + offset, bytes);
+    } else if (ipc_buffer_read(ioctl->ipc, source->buffer, offset, entries, bytes) !=
+               HLE_RESULT_SUCCESS) {
+      return false;
+    }
+    for (uint32_t i = 0; i < chunk; i++) {
+      gpu_channel_append(&nvdrv->gpu, instance,
+                         (Gpu_Work){.kind = GPU_WORK_SEGMENT, .value = entries[i]});
+    }
+    done += chunk;
+  }
+  return true;
+}
+
 static Nv_Error submit(Nvdrv_Context *nvdrv, uint32_t instance, Nv_Ioctl *ioctl,
-                       uint64_t entry_bytes) {
+                       const Entry_Source *source) {
   const Nvhost_Channel *channel = channel_at(nvdrv, instance);
   Nvhost_Gpu_Submit_Args args;
   memcpy(&args, ioctl->argument, sizeof args);
   if (channel->syncpoint_id == SYNCPOINT_NONE) return NV_ERROR_INVALID_STATE;
   if (args.entry_count > channel->gpfifo_entry_count ||
-      args.entry_count > entry_bytes / sizeof(Nvhost_Gpu_Gpfifo_Entry)) {
+      args.entry_count > source->bytes / sizeof(Nvhost_Gpu_Gpfifo_Entry) ||
+      args.entry_count > GPU_CHANNEL_QUEUE_CAPACITY - SUBMIT_EXTRA_ITEMS) {
     return NV_ERROR_INVALID_SIZE;
   }
   const bool counts = (args.flags & NVHOST_GPU_SUBMIT_INCREMENT) != 0;
-  if (args.flags & NVHOST_GPU_SUBMIT_FENCE_WAIT) {
-    if (counts || !syncpoint_id_valid(args.fence.syncpoint_id)) return NV_ERROR_BAD_PARAMETER;
+  const bool waits = (args.flags & NVHOST_GPU_SUBMIT_FENCE_WAIT) != 0;
+  if (waits && (counts || !syncpoint_id_valid(args.fence.syncpoint_id))) {
+    return NV_ERROR_BAD_PARAMETER;
   }
-  const uint64_t increments = (counts ? (uint64_t)args.fence.value : 0u) +
-                              ((args.flags & NVHOST_GPU_SUBMIT_FENCE_GET) ? 1u : 0u);
+  const uint32_t by_driver = (args.flags & NVHOST_GPU_SUBMIT_FENCE_GET) ? 1u : 0u;
+  const uint64_t increments = (counts ? (uint64_t)args.fence.value : 0u) + by_driver;
   if (increments > MAX_INCREMENTS) return NV_ERROR_BAD_PARAMETER;
-  if (increments > 0 && !completion_has_space(1)) return NV_ERROR_BUSY;
+  if (args.entry_count + SUBMIT_EXTRA_ITEMS > gpu_channel_room(&nvdrv->gpu, instance)) {
+    return NV_ERROR_BUSY;
+  }
 
+  if (waits) {
+    gpu_channel_append(&nvdrv->gpu, instance,
+                       (Gpu_Work){.kind = GPU_WORK_WAIT,
+                                  .syncpoint_id = args.fence.syncpoint_id,
+                                  .value = args.fence.value});
+  }
+  if (!append_segments(nvdrv, instance, ioctl, source, args.entry_count)) {
+    gpu_channel_discard(&nvdrv->gpu, instance);
+    return NV_ERROR_INVALID_ADDRESS;
+  }
   const uint32_t id = channel->syncpoint_id;
   const uint32_t threshold = syncpoint_reserve(&nvdrv->syncpoints, id, (uint32_t)increments);
   if (increments > 0) {
-    /* The stub GPU: done as soon as it is submitted. */
-    (void)completion_push((Completion_Record){.syncpoint_id = id, .value = threshold});
+    gpu_channel_append(&nvdrv->gpu, instance,
+                       (Gpu_Work){.kind = GPU_WORK_FINISH,
+                                  .syncpoint_id = id,
+                                  .value = (uint64_t)by_driver << 32 | threshold});
   }
+  gpu_channel_commit(&nvdrv->gpu, instance);
   args.flags = 0;
   args.fence = (Nv_Fence){.syncpoint_id = id, .value = threshold};
   memcpy(ioctl->argument, &args, sizeof args);
@@ -99,11 +154,14 @@ static Nv_Error submit(Nvdrv_Context *nvdrv, uint32_t instance, Nv_Ioctl *ioctl,
 }
 
 static Nv_Error ioctl_submit_gpfifo(Nvdrv_Context *nvdrv, uint32_t instance, Nv_Ioctl *ioctl) {
-  return submit(nvdrv, instance, ioctl, ioctl->argument_size - sizeof(Nvhost_Gpu_Submit_Args));
+  const Entry_Source source = {.data = ioctl->argument + sizeof(Nvhost_Gpu_Submit_Args),
+                               .bytes = ioctl->argument_size - sizeof(Nvhost_Gpu_Submit_Args)};
+  return submit(nvdrv, instance, ioctl, &source);
 }
 
 static Nv_Error ioctl_kickoff_pb(Nvdrv_Context *nvdrv, uint32_t instance, Nv_Ioctl *ioctl) {
-  return submit(nvdrv, instance, ioctl, ioctl->inline_in.size);
+  const Entry_Source source = {.buffer = &ioctl->inline_in, .bytes = ioctl->inline_in.size};
+  return submit(nvdrv, instance, ioctl, &source);
 }
 
 static Nv_Error ioctl_alloc_gpfifo(Nvdrv_Context *nvdrv, uint32_t instance, Nv_Ioctl *ioctl) {
