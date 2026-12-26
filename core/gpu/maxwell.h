@@ -272,8 +272,8 @@
 #define MAXWELL_3D_VIEWPORT_OFFSET 0x283u
 #define MAXWELL_3D_WINDOW_ORIGIN 0x4EBu
 #define MAXWELL_3D_WINDOW_ORIGIN_LOWER_LEFT (1u << 0)
-/* Winding is judged with y going up, although rows go down in memory; with
- * this bit it is judged as the picture looks. */
+/* Winding is judged as the picture looks with row 0 at the top. This bit
+ * turns it round, for programs that store their pictures upside down. */
 #define MAXWELL_3D_WINDOW_ORIGIN_FLIP (1u << 4)
 #define MAXWELL_3D_CLIP_CONTROL 0x64Fu
 #define MAXWELL_3D_CLIP_CLAMP_Z (3u << 3) /* below, above: clamp pixels, do not drop them */

@@ -838,7 +838,7 @@ static void draw_state(void) {
   method(S3D, 0x680, 0x1111);
   method(S3D, 0xDF, 1);
   METHODS(S3D, 0x646, 1, 0x901, 0x405);
-  method(S3D, 0x4EB, 0x10);
+  method(S3D, 0x4EB, 0);
   method(S3D, 0x64B, 1);
   method(S3D, 0x64F, 0x181D);
   method(S3D, 0x35F, 1);
@@ -1017,8 +1017,8 @@ static const Field_Case k_fields[] = {
     {{{0x586, 0}}, 1, false, FIELD(cull), 0}, /* only triangles have faces */
     {{{0x648, 0x408}}, 1, false, FIELD(cull), 0},
     {{{0x647, 0x900}}, 4, false, FIELD(front_is_clockwise), 1},
-    {{{0x4EB, 0}}, 4, false, FIELD(front_is_clockwise), 1},
-    {{{0x647, 0x900}, {0x4EB, 0}}, 4, false, FIELD(front_is_clockwise), 0},
+    {{{0x4EB, 0x10}}, 4, false, FIELD(front_is_clockwise), 1},
+    {{{0x647, 0x900}, {0x4EB, 0x10}}, 4, false, FIELD(front_is_clockwise), 0},
     {{{0x5A1, 0}}, 4, false, FIELD(flat_takes_last), 0},
     {{{0x35D, 9}}, 4, false, FIELD(first), 9},
     {{{0x35D, 9}}, 4, false, FIELD(vertex_number_offset), 0},
@@ -1104,7 +1104,7 @@ static const Skip_Case k_skips[] = {
     {"condition", {{0x556, 2}}, 4, false, true},
     {"condition: equal", {{0x556, 4}}, 4, false, true},
     {"separate topology", {{0x652, 1}}, 4, false, true},
-    {"lower left", {{0x4EB, 0x11}}, 4, false, true},
+    {"lower left", {{0x4EB, 0x01}}, 4, false, true},
     {"swizzle", {{0x286, 0x6421}}, 4, false, true},
     {"restart", {{0x591, 1}}, 4, true, true},
     {"lines for polygons", {{0x36B, 0x1B01}}, 4, false, true},
