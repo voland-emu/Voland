@@ -5,6 +5,8 @@
 #include "check.h"
 
 #include "common/layout.h"
+#include "gpu/command_stream.h"
+#include "gpu/completion.h"
 #include "gpu/framebuffer.h"
 #include "offscreen.h"
 
@@ -86,6 +88,34 @@ static void test_rejected(Offscreen *offscreen) {
   offscreen_destroy(NULL);
 }
 
+/* The command ring: what cli_test's whole programs do not get to. */
+static void test_run_gpu(Offscreen *offscreen) {
+  uint32_t records = 9;
+  CHECK_CODE(offscreen_run_gpu(NULL, &records), RESULT_INVALID_ARGUMENT);
+  CHECK_CODE(offscreen_run_gpu(offscreen, NULL), RESULT_INVALID_ARGUMENT);
+  gpu_ring_reset();
+  CHECK_OK(offscreen_run_gpu(offscreen, &records));
+  CHECK(records == 0);
+  /* The completion ring full: it returns, and goes on when there is room. */
+  while (completion_push((Completion_Record){.syncpoint_id = 1, .value = 1})) {
+  }
+  for (uint32_t i = 0; i < 300; i++) {
+    CHECK(gpu_ring_reserve(GPU_COMMAND_BARRIER, sizeof(Gpu_Command_Header)) != NULL);
+    gpu_ring_commit();
+  }
+  Gpu_Command_Syncpoint *record = gpu_ring_reserve(GPU_COMMAND_SYNCPOINT, sizeof *record);
+  CHECK(record != NULL);
+  record->syncpoint_id = 1;
+  record->value = 2;
+  gpu_ring_commit();
+  CHECK_OK(offscreen_run_gpu(offscreen, &records));
+  CHECK(records == 300 && !gpu_ring_is_empty());
+  Completion_Record done;
+  CHECK(completion_pop(&done));
+  CHECK_OK(offscreen_run_gpu(offscreen, &records));
+  CHECK(records == 1 && gpu_ring_is_empty());
+}
+
 int main(void) {
   CHECK(offscreen_available());
   g_pixels = malloc(LARGEST_BYTES);
@@ -109,6 +139,7 @@ int main(void) {
   test_test_frame(offscreen);
   test_sizes(offscreen);
   test_rejected(offscreen);
+  test_run_gpu(offscreen);
   offscreen_destroy(offscreen);
   CHECK_OK(offscreen_create(&config, &offscreen));
   expect_random_drawn(offscreen, 17, 9);

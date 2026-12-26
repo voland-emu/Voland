@@ -277,13 +277,19 @@ static Error publish(uint32_t width, uint32_t height, const uint8_t *pixels) {
   return framebuffer_publish(&info);
 }
 
+static Error open_renderer(Offscreen *o) {
+  if (o->renderer) return OK;
+  const Renderer_Config config = {.device = o->device,
+                                  .target_format = FORMAT,
+                                  .drains_ring = true,
+                                  .callback_mode = WGPUCallbackMode_AllowProcessEvents};
+  return renderer_create(&config, &o->renderer);
+}
+
 /* The renderer's part: the published frame, drawn into the target. */
 static Error draw(Offscreen *o, const Targets *targets) {
-  if (!o->renderer) {
-    const Renderer_Config config = {.device = o->device, .target_format = FORMAT};
-    const Error created = renderer_create(&config, &o->renderer);
-    if (!error_is_ok(created)) return created;
-  }
+  const Error opened = open_renderer(o);
+  if (!error_is_ok(opened)) return opened;
   Renderer_Frame frame;
   if (!renderer_next_frame(o->renderer, &frame)) {
     return ERR(RESULT_IO_ERROR, "offscreen_render: the renderer found no frame");
@@ -370,4 +376,34 @@ Error offscreen_render(Offscreen *o, uint32_t width, uint32_t height, const uint
   }
   *out_pixels = o->pixels;
   return OK;
+}
+
+Error offscreen_run_gpu(Offscreen *o, uint32_t *out_records) {
+  if (!o || !out_records) return ERR(RESULT_INVALID_ARGUMENT, "offscreen_run_gpu: NULL argument");
+  *out_records = 0;
+  if (o->broken) return ERR(RESULT_IO_ERROR, "offscreen_run_gpu: an earlier operation failed");
+  const Error opened = open_renderer(o);
+  if (!error_is_ok(opened)) return opened;
+  const uint64_t before = renderer_drained_records(o->renderer);
+  uint64_t deadline = now_ms() + OFFSCREEN_TIMEOUT_MS;
+  for (;;) {
+    const uint64_t done = renderer_drained_records(o->renderer);
+    const Renderer_Drain state = renderer_drain(o->renderer);
+    const bool moved = renderer_drained_records(o->renderer) != done;
+    *out_records = (uint32_t)(renderer_drained_records(o->renderer) - before);
+    /* MORE without progress: the completion ring is full, and the core has
+     * to run to empty it. */
+    if (state == RENDERER_DRAIN_EMPTY || (state == RENDERER_DRAIN_MORE && !moved)) break;
+    if (moved) deadline = now_ms() + OFFSCREEN_TIMEOUT_MS;
+    wgpuInstanceProcessEvents(o->instance);
+    if (state != RENDERER_DRAIN_WAITS_FOR_GPU) continue;
+    if (now_ms() >= deadline) {
+      o->broken = true;
+      return ERR(RESULT_IO_ERROR, "the GPU did not answer in time");
+    }
+    pause_briefly();
+  }
+  if (!o->lost) return OK;
+  o->broken = true;
+  return ERR(RESULT_IO_ERROR, g_message);
 }

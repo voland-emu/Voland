@@ -21,7 +21,7 @@ A consumer that finds another version, or a record size that is 0, unaligned, ab
 - Records are carried out in order. What one wrote to guest memory is visible before the next one's effects.
 - DRAW is the exception: its pixels are in guest memory once a later SYNCPOINT, SEMAPHORE or BARRIER is carried out, or a record that touches the same target.
 - Guest memory is named by guest physical ranges (`guest_pa`, `size`, both u64). The consumer checks each against guest RAM.
-- The consumer of this ring is the only producer of the completion ring. On web it is the renderer in the GPU worker, elsewhere the core (DESIGN.md §13). It changes only with the ring empty and no program loaded.
+- The consumer of this ring is the only producer of the completion ring. It is the renderer (in the GPU worker on web, in `voland-cli --renderer webgpu` on native), or the core where none runs (DESIGN.md §13). It changes only with the ring empty and no program loaded.
 
 ## Records
 

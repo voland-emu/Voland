@@ -26,7 +26,7 @@
 int32_t renderer_create_ffi(uint32_t layout, WGPUDevice device, uint32_t format,
                             uint32_t drains_ring);
 
-/* renderer_drain(): 1 if records are left, else 0. */
+/* renderer_drain(): a Renderer_Drain. */
 int32_t renderer_drain_ffi(void);
 
 /* width << 16 | height of the frame to draw, 0 if there is none. */

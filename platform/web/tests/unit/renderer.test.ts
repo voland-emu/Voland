@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
-import { frameSize, textureFormatNumber } from "../../bindings/renderer.ts";
+import { drainState, frameSize, textureFormatNumber } from "../../bindings/renderer.ts";
 
 const REPO_ROOT = new URL("../../../../", import.meta.url);
 
@@ -25,6 +25,16 @@ test("the canvas formats have webgpu.h's numbers; another one is refused", () =>
   assert.equal(textureFormatNumber("rgba8unorm"), Number(asserted[1]));
   assert.equal(textureFormatNumber("bgra8unorm"), Number(asserted[2]));
   assert.throws(() => textureFormatNumber("rgba16float"), RangeError);
+});
+
+test("the drain's states have renderer.h's numbers; another one is refused", () => {
+  const header = repoFile("core/gpu/renderer/renderer.h");
+  const value = (name: string): number =>
+    Number(new RegExp(`RENDERER_DRAIN_${name} = (\\d+),`).exec(header)?.[1]);
+  assert.equal(drainState(value("EMPTY")), "empty");
+  assert.equal(drainState(value("MORE")), "more");
+  assert.equal(drainState(value("WAITS_FOR_GPU")), "waits-for-gpu");
+  assert.throws(() => drainState(3), RangeError);
 });
 
 /** The -sGLOBAL_BASE in one of CMakeLists.txt's per-module flag lists. */

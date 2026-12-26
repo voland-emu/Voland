@@ -1,13 +1,14 @@
 /**
- * tests/gpu_program.txt and gpu_loop_program.txt must be what gpu_program.h and
- * gpu_loop_program.h build: the browser test (platform/web/e2e/gpu.spec.ts)
- * reads the programs from there. With --write they are written anew.
+ * tests/gpu_program.txt, gpu_loop_program.txt and gpu_draw_program.txt must be
+ * what the headers of those names build: the browser test
+ * (platform/web/e2e/gpu.spec.ts) reads the programs from there. With --write they are written anew.
  *
  * The text: "size N", then "offset hex" for every 32 bytes that are not all 0.
  */
 #define CHECK_NAME "gpu_program_test"
 #include "check.h"
 
+#include "gpu_draw_program.h"
 #include "gpu_loop_program.h"
 
 #define LINE_BYTES 32u
@@ -66,6 +67,8 @@ int main(int argc, char **argv) {
   check_text(GPU_PROGRAM_TEXT, &image, write);
   build_gpu_loop_program(&image);
   check_text(GPU_LOOP_PROGRAM_TEXT, &image, write);
+  build_gpu_draw_program(&image);
+  check_text(GPU_DRAW_PROGRAM_TEXT, &image, write);
   printf("[" CHECK_NAME "] ok\n");
   return 0;
 }

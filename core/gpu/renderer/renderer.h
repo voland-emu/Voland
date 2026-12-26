@@ -9,11 +9,11 @@
  *   native   a static library that voland-cli links next to the core
  *
  * What it does so far:
- *   - carries out the GPU command ring's records (executor.h), on web. On
- *     native the core still does that itself, right after decoding, so runs
- *     stay deterministic; then `drains_ring` is false;
+ *   - carries out the GPU command ring's records: draws itself
+ *     (guest_draw.h), the others with executor.h. On web, and on native when
+ *     voland-cli runs with a WebGPU adapter; without one the core does it,
+ *     and nothing is drawn. Then `drains_ring` is false;
  *   - draws the newest frame from the framebuffer slots.
- * It draws no guest geometry yet.
  *
  * Every call belongs to the thread that owns the device. None waits, for the
  * GPU or for the core. The caller makes the device, because making one is
@@ -35,6 +35,10 @@ typedef struct Renderer_Config {
   WGPUDevice device;               /* the renderer takes its own reference */
   WGPUTextureFormat target_format; /* of the views renderer_draw_frame gets */
   bool drains_ring;                /* whether this is the ring's consumer */
+  /* When WebGPU may call back. Native: AllowProcessEvents, and the caller
+   * runs wgpuInstanceProcessEvents on this thread. Web: AllowSpontaneous,
+   * which there means from the worker's event loop. */
+  WGPUCallbackMode callback_mode;
 } Renderer_Config;
 
 /* A layout must be live (layout_create, or layout_adopt in the web module).
@@ -49,12 +53,24 @@ void renderer_destroy(Renderer *renderer); /* NULL is a no-op */
  * its event loop. */
 #define RENDERER_DRAIN_RECORDS 1024u
 
-/* Carries out up to RENDERER_DRAIN_RECORDS records. True if some are left: the
- * limit was reached, or the completion ring is full. Call again after a turn
- * of the event loop. If false, wait for the ring's write index to change from
- * what it was BEFORE this call. Always false without `drains_ring`. Works on
- * after the device is lost: these records only touch memory. */
-bool renderer_drain(Renderer *renderer);
+typedef enum Renderer_Drain {
+  /* Wait for the ring's write index to change from what it was BEFORE the
+   * call. Always this without `drains_ring`. */
+  RENDERER_DRAIN_EMPTY = 0,
+  /* The limit was reached, or the completion ring is full: call again after
+   * a turn of the event loop. */
+  RENDERER_DRAIN_MORE = 1,
+  /* The next record needs pixels the GPU has not finished: call again once it
+   * has done what was submitted. */
+  RENDERER_DRAIN_WAITS_FOR_GPU = 2,
+} Renderer_Drain;
+
+/* Carries out up to RENDERER_DRAIN_RECORDS records. Goes on after the device
+ * is lost: draws are then skipped, and the rest only touches memory, so
+ * programs keep running. */
+Renderer_Drain renderer_drain(Renderer *renderer);
+/* How many records it has carried out so far. */
+uint64_t renderer_drained_records(const Renderer *renderer);
 
 typedef struct Renderer_Frame {
   uint32_t width, height;

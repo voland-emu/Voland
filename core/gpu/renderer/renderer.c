@@ -9,6 +9,7 @@
 #include "gpu/command_stream.h"
 #include "gpu/executor.h"
 #include "gpu/framebuffer.h"
+#include "gpu/renderer/guest_draw.h"
 
 #define BYTES_PER_PIXEL ((uint32_t)LAYOUT_FRAMEBUFFER_BYTES_PER_PIXEL)
 #define FRAME_FORMAT WGPUTextureFormat_RGBA8Unorm
@@ -28,7 +29,8 @@ static const char k_blit_shader[] =
 
 struct Renderer {
   Arena arena; /* holds this struct */
-  bool drains_ring;
+  Guest_Draw *draws; /* NULL: it is not the ring's consumer */
+  uint64_t drained_records;
   WGPUDevice device;
   WGPUQueue queue;
   WGPURenderPipeline blit;
@@ -82,8 +84,10 @@ Error renderer_create(const Renderer_Config *config, Renderer **out) {
   }
   if (!layout_get()) return ERR(RESULT_INVALID_ARGUMENT, "renderer_create: no live layout");
 
+  const size_t arena_bytes =
+      sizeof(Renderer) + (config->drains_ring ? GUEST_DRAW_ARENA_BYTES : 0u);
   Arena arena;
-  if (!arena_create(&arena, sizeof(Renderer))) {
+  if (!arena_create(&arena, arena_bytes)) {
     return ERR(RESULT_OUT_OF_MEMORY, "renderer_create: out of memory");
   }
   Renderer *r = ARENA_ALLOC(&arena, Renderer);
@@ -93,13 +97,20 @@ Error renderer_create(const Renderer_Config *config, Renderer **out) {
   }
   memset(r, 0, sizeof *r);
   r->arena = arena;
-  r->drains_ring = config->drains_ring;
   r->device = config->device;
   wgpuDeviceAddRef(r->device);
   r->queue = wgpuDeviceGetQueue(r->device);
   if (!r->queue || !create_blit(r, config->target_format)) {
     renderer_destroy(r);
     return ERR(RESULT_OUT_OF_MEMORY, "renderer_create: WebGPU gave no pipeline");
+  }
+  if (config->drains_ring) {
+    const Error created =
+        guest_draw_create(r->device, r->queue, config->callback_mode, &r->arena, &r->draws);
+    if (!error_is_ok(created)) {
+      renderer_destroy(r);
+      return created;
+    }
   }
   *out = r;
   return OK;
@@ -119,6 +130,7 @@ static void release_frame_texture(Renderer *r) {
 
 void renderer_destroy(Renderer *r) {
   if (!r) return;
+  guest_draw_destroy(r->draws);
   release_frame_texture(r);
   if (r->blit_layout) wgpuBindGroupLayoutRelease(r->blit_layout);
   if (r->blit) wgpuRenderPipelineRelease(r->blit);
@@ -128,11 +140,30 @@ void renderer_destroy(Renderer *r) {
   arena_destroy(&arena);
 }
 
-bool renderer_drain(Renderer *r) {
-  if (!r || !r->drains_ring) return false;
-  (void)gpu_executor_run(RENDERER_DRAIN_RECORDS);
-  return gpu_ring_peek() != NULL;
+Renderer_Drain renderer_drain(Renderer *r) {
+  if (!r || !r->draws) return RENDERER_DRAIN_EMPTY;
+  for (uint32_t done = 0; done < RENDERER_DRAIN_RECORDS;) {
+    if (guest_draw_poll(r->draws)) return RENDERER_DRAIN_WAITS_FOR_GPU;
+    const Gpu_Command_Header *header = gpu_ring_peek();
+    if (!header) return RENDERER_DRAIN_EMPTY;
+    bool store_first = guest_draw_blocks(r->draws, header);
+    if (!store_first && header->type == GPU_COMMAND_DRAW) {
+      store_first = guest_draw_add(r->draws, (const void *)header) == GUEST_DRAW_STORE_FIRST;
+      if (!store_first) gpu_ring_consume();
+    } else if (!store_first && gpu_executor_run(1) == 0) {
+      return RENDERER_DRAIN_MORE; /* the completion ring is full */
+    }
+    if (store_first) {
+      guest_draw_store(r->draws);
+      continue;
+    }
+    done++;
+    r->drained_records++;
+  }
+  return gpu_ring_peek() ? RENDERER_DRAIN_MORE : RENDERER_DRAIN_EMPTY;
 }
+
+uint64_t renderer_drained_records(const Renderer *r) { return r ? r->drained_records : 0; }
 
 static bool info_is_valid(const Framebuffer_Info *info) {
   return info->format == FRAMEBUFFER_FORMAT_RGBA8 && info->width > 0 &&

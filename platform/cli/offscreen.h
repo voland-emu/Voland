@@ -64,4 +64,9 @@ const char *offscreen_adapter_name(const Offscreen *offscreen);
 Error offscreen_render(Offscreen *offscreen, uint32_t width, uint32_t height,
                        const uint8_t *pixels, const uint8_t **out_pixels);
 
+/* Carries out every command in the GPU command ring (renderer_drain) and
+ * waits for the GPU where that has to. Needs a live layout. *out_records: how
+ * many it did. offscreen_render's errors. */
+Error offscreen_run_gpu(Offscreen *offscreen, uint32_t *out_records);
+
 #endif /* VOLAND_CLI_OFFSCREEN_H */

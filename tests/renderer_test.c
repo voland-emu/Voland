@@ -222,15 +222,16 @@ static void test_drain(const Gpu *gpu, Renderer *not_the_consumer) {
   CHECK_OK(layout_guest_ram_commit(0, 0x1000));
   gpu_ring_reset();
   push_semaphores(RENDERER_DRAIN_RECORDS + 1);
-  CHECK(!renderer_drain(NULL));
-  CHECK(!renderer_drain(not_the_consumer) && *word == 0);
+  CHECK(renderer_drain(NULL) == RENDERER_DRAIN_EMPTY && renderer_drained_records(NULL) == 0);
+  CHECK(renderer_drain(not_the_consumer) == RENDERER_DRAIN_EMPTY && *word == 0);
   const Renderer_Config config = {
-      .device = gpu->device, .target_format = FORMAT, .drains_ring = true};
+      .device = gpu->device, .target_format = FORMAT, .drains_ring = true,
+      .callback_mode = WGPUCallbackMode_AllowProcessEvents};
   Renderer *renderer = NULL;
   CHECK_OK(renderer_create(&config, &renderer));
-  CHECK(renderer_drain(renderer) && *word == RENDERER_DRAIN_RECORDS);
-  CHECK(!renderer_drain(renderer) && *word == RENDERER_DRAIN_RECORDS + 1);
-  CHECK(!renderer_drain(renderer) && gpu_ring_is_empty());
+  CHECK(renderer_drain(renderer) == RENDERER_DRAIN_MORE && *word == RENDERER_DRAIN_RECORDS);
+  CHECK(renderer_drain(renderer) == RENDERER_DRAIN_EMPTY && *word == RENDERER_DRAIN_RECORDS + 1);
+  CHECK(renderer_drain(renderer) == RENDERER_DRAIN_EMPTY && gpu_ring_is_empty());
 
   /* The completion ring full: some are left, however often it is called. */
   while (completion_push((Completion_Record){.syncpoint_id = 1, .value = 1})) {
@@ -239,9 +240,11 @@ static void test_drain(const Gpu *gpu, Renderer *not_the_consumer) {
   record->syncpoint_id = 1;
   record->value = 2;
   gpu_ring_commit();
-  CHECK(renderer_drain(renderer) && renderer_drain(renderer));
+  CHECK(renderer_drain(renderer) == RENDERER_DRAIN_MORE);
+  CHECK(renderer_drain(renderer) == RENDERER_DRAIN_MORE);
+  CHECK(renderer_drained_records(renderer) == RENDERER_DRAIN_RECORDS + 1);
   Completion_Record done;
-  CHECK(completion_pop(&done) && !renderer_drain(renderer));
+  CHECK(completion_pop(&done) && renderer_drain(renderer) == RENDERER_DRAIN_EMPTY);
   renderer_destroy(renderer);
 }
 

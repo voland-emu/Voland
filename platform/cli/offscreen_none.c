@@ -32,3 +32,9 @@ Error offscreen_render(Offscreen *offscreen, uint32_t width, uint32_t height,
   (void)out_pixels;
   return k_unavailable;
 }
+
+Error offscreen_run_gpu(Offscreen *offscreen, uint32_t *out_records) {
+  (void)offscreen;
+  if (out_records) *out_records = 0;
+  return k_unavailable;
+}
