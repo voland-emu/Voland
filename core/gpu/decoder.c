@@ -850,7 +850,7 @@ static void set_vertex_numbers(const uint32_t *registers, bool indexed, uint32_t
 static bool set_culling(const uint32_t *registers, Gpu_Command_Draw *draw) {
   const bool flip = (registers[MAXWELL_3D_WINDOW_ORIGIN] & MAXWELL_3D_WINDOW_ORIGIN_FLIP) != 0;
   const bool clockwise = registers[MAXWELL_3D_FRONT_FACE] == MAXWELL_3D_FRONT_FACE_CLOCKWISE;
-  draw->front_is_clockwise = clockwise == flip ? 1u : 0u;
+  draw->front_is_clockwise = clockwise != flip ? 1u : 0u;
   draw->cull = GPU_DRAW_CULL_NONE;
   if (!is_triangles(draw->topology) || !(registers[MAXWELL_3D_CULL_ENABLE] & 1u)) return true;
   const uint32_t face = registers[MAXWELL_3D_CULL_FACE];

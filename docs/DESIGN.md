@@ -1696,7 +1696,7 @@ Command records reference guest memory (vertex/index/uniform data, textures) by 
 - **Drawn pixels reach guest memory at the next fence,** or before another record touches them. BARRIER is for what no fence follows. Unloading a program records one if needed and waits for it.
 - **`core/gpu/surface.{h,c}`**: reading and writing surfaces, taken out of the executor for the renderer to share.
 - **Deterministic mode** (§17): while another consumer of the ring has records left, idle time passes one round at a time.
-- **An assumption:** winding is judged with y going up unless the register that flips it is set. deko3d's triangle example needs exactly that with its default state; no program has confirmed the other cases.
+- **Winding** is judged as the picture looks with row 0 at the top, unless the register that turns it round is set. deko3d sets that bit only for programs that store their pictures upside down. Voxelcraft, a real deko3d program, showed that the first version had it backwards.
 
 **The reverse path: completions and syncpoints.** The command ring is CPU→GPU; fences need GPU→CPU. Games synchronise on **syncpoints** — u32 counters incremented on GPU work completion, waited on through nvhost-ctrl events. A small **GPU completion ring** (same SPSC discipline, opposite direction, in the §4 layout) carries `(syncpoint_id, value)` records from the GPU Worker back; the CPU Worker drains it at scheduler-tick cadence and signals the corresponding kernel wait objects. Each push also bumps the CPU Worker's wake word, so an idle CPU Worker wakes at once (§6). The vsync event games wait on is the same mechanism driven by the frame pacer.
 
