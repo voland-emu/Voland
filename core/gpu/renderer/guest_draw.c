@@ -13,7 +13,7 @@
 #include <emscripten/em_js.h>
 #endif
 
-#define PIXEL_BYTES 4u
+#define PIXEL_BYTES 4u /* of colors and depths */
 #define ROW_ALIGNMENT 256u     /* WebGPU: bytesPerRow of a texture-to-buffer copy */
 #define UNIFORM_ALIGNMENT 256u /* what every device takes as a dynamic offset */
 #define UNIFORM_VECTOR 16u
@@ -27,6 +27,7 @@
 #define STAGES ((uint32_t)GPU_DRAW_STAGE_COUNT)
 #define GROUPS (1u + STAGES) /* the environment, then each stage's constants */
 #define NOTHING UINT32_MAX
+#define DEPTH_FORMAT WGPUTextureFormat_Depth32Float
 
 /* What is written to the stream buffer goes through a window in our own
  * memory, so that many small pieces make one upload. */
@@ -35,6 +36,8 @@
 #define PIPELINE_SLOTS (2u * GUEST_DRAW_PIPELINE_CAPACITY) /* open addressing */
 #define INDEX_CHUNK 256u
 #define LOG_TEXT_BYTES 200
+/* What a program's float arithmetic for a depth range can be off by. */
+#define DEPTH_ROUNDING (1.0f / (float)(1u << 20))
 
 _Static_assert(WINDOW_BYTES >= MAX_TARGET_SIZE * PIXEL_BYTES && WINDOW_BYTES % WORD == 0,
                "the window must hold a row of the largest target");
@@ -59,6 +62,8 @@ typedef enum Reason {
   REASON_INDEX,
   REASON_SIZE,
   REASON_DEVICE,
+  REASON_DEPTH_TARGET,
+  REASON_DEPTH_TEST,
 } Reason;
 
 /* A program in guest memory, known by its bytes in the pool. */
@@ -88,6 +93,7 @@ typedef struct Pipeline_Key {
   uint16_t programs[GPU_DRAW_STAGE_COUNT]; /* indices of the cache */
   uint8_t target_format, color_mask, topology, strip_index_bytes;
   uint8_t cull, front_is_clockwise, buffer_count, attribute_count;
+  uint8_t has_depth, depth_compare, depth_write, unused; /* has_depth: the pass, not the draw */
   uint32_t inputs;
   uint32_t constant_bytes[GPU_DRAW_STAGE_COUNT][SHADER_CONSTANT_BUFFER_COUNT];
   Key_Attribute attributes[WGSL_MAX_LOCATIONS]; /* by location */
@@ -115,11 +121,28 @@ typedef struct Pass_State {
   Slice indices;
   uint32_t index_bytes;
   uint32_t scissor[4];
+  bool knows_depth_range;
+  float depth_range[2];
 } Pass_State;
+
+/* The color or the depth target of a pass, in guest memory and in WebGPU. */
+typedef struct Target {
+  Gpu_Surface surface; /* first_range is 0 */
+  uint32_t maxwell_format;
+  Gpu_Range *ranges;
+  uint64_t first, end; /* no range lies outside */
+  Gpu_Surface_View view;
+  /* These stay for the next target of the same shape. */
+  WGPUTexture texture;
+  WGPUTextureView texture_view;
+  WGPUBuffer readback;
+  WGPUTextureFormat format;
+  uint32_t width, height;
+} Target;
 
 typedef enum Store_State {
   STORE_NONE = 0,
-  STORE_WAITS, /* for two answers: the error scope's and the buffer's */
+  STORE_WAITS, /* for the answers of the error scope and of each buffer */
 } Store_State;
 
 struct Guest_Draw {
@@ -155,17 +178,14 @@ struct Guest_Draw {
   Shader_Program *translated;
   char *text;
 
-  /* The target; the textures stay for the next one of the same shape. */
   bool open; /* a pass is under way */
-  Gpu_Command_Draw target_record;
-  Gpu_Range *target_ranges;
-  uint64_t target_first, target_end; /* no range lies outside */
-  Gpu_Surface_View view;
-  WGPUTexture texture;
-  WGPUTextureView texture_view;
-  WGPUBuffer readback;
-  WGPUTextureFormat texture_format;
-  uint32_t texture_width, texture_height;
+  bool has_depth, depth_written; /* that pass */
+  Target color, depth;
+  /* Depths on their way into the depth texture, which cannot be copied to. */
+  WGPUTexture depth_upload;
+  WGPUBindGroup depth_upload_group;
+  WGPUBindGroupLayout depth_upload_layout;
+  WGPURenderPipeline depth_loader; /* made when first needed */
   WGPUCommandEncoder encoder;
   WGPURenderPassEncoder pass;
   Pass_State state;
@@ -306,9 +326,10 @@ Error guest_draw_create(WGPUDevice device, WGPUQueue queue, WGPUCallbackMode cal
   g->pipelines = ARENA_ALLOC_ARRAY(arena, Pipeline, PIPELINE_SLOTS);
   g->translated = ARENA_ALLOC(arena, Shader_Program);
   g->text = ARENA_ALLOC_ARRAY(arena, char, WGSL_MAX_BYTES);
-  g->target_ranges = ARENA_ALLOC_ARRAY(arena, Gpu_Range, GPU_COMMAND_MAX_RANGES);
+  g->color.ranges = ARENA_ALLOC_ARRAY(arena, Gpu_Range, GPU_COMMAND_MAX_RANGES);
+  g->depth.ranges = ARENA_ALLOC_ARRAY(arena, Gpu_Range, GPU_COMMAND_MAX_RANGES);
   if (!g->window || !g->program_window || !g->program_pool || !g->programs || !g->pipelines ||
-      !g->translated || !g->text || !g->target_ranges) {
+      !g->translated || !g->text || !g->color.ranges || !g->depth.ranges) {
     return ERR(RESULT_OUT_OF_MEMORY, "guest_draw_create: arena too small");
   }
   memset(g->pipelines, 0, PIPELINE_SLOTS * sizeof *g->pipelines);
@@ -362,19 +383,30 @@ static void forget_programs(Guest_Draw *g) {
   for (uint32_t stage = 0; stage < STAGES; stage++) g->last_program[stage] = NOTHING;
 }
 
-static void release_target(Guest_Draw *g) {
-  if (g->texture_view) wgpuTextureViewRelease(g->texture_view);
-  if (g->texture) {
-    wgpuTextureDestroy(g->texture); /* not left to the garbage collector */
-    wgpuTextureRelease(g->texture);
+static void release_texture(WGPUTexture *texture) {
+  if (!*texture) return;
+  wgpuTextureDestroy(*texture); /* not left to the garbage collector */
+  wgpuTextureRelease(*texture);
+  *texture = NULL;
+}
+
+static void release_target(Target *target) {
+  if (target->texture_view) wgpuTextureViewRelease(target->texture_view);
+  target->texture_view = NULL;
+  release_texture(&target->texture);
+  if (target->readback) {
+    wgpuBufferDestroy(target->readback);
+    wgpuBufferRelease(target->readback);
   }
-  if (g->readback) {
-    wgpuBufferDestroy(g->readback);
-    wgpuBufferRelease(g->readback);
-  }
-  g->texture_view = NULL;
-  g->texture = NULL;
-  g->readback = NULL;
+  target->readback = NULL;
+}
+
+static void release_targets(Guest_Draw *g) {
+  release_target(&g->color);
+  release_target(&g->depth);
+  if (g->depth_upload_group) wgpuBindGroupRelease(g->depth_upload_group);
+  g->depth_upload_group = NULL;
+  release_texture(&g->depth_upload);
 }
 
 static void release_pass(Guest_Draw *g) {
@@ -391,8 +423,10 @@ void guest_draw_destroy(Guest_Draw *g) {
   while (*link && *link != g) link = &(*link)->next;
   if (*link) *link = g->next;
   release_pass(g);
-  release_target(g);
+  release_targets(g);
   forget_programs(g);
+  if (g->depth_loader) wgpuRenderPipelineRelease(g->depth_loader);
+  if (g->depth_upload_layout) wgpuBindGroupLayoutRelease(g->depth_upload_layout);
   if (g->environment) wgpuBindGroupRelease(g->environment);
   if (g->environment_layout) wgpuBindGroupLayoutRelease(g->environment_layout);
   if (g->stream) {
@@ -501,11 +535,24 @@ typedef struct Plan {
   uint32_t index_bytes;               /* as they are drawn; 0: no indices */
   uint64_t first_vertex, last_vertex; /* in the streams */
   uint64_t base_vertex;               /* the one at the start of the uploaded part */
+  float depth_range[2];               /* WebGPU's viewport: in order, in [0, 1] */
   Shader_Environment environment;
 } Plan;
 
 static bool memory_is_valid(const Gpu_Command_Draw *record, const Gpu_Memory *memory) {
   return (uint64_t)memory->first_range + memory->range_count <= record->range_count;
+}
+
+static bool targets_are_valid(const Gpu_Command_Draw *record) {
+  const Gpu_Surface *color = &record->target;
+  const Gpu_Surface *depth = &record->depth.surface;
+  const bool color_is_valid =
+      color->range_count <= GPU_COMMAND_MAX_RANGES &&
+      (uint64_t)color->first_range + color->range_count <= record->range_count;
+  if (record->depth.format == 0) return color_is_valid && record->depth.compare == 0;
+  return color_is_valid && depth->range_count <= GPU_COMMAND_MAX_RANGES &&
+         (uint64_t)depth->first_range + depth->range_count <= record->range_count &&
+         record->depth.compare <= GPU_DRAW_COMPARE_ALWAYS;
 }
 
 static bool take_apart(const Gpu_Command_Draw *record, Parts *out) {
@@ -522,9 +569,7 @@ static bool take_apart(const Gpu_Command_Draw *record, Parts *out) {
   out->constants = (const Gpu_Draw_Constant *)(out->ranges + record->range_count);
   out->streams = (const Gpu_Draw_Stream *)(out->constants + record->constant_count);
   out->attributes = (const Gpu_Draw_Attribute *)(out->streams + record->stream_count);
-  bool valid = record->target.range_count <= GPU_COMMAND_MAX_RANGES &&
-               (uint64_t)record->target.first_range + record->target.range_count <=
-                   record->range_count;
+  bool valid = targets_are_valid(record);
   valid &= memory_is_valid(record, &record->indices);
   for (uint32_t i = 0; i < STAGES; i++) valid &= memory_is_valid(record, &record->programs[i]);
   for (uint32_t i = 0; i < record->constant_count; i++) {
@@ -701,6 +746,45 @@ static bool plan_topology(Guest_Draw *g, const Gpu_Command_Draw *record, Plan *p
   return true;
 }
 
+static bool tests_depth(const Gpu_Command_Draw *record) {
+  return record->depth.compare != GPU_DRAW_COMPARE_NONE;
+}
+static bool writes_depth(const Gpu_Command_Draw *record) {
+  return tests_depth(record) && record->depth.write != 0;
+}
+
+static float clamp_to_unit(float value) {
+  return value > 0.0f ? (value < 1.0f ? value : 1.0f) : 0.0f;
+}
+
+/* From clip space to depths, as z' of [0, w] and a range that is in order.
+ * WebGPU always clips to that z', so what the guest does not clip is moved to
+ * its middle. False: these are not the depths the guest would have. */
+static bool plan_depth_range(const Gpu_Command_Draw *record, Plan *plan) {
+  const float scale = record->viewport_scale[2], offset = record->viewport_offset[2];
+  Shader_Environment *out = &plan->environment;
+  plan->depth_range[1] = 1.0f;
+  float first = offset;
+  switch (record->depth_clip) {
+    case GPU_DRAW_CLIP_ZERO_TO_ONE: out->scale[2] = 1.0f; break;
+    case GPU_DRAW_CLIP_MINUS_ONE_TO_ONE:
+      out->scale[2] = out->offset[2] = 0.5f;
+      first = offset - scale;
+      break;
+    default: out->offset[2] = 0.5f; return false;
+  }
+  const float last = offset + scale;
+  const float lowest = first < last ? first : last, highest = first < last ? last : first;
+  if (!(lowest >= -DEPTH_ROUNDING && highest <= 1.0f + DEPTH_ROUNDING)) return false;
+  plan->depth_range[0] = clamp_to_unit(lowest);
+  plan->depth_range[1] = clamp_to_unit(highest);
+  if (first > last) { /* WebGPU has no reversed range: z' = w - z' */
+    out->scale[2] = -out->scale[2];
+    out->offset[2] = 1.0f - out->offset[2];
+  }
+  return true;
+}
+
 /* The viewport, for a WebGPU viewport that is the whole target: from clip
  * space to pixels as the registers have it, and from there back. */
 static bool plan_viewport(Guest_Draw *g, const Gpu_Command_Draw *record, Plan *plan) {
@@ -714,17 +798,15 @@ static bool plan_viewport(Guest_Draw *g, const Gpu_Command_Draw *record, Plan *p
   out->scale[1] = -2.0f * scale[1] / height; /* WebGPU's y goes up, rows go down */
   out->offset[1] = 1.0f - 2.0f * offset[1] / height;
   out->scale[3] = 1.0f;
-  /* Depth only clips: there is no depth buffer. WebGPU always clips to
-   * [0, w], so what is not clipped is moved to the middle of that. */
-  switch (record->depth_clip) {
-    case GPU_DRAW_CLIP_ZERO_TO_ONE: out->scale[2] = 1.0f; break;
-    case GPU_DRAW_CLIP_MINUS_ONE_TO_ONE: out->scale[2] = out->offset[2] = 0.5f; break;
-    case GPU_DRAW_CLIP_NONE: out->offset[2] = 0.5f; break;
-    default: return refuse(g, REASON_RECORD, "clip mode", record->depth_clip);
+  if (record->depth_clip > GPU_DRAW_CLIP_MINUS_ONE_TO_ONE) {
+    return refuse(g, REASON_RECORD, "clip mode", record->depth_clip);
   }
-  if (plan->programs[GPU_DRAW_STAGE_FRAGMENT]->reads_depth &&
-      (record->depth_clip == GPU_DRAW_CLIP_NONE || out->scale[2] != scale[2] ||
-       out->offset[2] != offset[2])) {
+  if (plan_depth_range(record, plan)) return true;
+  if (tests_depth(record)) {
+    return refuse(g, REASON_DEPTH_TEST, "a depth test with a range that WebGPU does not take",
+                  record->depth_clip);
+  }
+  if (plan->programs[GPU_DRAW_STAGE_FRAGMENT]->reads_depth) {
     return refuse(g, REASON_DEPTH, "the fragment program reads a depth that is not WebGPU's",
                   record->depth_clip);
   }
@@ -1036,6 +1118,25 @@ static WGPUColorWriteMask write_mask(uint32_t channels) {
          (channels & GPU_CLEAR_ALPHA ? WGPUColorWriteMask_Alpha : WGPUColorWriteMask_None);
 }
 
+static WGPUDepthStencilState depth_state(uint32_t compare, bool write) {
+  static const WGPUCompareFunction k_functions[] = {
+      [GPU_DRAW_COMPARE_NONE] = WGPUCompareFunction_Always,
+      [GPU_DRAW_COMPARE_NEVER] = WGPUCompareFunction_Never,
+      [GPU_DRAW_COMPARE_LESS] = WGPUCompareFunction_Less,
+      [GPU_DRAW_COMPARE_EQUAL] = WGPUCompareFunction_Equal,
+      [GPU_DRAW_COMPARE_LESS_EQUAL] = WGPUCompareFunction_LessEqual,
+      [GPU_DRAW_COMPARE_GREATER] = WGPUCompareFunction_Greater,
+      [GPU_DRAW_COMPARE_NOT_EQUAL] = WGPUCompareFunction_NotEqual,
+      [GPU_DRAW_COMPARE_GREATER_EQUAL] = WGPUCompareFunction_GreaterEqual,
+      [GPU_DRAW_COMPARE_ALWAYS] = WGPUCompareFunction_Always,
+  };
+  WGPUDepthStencilState state = WGPU_DEPTH_STENCIL_STATE_INIT;
+  state.format = DEPTH_FORMAT;
+  state.depthCompare = k_functions[compare];
+  state.depthWriteEnabled = write ? WGPUOptionalBool_True : WGPUOptionalBool_False;
+  return state;
+}
+
 static WGPURenderPipeline create_pipeline(const Guest_Draw *g, const Plan *plan,
                                           WGPUPipelineLayout layout) {
   const WGPUVertexBufferLayout buffer_init = WGPU_VERTEX_BUFFER_LAYOUT_INIT;
@@ -1084,6 +1185,8 @@ static WGPURenderPipeline create_pipeline(const Guest_Draw *g, const Plan *plan,
                                   : key->cull == GPU_DRAW_CULL_BACK ? WGPUCullMode_Back
                                                                     : WGPUCullMode_None;
   descriptor.fragment = &fragment;
+  const WGPUDepthStencilState depth = depth_state(key->depth_compare, key->depth_write != 0);
+  if (key->has_depth) descriptor.depthStencil = &depth;
   return wgpuDeviceCreateRenderPipeline(g->device, &descriptor);
 }
 
@@ -1137,32 +1240,47 @@ static const Pipeline *find_pipeline(Guest_Draw *g, const Plan *plan) {
 }
 
 /* ------------------------------------------------------------------ */
-/* The target.                                                          */
+/* The targets.                                                         */
 /* ------------------------------------------------------------------ */
 
-static bool is_open_target(const Guest_Draw *g, const Parts *parts) {
-  const Gpu_Command_Draw *a = &g->target_record;
-  const Gpu_Command_Draw *b = parts->record;
-  Gpu_Surface surface = b->target;
-  surface.first_range = a->target.first_range;
-  return a->format == b->format && a->width == b->width && a->height == b->height &&
-         memcmp(&a->target, &surface, sizeof surface) == 0 &&
-         memcmp(g->target_ranges, parts->ranges + b->target.first_range,
-                b->target.range_count * sizeof(Gpu_Range)) == 0;
+static bool is_target(const Target *target, uint32_t format, const Gpu_Surface *surface,
+                      const Gpu_Range *ranges) {
+  Gpu_Surface other = *surface;
+  other.first_range = 0;
+  return target->maxwell_format == format &&
+         memcmp(&target->surface, &other, sizeof other) == 0 &&
+         memcmp(target->ranges, ranges + surface->first_range,
+                surface->range_count * sizeof *ranges) == 0;
 }
 
-static bool touches_target(const Guest_Draw *g, const Gpu_Range *ranges, uint32_t count) {
+/* Whether the draw can go into the open pass. One that does not test depth
+ * takes any depth target, or none. */
+static bool fits_open_pass(const Guest_Draw *g, const Parts *parts) {
+  const Gpu_Command_Draw *record = parts->record;
+  if (g->color.width != record->width || g->color.height != record->height ||
+      !is_target(&g->color, record->format, &record->target, parts->ranges)) {
+    return false;
+  }
+  return !tests_depth(record) ||
+         (g->has_depth &&
+          is_target(&g->depth, record->depth.format, &record->depth.surface, parts->ranges));
+}
+
+static bool touches(const Target *target, const Gpu_Range *ranges, uint32_t count) {
   for (uint32_t i = 0; i < count; i++) {
-    if (ranges[i].guest_pa >= g->target_end ||
-        (ranges[i].guest_pa < g->target_first &&
-         g->target_first - ranges[i].guest_pa >= ranges[i].size)) {
+    if (ranges[i].guest_pa >= target->end ||
+        (ranges[i].guest_pa < target->first &&
+         target->first - ranges[i].guest_pa >= ranges[i].size)) {
       continue;
     }
-    if (gpu_ranges_overlap(&ranges[i], 1, g->target_ranges, g->target_record.target.range_count)) {
-      return true;
-    }
+    if (gpu_ranges_overlap(&ranges[i], 1, target->ranges, target->surface.range_count)) return true;
   }
   return false;
+}
+
+/* Either target of the open pass. */
+static bool touches_target(const Guest_Draw *g, const Gpu_Range *ranges, uint32_t count) {
+  return touches(&g->color, ranges, count) || (g->has_depth && touches(&g->depth, ranges, count));
 }
 
 /* Vertices, indices or constants that the open pass has drawn over. Programs
@@ -1183,94 +1301,245 @@ static bool reads_target(const Guest_Draw *g, const Parts *parts) {
   return false;
 }
 
+/* The target in guest memory, for the pixels that the color target has: a
+ * depth target can be larger. False if it does not lie in its memory. */
+static bool find_target(Target *target, uint32_t format, const Gpu_Surface *surface,
+                        const Parts *parts) {
+  const Gpu_Command_Draw *record = parts->record;
+  const Gpu_Rect all = {0, 0, record->width * PIXEL_BYTES, record->height};
+  target->maxwell_format = format;
+  target->surface = *surface;
+  target->surface.first_range = 0;
+  memcpy(target->ranges, parts->ranges + surface->first_range,
+         surface->range_count * sizeof *target->ranges);
+  if (!gpu_surface_open(&target->surface, target->ranges, surface->range_count, &target->view) ||
+      !gpu_surface_contains(&target->view, &all) ||
+      !gpu_surface_rows_are_apart(&target->view, &all)) {
+    return false;
+  }
+  target->first = UINT64_MAX;
+  target->end = 0;
+  for (uint32_t i = 0; i < surface->range_count; i++) {
+    const Gpu_Range *range = &target->ranges[i]; /* in guest RAM: it cannot wrap */
+    if (range->guest_pa < target->first) target->first = range->guest_pa;
+    const uint64_t end = range->guest_pa + range->size;
+    if (end > target->end) target->end = end;
+  }
+  return true;
+}
+
+/* The targets of the pass that this draw will start. False: it is skipped. */
+static bool find_targets(Guest_Draw *g, const Parts *parts) {
+  const Gpu_Command_Draw *record = parts->record;
+  g->has_depth = false;
+  if (!find_target(&g->color, record->format, &record->target, parts)) {
+    return refuse(g, REASON_TARGET, "target outside its memory", record->width);
+  }
+  if (record->depth.format == 0) return true;
+  const char *problem = NULL;
+  if (record->depth.format != MAXWELL_DEPTH_D32_FLOAT) {
+    problem = "depth target format";
+  } else if (!find_target(&g->depth, record->depth.format, &record->depth.surface, parts)) {
+    problem = "depth target outside its memory";
+  } else if (touches(&g->color, g->depth.ranges, g->depth.surface.range_count)) {
+    problem = "color and depth target in the same memory";
+  }
+  g->has_depth = problem == NULL;
+  return !problem || !tests_depth(record) ||
+         refuse(g, REASON_DEPTH_TARGET, problem, record->depth.format);
+}
+
 static uint32_t readback_row(uint32_t width) {
   return align_up(width * PIXEL_BYTES, ROW_ALIGNMENT);
 }
 
-static bool create_target(Guest_Draw *g, WGPUTextureFormat format, uint32_t width,
-                          uint32_t height) {
-  if (g->texture && g->texture_format == format && g->texture_width == width &&
-      g->texture_height == height) {
-    return true;
-  }
-  release_target(g);
+static WGPUTexture create_texture(const Guest_Draw *g, WGPUTextureFormat format,
+                                  WGPUTextureUsage usage, uint32_t width, uint32_t height) {
   WGPUTextureDescriptor descriptor = WGPU_TEXTURE_DESCRIPTOR_INIT;
-  descriptor.usage =
-      WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_CopySrc | WGPUTextureUsage_CopyDst;
+  descriptor.usage = usage;
   descriptor.size = (WGPUExtent3D){.width = width, .height = height, .depthOrArrayLayers = 1};
   descriptor.format = format;
-  g->texture = wgpuDeviceCreateTexture(g->device, &descriptor);
-  g->readback = create_buffer(g, WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst,
-                              (uint64_t)readback_row(width) * height);
-  if (g->texture) g->texture_view = wgpuTextureCreateView(g->texture, NULL);
-  g->texture_format = format;
-  g->texture_width = width;
-  g->texture_height = height;
-  if (g->texture_view && g->readback) return true;
-  release_target(g);
-  return false;
+  return wgpuDeviceCreateTexture(g->device, &descriptor);
 }
 
-/* Guest memory into the texture, as many rows at a time as the window holds:
+static bool has_shape(const Target *target, WGPUTextureFormat format, uint32_t width,
+                      uint32_t height) {
+  return target->texture && target->format == format && target->width == width &&
+         target->height == height;
+}
+
+static bool create_target(const Guest_Draw *g, Target *target, WGPUTextureFormat format,
+                          WGPUTextureUsage usage, uint32_t width, uint32_t height) {
+  release_target(target);
+  target->texture = create_texture(
+      g, format, usage | WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_CopySrc, width,
+      height);
+  target->readback = create_buffer(g, WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst,
+                                   (uint64_t)readback_row(width) * height);
+  if (target->texture) target->texture_view = wgpuTextureCreateView(target->texture, NULL);
+  target->format = format;
+  target->width = width;
+  target->height = height;
+  return target->texture_view && target->readback;
+}
+
+/* Takes each pixel's depth from an ordinary texture, over the whole target. */
+static const char k_depth_loader[] =
+    "@group(0) @binding(0) var depths: texture_2d<f32>;\n"
+    "@vertex fn vertex(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {\n"
+    "  let corner = vec2<f32>(f32(index & 1u), f32(index >> 1u));\n"
+    "  return vec4<f32>(corner * 4.0 - 1.0, 0.0, 1.0);\n"
+    "}\n"
+    "@fragment fn fragment(@builtin(position) at: vec4<f32>) -> @builtin(frag_depth) f32 {\n"
+    "  return textureLoad(depths, vec2<i32>(at.xy), 0).r;\n"
+    "}\n";
+
+static bool create_depth_loader(Guest_Draw *g) {
+  if (g->depth_loader) return true;
+  WGPUBindGroupLayoutEntry entry = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+  entry.visibility = WGPUShaderStage_Fragment;
+  entry.texture.sampleType = WGPUTextureSampleType_UnfilterableFloat;
+  entry.texture.viewDimension = WGPUTextureViewDimension_2D;
+  WGPUBindGroupLayoutDescriptor group = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+  group.entryCount = 1;
+  group.entries = &entry;
+  if (!g->depth_upload_layout) {
+    g->depth_upload_layout = wgpuDeviceCreateBindGroupLayout(g->device, &group);
+  }
+  WGPUPipelineLayoutDescriptor layout_descriptor = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+  layout_descriptor.bindGroupLayoutCount = 1;
+  layout_descriptor.bindGroupLayouts = &g->depth_upload_layout;
+  WGPUShaderSourceWGSL source = WGPU_SHADER_SOURCE_WGSL_INIT;
+  source.code = view_of(k_depth_loader);
+  WGPUShaderModuleDescriptor module_descriptor = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+  module_descriptor.nextInChain = &source.chain;
+  if (!g->depth_upload_layout) return false;
+  WGPUPipelineLayout layout = wgpuDeviceCreatePipelineLayout(g->device, &layout_descriptor);
+  WGPUShaderModule module = wgpuDeviceCreateShaderModule(g->device, &module_descriptor);
+  if (layout && module) {
+    const WGPUDepthStencilState depth = depth_state(GPU_DRAW_COMPARE_ALWAYS, true);
+    WGPUFragmentState fragment = WGPU_FRAGMENT_STATE_INIT;
+    fragment.module = module;
+    fragment.entryPoint = view_of("fragment");
+    WGPURenderPipelineDescriptor descriptor = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+    descriptor.layout = layout;
+    descriptor.vertex.module = module;
+    descriptor.vertex.entryPoint = view_of("vertex");
+    descriptor.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+    descriptor.depthStencil = &depth;
+    descriptor.fragment = &fragment;
+    g->depth_loader = wgpuDeviceCreateRenderPipeline(g->device, &descriptor);
+  }
+  if (module) wgpuShaderModuleRelease(module);
+  if (layout) wgpuPipelineLayoutRelease(layout);
+  return g->depth_loader != NULL;
+}
+
+/* The texture that depths are uploaded to, of the depth target's shape. */
+static bool create_depth_upload(Guest_Draw *g) {
+  if (g->depth_upload_group) wgpuBindGroupRelease(g->depth_upload_group);
+  g->depth_upload_group = NULL;
+  release_texture(&g->depth_upload);
+  g->depth_upload = create_texture(g, WGPUTextureFormat_R32Float,
+                                   WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst,
+                                   g->depth.width, g->depth.height);
+  WGPUTextureView view = g->depth_upload ? wgpuTextureCreateView(g->depth_upload, NULL) : NULL;
+  if (!view) return false;
+  WGPUBindGroupEntry entry = WGPU_BIND_GROUP_ENTRY_INIT;
+  entry.textureView = view;
+  WGPUBindGroupDescriptor descriptor = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+  descriptor.layout = g->depth_upload_layout;
+  descriptor.entryCount = 1;
+  descriptor.entries = &entry;
+  g->depth_upload_group = wgpuDeviceCreateBindGroup(g->device, &descriptor);
+  wgpuTextureViewRelease(view);
+  return g->depth_upload_group != NULL;
+}
+
+static bool create_targets(Guest_Draw *g, WGPUTextureFormat format, uint32_t width,
+                           uint32_t height) {
+  if (!has_shape(&g->color, format, width, height) &&
+      !create_target(g, &g->color, format, WGPUTextureUsage_CopyDst, width, height)) {
+    return false;
+  }
+  if (!g->has_depth || has_shape(&g->depth, DEPTH_FORMAT, width, height)) return true;
+  return create_depth_loader(g) &&
+         create_target(g, &g->depth, DEPTH_FORMAT, WGPUTextureUsage_None, width, height) &&
+         create_depth_upload(g);
+}
+
+/* Guest memory into a texture, as many rows at a time as the window holds:
  * nothing else is in it before the first draw. */
-static void load_target(Guest_Draw *g) {
-  const uint32_t row_bytes = g->texture_width * PIXEL_BYTES;
+static void upload_target(Guest_Draw *g, Target *target, WGPUTexture texture) {
+  const uint32_t row_bytes = target->width * PIXEL_BYTES;
   const uint32_t rows_at_once = WINDOW_BYTES / row_bytes;
   WGPUTexelCopyTextureInfo to = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-  to.texture = g->texture;
+  to.texture = texture;
   WGPUTexelCopyBufferLayout layout = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
   layout.bytesPerRow = row_bytes;
-  for (uint32_t y = 0; y < g->texture_height; y += rows_at_once) {
-    const uint32_t left = g->texture_height - y;
+  for (uint32_t y = 0; y < target->height; y += rows_at_once) {
+    const uint32_t left = target->height - y;
     const uint32_t rows = left < rows_at_once ? left : rows_at_once;
     for (uint32_t row = 0; row < rows; row++) {
-      gpu_surface_read(&g->view, 0, y + row, g->window + (size_t)row * row_bytes, row_bytes);
+      gpu_surface_read(&target->view, 0, y + row, g->window + (size_t)row * row_bytes, row_bytes);
     }
     to.origin.y = y;
-    const WGPUExtent3D size = {
-        .width = g->texture_width, .height = rows, .depthOrArrayLayers = 1};
+    const WGPUExtent3D size = {.width = target->width, .height = rows, .depthOrArrayLayers = 1};
     wgpuQueueWriteTexture(g->queue, &to, g->window, (size_t)rows * row_bytes, &layout, &size);
   }
 }
 
+static WGPURenderPassDepthStencilAttachment depth_attachment(const Guest_Draw *g,
+                                                             WGPULoadOp load) {
+  WGPURenderPassDepthStencilAttachment depth = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
+  depth.view = g->depth.texture_view;
+  depth.depthLoadOp = load;
+  depth.depthStoreOp = WGPUStoreOp_Store;
+  depth.depthClearValue = 0.0f;
+  return depth;
+}
+
+/* A pass of its own in front of the draws': what it draws with does not
+ * depend on their color target. */
+static bool load_depth(Guest_Draw *g) {
+  upload_target(g, &g->depth, g->depth_upload);
+  const WGPURenderPassDepthStencilAttachment depth = depth_attachment(g, WGPULoadOp_Clear);
+  WGPURenderPassDescriptor descriptor = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+  descriptor.depthStencilAttachment = &depth;
+  WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(g->encoder, &descriptor);
+  if (!pass) return false;
+  wgpuRenderPassEncoderSetPipeline(pass, g->depth_loader);
+  wgpuRenderPassEncoderSetBindGroup(pass, 0, g->depth_upload_group, 0, NULL);
+  wgpuRenderPassEncoderDraw(pass, 3, 1, 0, 0);
+  wgpuRenderPassEncoderEnd(pass);
+  wgpuRenderPassEncoderRelease(pass);
+  g->counters.depth_loads++;
+  return true;
+}
+
 static bool begin_pass(Guest_Draw *g) {
   g->encoder = wgpuDeviceCreateCommandEncoder(g->device, NULL);
-  if (!g->encoder) return false;
+  if (!g->encoder || (g->has_depth && !load_depth(g))) return false;
   WGPURenderPassColorAttachment color = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
-  color.view = g->texture_view;
+  color.view = g->color.texture_view;
   color.loadOp = WGPULoadOp_Load;
   color.storeOp = WGPUStoreOp_Store;
+  const WGPURenderPassDepthStencilAttachment depth = depth_attachment(g, WGPULoadOp_Load);
   WGPURenderPassDescriptor descriptor = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
   descriptor.colorAttachmentCount = 1;
   descriptor.colorAttachments = &color;
+  if (g->has_depth) descriptor.depthStencilAttachment = &depth;
   g->pass = wgpuCommandEncoderBeginRenderPass(g->encoder, &descriptor);
   return g->pass != NULL;
 }
 
-static bool open_target(Guest_Draw *g, const Parts *parts, WGPUTextureFormat format) {
-  const Gpu_Command_Draw *record = parts->record;
-  const Gpu_Rect all = {0, 0, record->width * PIXEL_BYTES, record->height};
-  g->target_record = *record;
-  memcpy(g->target_ranges, parts->ranges + record->target.first_range,
-         record->target.range_count * sizeof(Gpu_Range));
-  g->target_record.target.first_range = 0;
-  if (!gpu_surface_open(&g->target_record.target, g->target_ranges, record->target.range_count,
-                        &g->view) ||
-      !gpu_surface_contains(&g->view, &all) || !gpu_surface_rows_are_apart(&g->view, &all)) {
-    return refuse(g, REASON_TARGET, "target outside its memory", record->width);
-  }
-  g->target_first = UINT64_MAX;
-  g->target_end = 0;
-  for (uint32_t i = 0; i < record->target.range_count; i++) {
-    const Gpu_Range *range = &g->target_ranges[i]; /* in guest RAM: it cannot wrap */
-    if (range->guest_pa < g->target_first) g->target_first = range->guest_pa;
-    const uint64_t end = range->guest_pa + range->size;
-    if (end > g->target_end) g->target_end = end;
-  }
-  if (!create_target(g, format, record->width, record->height)) {
+/* Starts a pass on what find_targets found. */
+static bool open_pass(Guest_Draw *g, const Gpu_Command_Draw *record, WGPUTextureFormat format) {
+  if (!create_targets(g, format, record->width, record->height)) {
+    release_targets(g);
     return refuse(g, REASON_DEVICE, "WebGPU gave no texture", record->width);
   }
-  load_target(g);
+  upload_target(g, &g->color, g->color.texture);
   if (!begin_pass(g)) {
     release_pass(g);
     return refuse(g, REASON_DEVICE, "WebGPU gave no pass", 0);
@@ -1279,6 +1548,7 @@ static bool open_target(Guest_Draw *g, const Parts *parts, WGPUTextureFormat for
   g->left = record->width;
   g->top = record->height;
   g->right = g->bottom = 0;
+  g->depth_written = false;
   g->open = true;
   g->counters.loads++;
   return true;
@@ -1377,6 +1647,14 @@ static void encode_draw(Guest_Draw *g, const Parts *parts, const Plan *plan,
     memcpy(g->state.scissor, scissor, sizeof scissor);
     wgpuRenderPassEncoderSetScissorRect(g->pass, scissor[0], scissor[1], scissor[2], scissor[3]);
   }
+  if (!g->state.knows_depth_range ||
+      memcmp(plan->depth_range, g->state.depth_range, sizeof plan->depth_range) != 0) {
+    memcpy(g->state.depth_range, plan->depth_range, sizeof plan->depth_range);
+    g->state.knows_depth_range = true;
+    wgpuRenderPassEncoderSetViewport(g->pass, 0.0f, 0.0f, (float)record->width,
+                                     (float)record->height, plan->depth_range[0],
+                                     plan->depth_range[1]);
+  }
   bind_vertices(g, parts, plan);
   if (plan->index_bytes == 0) {
     wgpuRenderPassEncoderDraw(g->pass, record->count, 1,
@@ -1394,6 +1672,7 @@ static void encode_draw(Guest_Draw *g, const Parts *parts, const Plan *plan,
   if (record->scissor_y < g->top) g->top = record->scissor_y;
   if (right > g->right) g->right = right;
   if (bottom > g->bottom) g->bottom = bottom;
+  g->depth_written |= writes_depth(record);
 }
 
 static Guest_Draw_Result skipped(Guest_Draw *g) {
@@ -1408,7 +1687,7 @@ Guest_Draw_Result guest_draw_add(Guest_Draw *g, const Gpu_Command_Draw *record) 
     (void)refuse(g, REASON_RECORD, "bad record", record->header.size);
     return skipped(g);
   }
-  if (g->open && (!is_open_target(g, &parts) || reads_target(g, &parts))) {
+  if (g->open && (!fits_open_pass(g, &parts) || reads_target(g, &parts))) {
     return GUEST_DRAW_STORE_FIRST;
   }
   Plan plan;
@@ -1416,12 +1695,16 @@ Guest_Draw_Result guest_draw_add(Guest_Draw *g, const Gpu_Command_Draw *record) 
   if (stream_needed(&plan, record->count) > GUEST_DRAW_STREAM_BYTES - g->cursor) {
     return GUEST_DRAW_STORE_FIRST;
   }
-  /* Without a color there is nothing to see: no depth is written either. */
-  if (plan.key.color_mask == 0 || !plan.programs[GPU_DRAW_STAGE_FRAGMENT]->has_color) {
-    return skipped(g);
+  if (!plan.programs[GPU_DRAW_STAGE_FRAGMENT]->has_color) plan.key.color_mask = 0;
+  if (plan.key.color_mask == 0 && !writes_depth(record)) return skipped(g); /* nothing to see */
+  if (!g->open && !find_targets(g, &parts)) return skipped(g);
+  plan.key.has_depth = g->has_depth;
+  if (g->has_depth) {
+    plan.key.depth_compare = (uint8_t)record->depth.compare;
+    plan.key.depth_write = writes_depth(record);
   }
   const Pipeline *pipeline = find_pipeline(g, &plan);
-  if (!pipeline || (!g->open && !open_target(g, &parts, plan.format))) return skipped(g);
+  if (!pipeline || (!g->open && !open_pass(g, record, plan.format))) return skipped(g);
   encode_draw(g, &parts, &plan, pipeline);
   g->counters.draws++;
   return GUEST_DRAW_DONE;
@@ -1441,6 +1724,7 @@ bool guest_draw_blocks(const Guest_Draw *g, const Gpu_Command_Header *record) {
     case GPU_COMMAND_WRITE: fixed = sizeof(Gpu_Command_Write); break;
     case GPU_COMMAND_COPY: fixed = sizeof(Gpu_Command_Copy); break;
     case GPU_COMMAND_CLEAR_COLOR: fixed = sizeof(Gpu_Command_Clear_Color); break;
+    case GPU_COMMAND_CLEAR_DEPTH: fixed = sizeof(Gpu_Command_Clear_Depth); break;
     case GPU_COMMAND_DRAW: /* guest_draw_add decides */
     case GPU_COMMAND_PAD:
     default: return false;
@@ -1455,17 +1739,39 @@ bool guest_draw_blocks(const Guest_Draw *g, const Gpu_Command_Header *record) {
   return touches_target(g, ranges, (uint32_t)count);
 }
 
-static void copy_to_readback(Guest_Draw *g) {
+/* The pixels of a target that are read back. */
+typedef struct Area {
+  uint32_t x, y, width, height;
+} Area;
+
+static Area drawn_area(const Guest_Draw *g) {
+  return (Area){g->left, g->top, g->right - g->left, g->bottom - g->top};
+}
+/* WebGPU copies a depth texture only as a whole. */
+static Area whole_area(const Target *target) {
+  return (Area){0, 0, target->width, target->height};
+}
+
+static void copy_to_readback(Guest_Draw *g, const Target *target, Area area) {
   WGPUTexelCopyTextureInfo from = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-  from.texture = g->texture;
-  from.origin.x = g->left;
-  from.origin.y = g->top;
+  from.texture = target->texture;
+  from.origin.x = area.x;
+  from.origin.y = area.y;
   WGPUTexelCopyBufferInfo to = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
-  to.buffer = g->readback;
-  to.layout.bytesPerRow = readback_row(g->right - g->left);
+  to.buffer = target->readback;
+  to.layout.bytesPerRow = readback_row(area.width);
   const WGPUExtent3D size = {
-      .width = g->right - g->left, .height = g->bottom - g->top, .depthOrArrayLayers = 1};
+      .width = area.width, .height = area.height, .depthOrArrayLayers = 1};
   wgpuCommandEncoderCopyTextureToBuffer(g->encoder, &from, &to, &size);
+}
+
+static void map_readback(Guest_Draw *g, const Target *target, Area area) {
+  const WGPUBufferMapCallbackInfo mapped = {.mode = g->callback_mode,
+                                            .callback = on_mapped,
+                                            .userdata1 = (void *)(uintptr_t)g->id};
+  const size_t bytes = (size_t)readback_row(area.width) * area.height;
+  g->answers_missing++;
+  (void)wgpuBufferMapAsync(target->readback, WGPUMapMode_Read, 0, bytes, mapped);
 }
 
 void guest_draw_store(Guest_Draw *g) {
@@ -1475,7 +1781,8 @@ void guest_draw_store(Guest_Draw *g) {
    * from a pass that was refused must not reach the guest. */
   wgpuDevicePushErrorScope(g->device, WGPUErrorFilter_Validation);
   wgpuRenderPassEncoderEnd(g->pass);
-  copy_to_readback(g);
+  copy_to_readback(g, &g->color, drawn_area(g));
+  if (g->depth_written) copy_to_readback(g, &g->depth, whole_area(&g->depth));
   WGPUCommandBuffer commands = wgpuCommandEncoderFinish(g->encoder, NULL);
   if (commands) {
     wgpuQueueSubmit(g->queue, 1, &commands);
@@ -1484,16 +1791,13 @@ void guest_draw_store(Guest_Draw *g) {
   release_pass(g);
 
   g->store = STORE_WAITS;
-  g->answers_missing = 2;
+  g->answers_missing = 1; /* the error scope's; each buffer adds its own */
   g->store_failed = commands == NULL;
-  void *id = (void *)(uintptr_t)g->id;
   const WGPUPopErrorScopeCallbackInfo scope = {
-      .mode = g->callback_mode, .callback = on_error_scope, .userdata1 = id};
+      .mode = g->callback_mode, .callback = on_error_scope, .userdata1 = (void *)(uintptr_t)g->id};
   (void)wgpuDevicePopErrorScope(g->device, scope);
-  const WGPUBufferMapCallbackInfo mapped = {
-      .mode = g->callback_mode, .callback = on_mapped, .userdata1 = id};
-  const size_t bytes = (size_t)readback_row(g->right - g->left) * (g->bottom - g->top);
-  (void)wgpuBufferMapAsync(g->readback, WGPUMapMode_Read, 0, bytes, mapped);
+  map_readback(g, &g->color, drawn_area(g));
+  if (g->depth_written) map_readback(g, &g->depth, whole_area(&g->depth));
 
   /* The next pass writes the stream anew: the queue keeps the order. */
   g->cursor = g->window_start = 0;
@@ -1503,23 +1807,28 @@ void guest_draw_store(Guest_Draw *g) {
   memset(g->last_vertices, 0, sizeof g->last_vertices);
 }
 
-/* The mapped rows into guest memory, through the window. */
-static bool write_back(Guest_Draw *g) {
-  const uint32_t bytes = (g->right - g->left) * PIXEL_BYTES;
-  const uint32_t row_bytes = readback_row(g->right - g->left);
+/* What was drawn into guest memory, through the window. `area` is what was
+ * read back: that much, or more. */
+static bool write_back(Guest_Draw *g, Target *target, Area area) {
+  const Area drawn = drawn_area(g);
+  const uint32_t row_bytes = readback_row(area.width);
   const uint32_t rows_at_once = WINDOW_BYTES / row_bytes;
-  const uint32_t rows = g->bottom - g->top;
-  for (uint32_t y = 0; y < rows; y += rows_at_once) {
-    const uint32_t count = rows - y < rows_at_once ? rows - y : rows_at_once;
-    if (wgpuBufferReadMappedRange(g->readback, (size_t)y * row_bytes, g->window,
-                                  (size_t)count * row_bytes) != WGPUStatus_Success) {
+  const uint32_t skipped_rows = drawn.y - area.y;
+  const uint32_t skipped_bytes = (drawn.x - area.x) * PIXEL_BYTES;
+  for (uint32_t y = 0; y < drawn.height; y += rows_at_once) {
+    const uint32_t left = drawn.height - y;
+    const uint32_t count = left < rows_at_once ? left : rows_at_once;
+    if (wgpuBufferReadMappedRange(target->readback, (size_t)(skipped_rows + y) * row_bytes,
+                                  g->window, (size_t)count * row_bytes) != WGPUStatus_Success) {
       return false;
     }
     for (uint32_t row = 0; row < count; row++) {
-      gpu_surface_write(&g->view, g->left * PIXEL_BYTES, g->top + y + row,
-                        g->window + (size_t)row * row_bytes, bytes);
+      gpu_surface_write(&target->view, drawn.x * PIXEL_BYTES, drawn.y + y + row,
+                        g->window + (size_t)row * row_bytes + skipped_bytes,
+                        drawn.width * PIXEL_BYTES);
     }
   }
+  wgpuBufferUnmap(target->readback);
   return true;
 }
 
@@ -1527,11 +1836,12 @@ bool guest_draw_poll(Guest_Draw *g) {
   if (g->store == STORE_NONE) return false;
   if (g->answers_missing > 0) return true;
   g->store = STORE_NONE;
-  if (!g->store_failed && write_back(g)) {
+  if (!g->store_failed && write_back(g, &g->color, drawn_area(g)) &&
+      (!g->depth_written || write_back(g, &g->depth, whole_area(&g->depth)))) {
     g->counters.stores++;
-    wgpuBufferUnmap(g->readback);
+    if (g->depth_written) g->counters.depth_stores++;
   } else {
-    release_target(g); /* of a device that is gone, or in a state unknown */
+    release_targets(g); /* of a device that is gone, or in a state unknown */
   }
   return false;
 }

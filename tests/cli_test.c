@@ -24,7 +24,7 @@
 #define GOLDEN "6056b7c29f70ea8661a50700a574faf45bb42d60bb44afe0ec64c90ba681b1e3"
 #define WRONG "0056b7c29f70ea8661a50700a574faf45bb42d60bb44afe0ec64c90ba681b1e3"
 /* gpu_draw_program_pixel's picture, hashed the same way. */
-#define DRAW_GOLDEN "7e595fc1f8b53c77010a7961641ceee83a39c62ac4d058384722bf2b06bc7af8"
+#define DRAW_GOLDEN "250da6e77a382d1662ea0413dd78f65f71c149d126ed4e7455815f0a2ffec96b"
 #define TEST_FRAME_LINE "outcome=test-frame frames=1 hash=" GOLDEN "\n"
 
 static char g_out[TEXT_BYTES];

@@ -25,14 +25,15 @@
 #define FP_STEPS 0x1000u
 #define FP_PARCELS 0x6000u
 #define FP_PATH 0x7400u
-#define FP_IOCTLS 0x7500u
 #define FP_WINDOW 0x7800u
 #define FP_REPLY 0x7C00u
 #define FP_TRANSFER 0x8000u
 #define FP_EXPECTED 0x9000u /* what FP_COMPARE steps compare with */
 #define FP_READ 0xA000u     /* a buffer for the program's own reads */
 #define FP_PIXELS 0xC000u
-#define FP_DATA_BYTES 0xE000u
+#define FP_DEPTH 0xE000u /* gpu_draw_program.h's depth buffer */
+#define FP_IOCTLS 0x10000u
+#define FP_DATA_BYTES 0x11000u
 #define FP_RODATA_BYTES 0xF000u /* padding that puts .data at FP_DATA_GVA */
 
 #define FP_MAX_STEPS 71u
@@ -130,7 +131,7 @@ static inline void fp_get_service(FP_Builder *b, const char *name, FP_Slot save)
 static inline void fp_ioctl(FP_Builder *b, uint32_t file, uint32_t request, const void *arg) {
   const uint32_t size = request >> 16 & 0x3FFFu;
   const uint32_t offset = FP_IOCTLS + 0x40u * b->ioctls++;
-  CHECK(size <= 0x40 && offset + size <= FP_WINDOW);
+  CHECK(size <= 0x40 && offset + size <= FP_DATA_BYTES);
   memcpy(b->data + offset, arg, size);
   const uint32_t words[2] = {file, request};
   const Buffer buffer = {FP_DATA_GVA + offset, size};
@@ -161,7 +162,7 @@ static inline void fp_transact(FP_Builder *b, uint32_t code, Test_Parcel *parcel
 static inline void fp_open_file(FP_Builder *b, const char *path) {
   const uint32_t offset = FP_PATH + 0x20u * b->files++;
   const uint32_t size = (uint32_t)strlen(path);
-  CHECK(size <= 0x20 && offset + size <= FP_IOCTLS);
+  CHECK(size <= 0x20 && offset + size <= FP_WINDOW);
   memcpy(b->data + offset, path, size);
   (void)fp_send(b, FP_NVDRV, FP_DISCARD,
                 &(Message){.command = 0, .plain_in = 1, .in_count = 1,

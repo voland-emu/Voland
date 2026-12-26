@@ -25,6 +25,8 @@
 /* Guest physical addresses. */
 #define TARGET 0x000000u
 #define OTHER_TARGET 0x010000u
+#define DEPTH 0x020000u /* of the same shape */
+#define OTHER_DEPTH 0x030000u
 #define VERTEX_PROGRAM 0x100000u
 #define FRAGMENT_PROGRAM 0x120000u
 #define CONSTANTS 0x140000u
@@ -164,6 +166,30 @@ static void set_target(Draw *draw, uint32_t guest_pa) {
                                       .range_count = 1,
                                       .pitch = SIZE * 4,
                                       .rows = SIZE};
+}
+
+static void set_depth(Draw *draw, uint32_t guest_pa, uint32_t compare, bool write) {
+  draw->record.depth = (Gpu_Draw_Depth){
+      .surface = {.layout = GPU_SURFACE_PITCH,
+                  .first_range = add_range(draw, guest_pa, SIZE * SIZE * 4).first_range,
+                  .range_count = 1,
+                  .pitch = SIZE * 4,
+                  .rows = SIZE},
+      .format = MAXWELL_DEPTH_D32_FLOAT,
+      .compare = compare,
+      .write = write};
+}
+
+static float depth_at(uint32_t guest_pa, uint32_t x, uint32_t y) {
+  float value;
+  memcpy(&value, at(guest_pa) + (y * SIZE + x) * 4u, 4);
+  return value;
+}
+
+static void fill_depth(uint32_t guest_pa, float value) {
+  uint32_t bits;
+  memcpy(&bits, &value, 4);
+  fill(guest_pa, bits);
 }
 
 static void set_indices(Draw *draw, uint32_t size, uint32_t count) {
@@ -537,8 +563,222 @@ static void test_depth_clip(void) {
   CHECK(draw_alone(&draw) && ((pixel(3, 3) & 0xFF) == 191 || (pixel(3, 3) & 0xFF) == 192));
   draw.record.viewport_offset[2] = 0.25f;
   CHECK(!draw_alone(&draw));
+  draw.record.viewport_scale[2] = 0.25f;
+  draw.record.viewport_offset[2] = 0.75f;
+  CHECK(draw_alone(&draw) && ((pixel(3, 3) & 0xFF) == 223 || (pixel(3, 3) & 0xFF) == 224));
   draw.record.depth_clip = GPU_DRAW_CLIP_NONE;
   CHECK(!draw_alone(&draw) && shows_nothing());
+}
+
+/* A rectangle over everything, at one depth. */
+static Draw flat_draw(float z) {
+  put_rectangle(0, 0, 0, 64, 64, 1, 1, 1);
+  for (uint32_t i = 0; i < 6; i++) memcpy(at(VERTICES) + i * sizeof(Vertex) + 8, &z, 4);
+  return vertex_draw(6);
+}
+
+/* Every comparison with a nearer, an equal and a farther depth in memory. */
+static void test_depth_compare(void) {
+  static const float k_depths[3] = {0.25f, 0.5f, 0.75f};
+  static const bool k_passes[9][3] = {
+      [GPU_DRAW_COMPARE_NEVER] = {false, false, false},
+      [GPU_DRAW_COMPARE_LESS] = {false, false, true},
+      [GPU_DRAW_COMPARE_EQUAL] = {false, true, false},
+      [GPU_DRAW_COMPARE_LESS_EQUAL] = {false, true, true},
+      [GPU_DRAW_COMPARE_GREATER] = {true, false, false},
+      [GPU_DRAW_COMPARE_NOT_EQUAL] = {true, false, true},
+      [GPU_DRAW_COMPARE_GREATER_EQUAL] = {true, true, false},
+      [GPU_DRAW_COMPARE_ALWAYS] = {true, true, true},
+  };
+  restart();
+  for (uint32_t i = 0; i < 32; i++) {
+    const uint32_t compare = 1 + i % 8;
+    const bool write = i % 16 >= 8, has_color = i < 16;
+    for (uint32_t p = 0; p < SIZE * SIZE; p++) memcpy(at(DEPTH) + p * 4, &k_depths[p % 3], 4);
+    Draw draw = flat_draw(0.5f);
+    set_depth(&draw, DEPTH, compare, write);
+    if (!has_color) draw.record.color_mask = 0;
+    const uint64_t depth_stores = counters().depth_stores;
+    CHECK(draw_alone(&draw) == (has_color || write));
+    CHECK(counters().depth_stores == depth_stores + (write ? 1u : 0u));
+    for (uint32_t p = 0; p < SIZE * SIZE; p++) {
+      const uint32_t x = p % SIZE, y = p / SIZE;
+      const bool passes = k_passes[compare][p % 3];
+      const float expected = passes && write ? 0.5f : k_depths[p % 3];
+      if (pixel(x, y) != (passes && has_color ? 0xFFFFFFFF : BACKGROUND) ||
+          depth_at(DEPTH, x, y) != expected) {
+        fprintf(stderr, "comparison %u, write %d: pixel %u, %u is %08x, %f\n", compare, write, x, y,
+                pixel(x, y), (double)depth_at(DEPTH, x, y));
+        CHECK(false);
+      }
+    }
+  }
+}
+
+/* What a depth becomes in memory, and what is compared. */
+static void test_depth_range(void) {
+  static const struct {
+    float scale, offset;
+    bool minus_one_to_one;
+    float z, depth;
+  } k_cases[] = {
+      {1, 0, false, 0.25f, 0.25f},       {1, 0, false, 0, 0},
+      {1, 0, false, 1, 1},               {0.5f, 0.25f, false, 0.5f, 0.5f},
+      {0.5f, 0.25f, false, 0.25f, 0.375f}, {-1, 1, false, 0.25f, 0.75f},
+      {-0.5f, 0.75f, false, 0.25f, 0.625f}, {0.5f, 0.5f, true, -0.5f, 0.25f},
+      {0.5f, 0.5f, true, 0.5f, 0.75f},   {-0.5f, 0.5f, true, 0.5f, 0.25f},
+      {0.25f, 0.5f, true, -1, 0.25f},    {0, 0.375f, false, 0.5f, 0.375f},
+      {1.0000001f, 0, false, 0.5f, 0.5f},
+  };
+  restart();
+  for (uint32_t i = 0; i < sizeof k_cases / sizeof k_cases[0]; i++) {
+    Draw draw = flat_draw(k_cases[i].z);
+    draw.record.viewport_scale[2] = k_cases[i].scale;
+    draw.record.viewport_offset[2] = k_cases[i].offset;
+    if (k_cases[i].minus_one_to_one) draw.record.depth_clip = GPU_DRAW_CLIP_MINUS_ONE_TO_ONE;
+    set_depth(&draw, DEPTH, GPU_DRAW_COMPARE_ALWAYS, true);
+    fill_depth(DEPTH, 0.125f);
+    CHECK(draw_alone(&draw) && pixel(9, 9) == 0xFFFFFFFF);
+    const float got = depth_at(DEPTH, 9, 9);
+    if (fabsf(got - k_cases[i].depth) > 1e-6f) fprintf(stderr, "range %u: %f\n", i, (double)got);
+    CHECK(fabsf(got - k_cases[i].depth) <= 1e-6f);
+    /* Nearer and farther than that, by the guest's numbers. */
+    draw.record.depth.compare = GPU_DRAW_COMPARE_LESS;
+    fill_depth(DEPTH, k_cases[i].depth - 0.001f);
+    CHECK(draw_alone(&draw) && shows_nothing());
+    fill_depth(DEPTH, k_cases[i].depth + 0.001f);
+    CHECK(draw_alone(&draw) &&
+          (pixel(9, 9) == 0xFFFFFFFF) == (k_cases[i].depth < 1.0f));
+  }
+}
+
+/* A larger, block-linear depth target in two pieces, with random depths. */
+static void test_depth_memory(void) {
+  enum { PITCH = 512, ROWS = 80, BYTES = PITCH * 96, FIRST = 0x3000 };
+  restart();
+  Draw draw = flat_draw(0.5f);
+  set_depth(&draw, DEPTH, GPU_DRAW_COMPARE_ALWAYS, true);
+  const uint32_t first_range = draw.record.range_count;
+  draw.ranges[first_range] = (Gpu_Range){DEPTH + 0x10000, FIRST};
+  draw.ranges[first_range + 1] = (Gpu_Range){DEPTH, BYTES - FIRST};
+  draw.record.range_count += 2;
+  const Gpu_Surface surface = {.layout = GPU_SURFACE_BLOCK_LINEAR, .first_range = first_range,
+                               .range_count = 2, .pitch = PITCH, .rows = ROWS,
+                               .block_height_log2 = 1};
+  draw.record.depth.surface = surface;
+  draw.record.scissor_x = 13;
+  draw.record.scissor_y = 9;
+  draw.record.scissor_width = 30;
+  draw.record.scissor_height = 21;
+  Gpu_Surface alone = surface;
+  alone.first_range = 0;
+  Gpu_Surface_View view;
+  CHECK(gpu_surface_open(&alone, &draw.ranges[first_range], 2, &view));
+  static float before[ROWS][PITCH / 4], after[ROWS][PITCH / 4];
+  uint64_t state = 1;
+  for (uint32_t y = 0; y < ROWS; y++) {
+    for (uint32_t x = 0; x < PITCH / 4; x++) {
+      const uint32_t bits = (uint32_t)(sa_random(&state) % 0x3F800001u);
+      memcpy(&before[y][x], &bits, 4);
+      /* Outside what is drawn anything can be there, and stays. */
+      if (x >= 43) before[y][x] = 5.0f;
+    }
+    gpu_surface_write(&view, 0, y, (const uint8_t *)before[y], PITCH);
+  }
+  /* A second draw compares with the depths as they were loaded. */
+  Draw equal = draw;
+  equal.record.depth.compare = GPU_DRAW_COMPARE_NEVER;
+  CHECK(add(&equal) && add(&draw));
+  store();
+  for (uint32_t y = 0; y < ROWS; y++) {
+    gpu_surface_read(&view, 0, y, (uint8_t *)after[y], PITCH);
+    for (uint32_t x = 0; x < PITCH / 4; x++) {
+      const bool inside = x >= 13 && x < 43 && y >= 9 && y < 30;
+      CHECK(after[y][x] == (inside ? 0.5f : before[y][x]));
+    }
+  }
+
+  /* Drawn around, a depth goes through the textures: bit for bit, but for
+   * numbers too small to be normal. */
+  for (uint32_t y = 0; y < SIZE; y++) {
+    gpu_surface_write(&view, 0, y, (const uint8_t *)before[y], PITCH);
+  }
+  Draw never = draw;
+  never.record.depth.compare = GPU_DRAW_COMPARE_NEVER;
+  CHECK(add(&never));
+  store();
+  for (uint32_t y = 0; y < SIZE; y++) {
+    gpu_surface_read(&view, 0, y, (uint8_t *)after[y], PITCH);
+    for (uint32_t x = 0; x < PITCH / 4; x++) {
+      const float was = before[y][x];
+      CHECK(after[y][x] == was || (was < 1.17549435e-38f && after[y][x] == 0.0f));
+    }
+  }
+}
+
+/* When draws share a pass, and what a pass costs. */
+static void test_depth_passes(void) {
+  restart();
+  fill_depth(DEPTH, 1.0f);
+  fill_depth(OTHER_DEPTH, 1.0f);
+  Draw tested = flat_draw(0.5f), named = vertex_draw(6), plain = vertex_draw(6);
+  Draw other = vertex_draw(6), unusable = vertex_draw(6);
+  set_depth(&tested, DEPTH, GPU_DRAW_COMPARE_LESS, true);
+  set_depth(&named, DEPTH, GPU_DRAW_COMPARE_NONE, true); /* writes nothing without a test */
+  set_depth(&other, OTHER_DEPTH, GPU_DRAW_COMPARE_LESS, true);
+  set_depth(&unusable, TARGET, GPU_DRAW_COMPARE_NONE, false);
+  /* All in one: it is attached from the first draw on. */
+  CHECK(add(&named) && add(&tested) && add(&plain) && add(&unusable) && add(&tested));
+  Guest_Draw_Counters now = counters();
+  CHECK(now.stores == 0 && now.loads == 1 && now.depth_loads == 1);
+  store();
+  now = counters();
+  CHECK(now.stores == 1 && now.depth_stores == 1 && depth_at(DEPTH, 5, 5) == 0.5f);
+  /* Never written: not stored. */
+  CHECK(add(&named));
+  store();
+  CHECK(counters().depth_loads == 2 && counters().depth_stores == 1 && counters().stores == 2);
+  /* Without one first, the test has to wait. */
+  CHECK(add(&plain) && counters().depth_loads == 2);
+  CHECK(add(&tested) && counters().stores == 3 && counters().depth_loads == 3);
+  /* Another depth target. */
+  CHECK(add(&other) && counters().stores == 4 && counters().depth_loads == 4);
+  store();
+  CHECK(depth_at(OTHER_DEPTH, 5, 5) == 0.5f && counters().depth_stores == 3);
+  /* One that cannot be used is left out where nothing asks for it. */
+  CHECK(add(&unusable));
+  store();
+  CHECK(counters().depth_loads == 4 && counters().depth_stores == 3);
+  /* Reading what the pass has drawn depths over. */
+  CHECK(add(&tested));
+  Draw reads = vertex_draw(6);
+  add_constant(&reads, 1, 6, DEPTH + 0x3FF0, 32);
+  const uint64_t stores = counters().stores;
+  CHECK(add(&reads) && counters().stores == stores + 1);
+  store();
+
+  /* Near and far in either order give the same picture. */
+  for (uint32_t i = 0; i < 2; i++) {
+    fill_depth(DEPTH, 1.0f);
+    fill(TARGET, BACKGROUND);
+    for (uint32_t k = 0; k < 2; k++) {
+      const bool is_near = (i ^ k) != 0;
+      put_rectangle(6 * k, is_near ? 8 : 0, 0, is_near ? 40 : 64, 64, is_near, !is_near, 0);
+      const float z = is_near ? 0.25f : 0.5f;
+      for (uint32_t v = 0; v < 6; v++) {
+        memcpy(at(VERTICES) + (6 * k + v) * sizeof(Vertex) + 8, &z, 4);
+      }
+    }
+    Draw both = vertex_draw(6);
+    set_depth(&both, DEPTH, GPU_DRAW_COMPARE_LESS, true);
+    CHECK(add(&both));
+    both.record.first = 6;
+    both.ranges[both.streams[0].memory.first_range].size = both.streams[0].memory.size = 288;
+    CHECK(add(&both));
+    store();
+    CHECK(pixel(7, 9) == 0xFF00FF00 && pixel(8, 9) == 0xFF0000FF && pixel(39, 9) == 0xFF0000FF &&
+          pixel(40, 9) == 0xFF00FF00);
+  }
 }
 
 static void test_formats_and_mask(void) {
@@ -911,7 +1151,7 @@ static void test_overlaps(void) {
 
 /* More than one window of pixels, which is loaded and stored in strips. */
 static void test_large_target(void) {
-  enum { WIDTH = 1000, HEIGHT = 700, PITCH = 4096, PLACE = 0x1000000 };
+  enum { WIDTH = 1000, HEIGHT = 700, PITCH = 4096, PLACE = 0x1000000, DEPTHS = 0x1400000 };
   restart();
   put_rectangle(0, 0, 0, 64, 64, 1, 0, 0);
   Draw draw = vertex_draw(6);
@@ -933,7 +1173,13 @@ static void test_large_target(void) {
   for (uint32_t i = 0; i < PITCH * HEIGHT / 4; i++) {
     const uint32_t value = i * 0x9E3779B1u;
     memcpy(at(PLACE) + i * 4, &value, 4);
+    const float depth = (float)(value >> 8) / 16777216.0f;
+    memcpy(at(DEPTHS) + i * 4, &depth, 4);
   }
+  set_depth(&draw, DEPTHS, GPU_DRAW_COMPARE_ALWAYS, true);
+  draw.ranges[record->depth.surface.first_range].size = PITCH * HEIGHT;
+  record->depth.surface.pitch = PITCH;
+  record->depth.surface.rows = HEIGHT;
   CHECK(add(&draw));
   store();
   for (uint32_t i = 0; i < PITCH * HEIGHT / 4; i++) {
@@ -942,6 +1188,9 @@ static void test_large_target(void) {
     memcpy(&value, at(PLACE) + i * 4, 4);
     const bool inside = x >= 100 && x < WIDTH - 100 && y >= 5 && y < HEIGHT - 5;
     CHECK(value == (i * 0x9E3779B1u | (inside ? 0xFFu : 0u)));
+    float depth;
+    memcpy(&depth, at(DEPTHS) + i * 4, 4);
+    CHECK(depth == (inside ? 0.5f : (float)(i * 0x9E3779B1u >> 8) / 16777216.0f));
   }
 
   /* As wide as they get. */
@@ -973,6 +1222,26 @@ static void test_skips(void) {
   } while (0)
 #define F32X3 attribute(0, 0, MAXWELL_ATTRIBUTE_SIZE_32_32_32, MAXWELL_ATTRIBUTE_TYPE_FLOAT)
   SKIPS(r->width = 8193);
+  /* Depth: on the draw above, a test that would pass. */
+#define DEPTH_SKIPS(...) SKIPS(set_depth(&draw, DEPTH, GPU_DRAW_COMPARE_ALWAYS, true); __VA_ARGS__)
+  fill_depth(DEPTH, 0.75f);
+  DEPTH_SKIPS(r->depth.format = MAXWELL_DEPTH_D24_S8_UNORM);
+  DEPTH_SKIPS(r->depth.format = 0);
+  DEPTH_SKIPS(r->depth.compare = 9);
+  DEPTH_SKIPS(r->depth.surface.first_range = 5);
+  DEPTH_SKIPS(r->depth.surface.range_count = 0xFFFFFFFF);
+  DEPTH_SKIPS(r->depth.surface.pitch = SIZE * 4 - 4);
+  DEPTH_SKIPS(r->depth.surface.rows = 8; r->depth.surface.layout = GPU_SURFACE_BLOCK_LINEAR);
+  DEPTH_SKIPS(draw.ranges[r->depth.surface.first_range].size -= 4);
+  DEPTH_SKIPS(draw.ranges[r->depth.surface.first_range].guest_pa = TARGET);
+  DEPTH_SKIPS(draw.ranges[r->depth.surface.first_range].guest_pa = TARGET + SIZE * SIZE * 4 - 4);
+  DEPTH_SKIPS(r->depth_clip = GPU_DRAW_CLIP_NONE);
+  DEPTH_SKIPS(r->viewport_scale[2] = 1.5f);
+  DEPTH_SKIPS(r->viewport_offset[2] = -0.25f);
+  DEPTH_SKIPS(r->viewport_scale[2] = NAN);
+  DEPTH_SKIPS(r->depth_clip = GPU_DRAW_CLIP_MINUS_ONE_TO_ONE);
+  for (uint32_t i = 0; i < SIZE * SIZE; i++) CHECK(depth_at(DEPTH, i % SIZE, i / SIZE) == 0.75f);
+#undef DEPTH_SKIPS
   SKIPS(r->height = 8193);
   SKIPS(r->format = MAXWELL_COLOR_R5G6B5);
   SKIPS(r->count = 0);
@@ -1205,6 +1474,7 @@ static void test_noise(void) {
     if (i % 2) set_indices(&draw, 2, 6);
     add_constant(&draw, (uint32_t)sa_random(&state) % 2, (uint32_t)sa_random(&state) % 18, CONSTANTS,
                  0x100);
+    if (i % 3) set_depth(&draw, i % 5 ? DEPTH : OTHER_DEPTH, i % 9, i % 2 != 0);
     const uint32_t changes = (uint32_t)(sa_random(&state) % 4);
     const Gpu_Command_Draw *packed = pack(&draw);
     uint32_t words[1024];
@@ -1263,6 +1533,20 @@ static void push_clear(uint32_t guest_pa, float red) {
   clear->record.format = MAXWELL_COLOR_A8B8G8R8;
   clear->record.channels = 0xF;
   memcpy(&clear->record.value[0], &red, 4);
+  clear->record.width = clear->record.height = SIZE;
+  clear->range = (Gpu_Range){guest_pa, SIZE * SIZE * 4};
+  gpu_ring_commit();
+}
+
+static void push_depth_clear(uint32_t guest_pa, float value) {
+  struct {
+    Gpu_Command_Clear_Depth record;
+    Gpu_Range range;
+  } *clear = reserve(GPU_COMMAND_CLEAR_DEPTH, sizeof *clear);
+  clear->record.target = (Gpu_Surface){.layout = GPU_SURFACE_PITCH, .range_count = 1,
+                                       .pitch = SIZE * 4, .rows = SIZE};
+  clear->record.format = MAXWELL_DEPTH_D32_FLOAT;
+  clear->record.value = value;
   clear->record.width = clear->record.height = SIZE;
   clear->range = (Gpu_Range){guest_pa, SIZE * SIZE * 4};
   gpu_ring_commit();
@@ -1391,6 +1675,25 @@ static void test_order(void) {
   gpu_ring_commit();
   CHECK(drain(renderer) == 1 && pixel(5, 5) == 0xFFFFFFFF && *at(CONSTANTS) == 99);
 
+  /* The same for depths: clear, draw, copy them, clear in front of the next
+   * draw, which is then hidden. */
+  Draw deep = all;
+  set_depth(&deep, DEPTH, GPU_DRAW_COMPARE_LESS, true);
+  fill(TARGET, BACKGROUND);
+  fill_depth(DEPTH, 0.0f);
+  push_depth_clear(DEPTH, 2.0f);
+  push_draw(&deep);
+  push_copy(DEPTH, OTHER_DEPTH);
+  push_depth_clear(DEPTH, 0.25f);
+  push_draw(&deep);
+  push_syncpoint(9);
+  CHECK(drain(renderer) >= 1 && completion_pop(&done) && done.value == 9);
+  CHECK(shows_rectangle(0, 0, 64, 64, 0xFFFFFFFF) && depth_at(OTHER_DEPTH, 63, 63) == 0.5f &&
+        depth_at(DEPTH, 63, 63) == 0.25f);
+  push_draw(&deep); /* another depth buffer's clear does not wait */
+  push_depth_clear(OTHER_DEPTH, 1.0f);
+  CHECK(drain(renderer) == 0 && depth_at(OTHER_DEPTH, 0, 0) == 1.0f);
+
   /* Many: the limit of one call holds for draws too. */
   for (uint32_t i = 0; i < RENDERER_DRAIN_RECORDS + 1; i++) push_draw(&all);
   const uint64_t before = renderer_drained_records(renderer);
@@ -1409,7 +1712,9 @@ static void test_order(void) {
 static void test_lost_device(void) {
   Renderer *renderer = open_renderer();
   put_rectangle(0, 0, 0, 64, 64, 1, 1, 1);
-  const Draw draw = vertex_draw(6);
+  Draw draw = vertex_draw(6);
+  set_depth(&draw, DEPTH, GPU_DRAW_COMPARE_ALWAYS, true);
+  fill_depth(DEPTH, 0.75f);
   fill(TARGET, BACKGROUND);
   g_gpu.errors_expected = true;
   push_draw(&draw);
@@ -1426,6 +1731,7 @@ static void test_lost_device(void) {
   uint32_t count = 0;
   while (completion_pop(&done)) count++;
   CHECK(count == 6 && done.value == 6 && shows_nothing() && *at(OTHER_TARGET) == 0xFF);
+  CHECK(depth_at(DEPTH, 5, 5) == 0.75f);
   renderer_destroy(renderer);
 }
 
@@ -1444,6 +1750,10 @@ int main(void) {
   test_culling();
   test_viewport_and_scissor();
   test_depth_clip();
+  test_depth_compare();
+  test_depth_range();
+  test_depth_memory();
+  test_depth_passes();
   test_formats_and_mask();
   test_indices();
   test_topologies();

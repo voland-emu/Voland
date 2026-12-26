@@ -11,7 +11,7 @@ const DATA_PAGE = 0x1b000;
 const DATA_PAGE_BYTES = 0x1000;
 
 /* What a draw reads or writes, one of which crosses the 2 GiB line. */
-const PLACES = ["below", "target", "vertices", "indices", "constants", "programs", "above"] as const;
+const PLACES = ["below", "target", "depth", "vertices", "indices", "constants", "programs", "above"] as const;
 
 interface Outcome {
   readonly wrong: readonly string[];
@@ -42,7 +42,7 @@ test("draws read and write guest memory on both sides of 2 GiB", async ({ page, 
       const load = async (name, memory) =>
         (await import(new URL("/core/" + name, ${JSON.stringify(location.origin)}).href)).default({ wasmMemory: memory });
       const LINE = 2 ** 31;
-      const WIDTH = 64, HEIGHT = 32, PITCH = WIDTH * 4;
+      const WIDTH = 64, HEIGHT = 32, PITCH = WIDTH * 4, NEAR_ROWS = 12;
       // Offsets in the data page, and sizes.
       const PARTS = { vertices: [0x700, 168], indices: [0x900, 8], constants: [0x600, 0x100] };
       const run = async (data) => {
@@ -72,15 +72,18 @@ test("draws read and write guest memory on both sides of 2 GiB", async ({ page, 
         const pushDraw = (at, isIndexed) => {
           const memories = [[at.target, PITCH * HEIGHT], [isIndexed ? at.vertexProgram : at.tableProgram, 0x200],
             [at.fragmentProgram, 0x200],
-            ...(isIndexed ? [[at.vertices, 168], [at.indices, 8]] : [[at.constants, 0x100]])];
+            ...(isIndexed ? [[at.vertices, 168], [at.indices, 8]] : [[at.constants, 0x100]]),
+            [at.depth, PITCH * HEIGHT]];
           const part = (index) => [index, 1, memories[index][1]];
           const words = [
             6, 0, 0, 0, 1, PITCH, 0, HEIGHT, 0, 0, 0xd5, WIDTH, HEIGHT, 0xf,
             ...[32, -16, 1, 32, 16, 0].map(float),
             isIndexed ? 0 : 50, isIndexed ? 0 : 4, isIndexed ? WIDTH : 12, isIndexed ? HEIGHT : 24,
-            0, isIndexed ? 5 : 4, 0, 0, 0, 0, isIndexed ? 4 : 3, 0, 0, 0, isIndexed ? 2 : 0,
+            1, isIndexed ? 5 : 4, 0, 0, 0, 0, isIndexed ? 4 : 3, 0, 0, 0, isIndexed ? 2 : 0,
             ...(isIndexed ? part(4) : [0, 0, 0]), ...part(1), ...part(2),
             isIndexed ? 0 : 1, isIndexed ? 1 : 0, isIndexed ? 2 : 0, memories.length,
+            // The depth target: linear, D32_FLOAT, less, written.
+            0, memories.length - 1, 1, PITCH, 0, HEIGHT, 0, 0, 0x0a, 2, 1, 0,
             ...memories.flatMap(([address, size]) => [address - guestRam, 0, size, 0]),
             ...(isIndexed
               ? [0, 24, ...part(3), 0, (0x02 << 21 | 7 << 27) >>> 0, 1, (12 << 7 | 0x02 << 21 | 7 << 27) >>> 0]
@@ -107,8 +110,10 @@ test("draws read and write guest memory on both sides of 2 GiB", async ({ page, 
           // Everything 64 KiB apart, on one side; then one thing over the line.
           const base = place === "above" ? LINE + 0x100000 : LINE - 0x100000;
           const at = { target: base, vertices: base + 0x10000, indices: base + 0x20000, constants: base + 0x30000,
-            vertexProgram: base + 0x40000, tableProgram: base + 0x50000, fragmentProgram: base + 0x60000 };
+            vertexProgram: base + 0x40000, tableProgram: base + 0x50000, fragmentProgram: base + 0x60000,
+            depth: base + 0x70000 };
           if (place === "target") at.target = LINE - PITCH * 13 - 80;
+          if (place === "depth") at.depth = LINE - PITCH * 13 - 80;
           if (place === "vertices") at.vertices = LINE - 24 * 4 - 6;
           if (place === "indices") at.indices = LINE - 4;
           if (place === "constants") at.constants = LINE - 0x20;
@@ -124,6 +129,10 @@ test("draws read and write guest memory on both sides of 2 GiB", async ({ page, 
             view.setFloat32(at.constants + 0x3c + 16 * corner, 1, true);
           }
           bytes.fill(0x55, at.target, at.target + PITCH * HEIGHT);
+          // Both shapes are at 0.5: the rows above NEAR_ROWS hide them.
+          for (let i = 0; i < WIDTH * HEIGHT; i += 1) {
+            view.setFloat32(at.depth + i * 4, i < WIDTH * NEAR_ROWS ? 0.25 : 0.75, true);
+          }
           pushDraw(at, true);
           pushDraw(at, false);
           await finish();
@@ -131,10 +140,16 @@ test("draws read and write guest memory on both sides of 2 GiB", async ({ page, 
             for (let x = 0; x < WIDTH; x += 1) {
               const isStrip = x >= 36 && x < 48 && y >= 8 && y < 24;
               const isTable = x >= 50 && x < 62 && y >= 4 && y < 28;
-              const expected = isStrip ? 0xff66ff00 : isTable ? 0xff0000ff : 0x55555555;
+              const isHidden = y < NEAR_ROWS;
+              const isDrawn = (isStrip || isTable) && !isHidden;
+              const expected = !isDrawn ? 0x55555555 : isStrip ? 0xff66ff00 : 0xff0000ff;
               const shown = view.getUint32(at.target + y * PITCH + x * 4, true);
               if (shown !== expected && wrong.length < 10) {
                 wrong.push(place + ": " + x + ", " + y + " is " + shown.toString(16));
+              }
+              const depth = view.getFloat32(at.depth + y * PITCH + x * 4, true);
+              if (depth !== (isDrawn ? 0.5 : isHidden ? 0.25 : 0.75) && wrong.length < 10) {
+                wrong.push(place + ": depth " + x + ", " + y + " is " + depth);
               }
             }
           }
