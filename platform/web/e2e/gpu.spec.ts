@@ -55,6 +55,10 @@ const DRAW_PIXELS: readonly Sample[] = [
   { at: [50, 4], colour: [255, 0, 0] }, { at: [55, 27], colour: [255, 0, 0] },
   { at: [56, 4], colour: [0, 0, 255] }, { at: [61, 27], colour: [0, 0, 255] },
   { at: [49, 4], colour: CLEARED }, { at: [62, 4], colour: CLEARED }, { at: [56, 28], colour: CLEARED },
+  // Two triangles that cross at x = 28.
+  { at: [22, 14], colour: [255, 0, 255] }, { at: [27, 29], colour: [255, 0, 255] },
+  { at: [28, 14], colour: [0, 0, 0] }, { at: [33, 29], colour: [0, 0, 0] },
+  { at: [21, 20], colour: CLEARED }, { at: [34, 20], colour: CLEARED }, { at: [28, 30], colour: CLEARED },
 ];
 
 /* The page enlarges the picture smoothly, which mixes a little of a pixel's

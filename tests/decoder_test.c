@@ -667,7 +667,7 @@ static void build_clears(void) {
   method(S3D, 0x43E, 1u << 8);
   method(S3D, 0x380, 0); /* scissor off */
   method(S3D, 0x674, 0x3C);
-  /* Nothing: no channels, depth, no such target, no format, one not known,
+  /* Nothing: no channels, no depth target, no such target, no format, one not known,
    * an empty rectangle. */
   method(S3D, 0x674, 0);
   method(S3D, 0x674, 3);
@@ -682,8 +682,8 @@ static void build_clears(void) {
   submit(0);
 }
 
-static void check_clear(uint32_t index, uint32_t x, uint32_t y, uint32_t width, uint32_t height,
-                        uint64_t offset) {
+static void check_clear_place(uint32_t index, uint32_t x, uint32_t y, uint32_t width,
+                              uint32_t height, uint64_t offset) {
   const Gpu_Command_Clear_Color *c = record(index, 5);
   if (c->x != x || c->y != y || c->width != width || c->height != height ||
       ranges_of(c, 80)->guest_pa != PA + offset) {
@@ -692,6 +692,11 @@ static void check_clear(uint32_t index, uint32_t x, uint32_t y, uint32_t width, 
   }
   CHECK(c->x == x && c->y == y && c->width == width && c->height == height);
   CHECK(ranges_of(c, 80)->guest_pa == PA + offset && c->target.range_count == 1);
+}
+static void check_clear(uint32_t index, uint32_t x, uint32_t y, uint32_t width, uint32_t height,
+                        uint64_t offset) {
+  check_clear_place(index, x, y, width, height, offset);
+  const Gpu_Command_Clear_Color *c = record(index, 5);
   for (uint32_t i = 0; i < 4; i++) CHECK(c->value[i] == i + 1);
 }
 
@@ -711,6 +716,99 @@ static void test_clears(void) {
   check_clear(5, 30, 5, 5, 2, 0x10000 + 0x1C00);
   check_clear(6, 10, 5, 80, 40, 0x10000);
   CHECK(g_reference.count == 7);
+}
+
+/* The depth target: address, format, memory, layer stride; size, layers. */
+static void depth_target(uint64_t va, uint32_t format, uint32_t width, uint32_t height,
+                         uint32_t layers) {
+  METHODS(S3D, 0x3F8, HI(va), LO(va), format, 1u << 4, 0x8000 / 4);
+  METHODS(S3D, 0x48A, width, height, layers);
+}
+
+static void build_depth_clears(void) {
+  bind_engines();
+  method(S3D, 0x364, 0x3F000000);
+  target(0, VA + 0x10000, 100, 50, 0xD5, 1u << 4, 0x8000, 0);
+  depth_target(VA + 0x20000, 0x0A, 128, 60, 4);
+  METHODS(S3D, 0x3FD, span(0, 0xFFFF), span(0, 0xFFFF));
+  method(S3D, 0x674, 1);              /* no depth target */
+  method(S3D, 0x54E, 1);
+  method(S3D, 0x674, 1);              /* all of it */
+  method(S3D, 0x674, 1 | 2u << 10);   /* layer 2 */
+  method(S3D, 0x674, 0x3F);           /* with stencil, which it has not, and color */
+  method(S3D, 0x674, 2);              /* stencil alone */
+  method(S3D, 0x674, 1 | 9u << 6);    /* the color target's number does not matter */
+  /* The same limits as for color. */
+  METHODS(S3D, 0x3FD, span(10, 80), span(5, 40));
+  METHODS(S3D, 0x380, 1, span(20, 90), span(0, 40));
+  METHODS(S3D, 0x35B, span(0, 70), span(20, 50));
+  METHODS(S3D, 0x300, span(30, 5), span(21, 2));
+  method(S3D, 0x674, 1);
+  method(S3D, 0x43E, 1u << 8);
+  method(S3D, 0x674, 1);
+  method(S3D, 0x43E, 1u << 8 | 1u << 4);
+  method(S3D, 0x674, 1);
+  method(S3D, 0x43E, 1u << 8 | 1u << 4 | 1u << 12);
+  method(S3D, 0x674, 1);
+  method(S3D, 0x3FD, span(200, 50));
+  method(S3D, 0x674, 1);              /* outside */
+  submit(0);
+}
+
+static void check_depth_clear(uint32_t index, uint32_t x, uint32_t y, uint32_t width,
+                              uint32_t height, uint64_t offset) {
+  const Gpu_Command_Clear_Depth *c = record(index, 8);
+  if (c->x != x || c->y != y || c->width != width || c->height != height ||
+      ranges_of(c, 64)->guest_pa != PA + offset) {
+    fprintf(stderr, "depth clear %u: %u,%u %ux%u at 0x%llx\n", index, c->x, c->y, c->width,
+            c->height, (unsigned long long)(ranges_of(c, 64)->guest_pa - PA));
+  }
+  CHECK(c->x == x && c->y == y && c->width == width && c->height == height);
+  CHECK(ranges_of(c, 64)->guest_pa == PA + offset && c->target.range_count == 1);
+  CHECK(c->format == 0x0A && c->value == 0.5f && c->target.layout == 1 && c->target.pitch == 512 &&
+        c->target.block_height_log2 == 1 && c->header.size == 64 + 16);
+}
+
+typedef struct Depth_Clear_Case {
+  uint32_t format, layers, value;
+  bool logged;
+} Depth_Clear_Case;
+static const Depth_Clear_Case k_depth_clears[] = {
+    {0x13, 1, 1, true},  {0x14, 1, 1, true},  {0x15, 1, 1, true}, {0x16, 1, 1, true},
+    {0x19, 1, 1, true},  {0, 1, 1, true},     {0x0A, 1u << 16 | 1, 1, true},
+    /* Stencil alone: only what has one can miss it. */
+    {0x14, 1, 2, true},  {0x16, 1, 2, true},  {0x19, 1, 2, true}, {0x13, 1, 2, false},
+    {0x15, 1, 2, false}, {0x0A, 1, 2, false},
+};
+static const Depth_Clear_Case *g_depth_clear;
+static void build_depth_clear_case(void) {
+  bind_engines();
+  METHODS(S3D, 0x3FD, span(0, 0xFFFF), span(0, 0xFFFF));
+  depth_target(VA + 0x20000, g_depth_clear->format, 128, 60, g_depth_clear->layers);
+  method(S3D, 0x54E, 1);
+  method(S3D, 0x674, g_depth_clear->value);
+  submit(0);
+}
+
+static void test_depth_clears(void) {
+  run(build_depth_clears);
+  check_depth_clear(0, 0, 0, 128, 60, 0x20000);
+  check_depth_clear(1, 0, 0, 128, 60, 0x30000);
+  check_depth_clear(2, 0, 0, 128, 60, 0x20000);
+  check_clear_place(3, 0, 0, 100, 50, 0x10000);
+  check_depth_clear(4, 0, 0, 128, 60, 0x20000);
+  /* 512 bytes across and 16 rows a block: 0x2000 bytes per row of blocks. */
+  check_depth_clear(5, 10, 5, 80, 40, 0x20000);
+  check_depth_clear(6, 20, 5, 70, 35, 0x20000);
+  check_depth_clear(7, 20, 4, 50, 20, 0x20000 + 0x2000);
+  check_depth_clear(8, 30, 5, 5, 2, 0x20000 + 0x2000);
+  CHECK(g_reference.count == 9 && g_decoder.channels[0].logged == 0);
+  for (uint32_t i = 0; i < sizeof k_depth_clears / sizeof k_depth_clears[0]; i++) {
+    g_depth_clear = &k_depth_clears[i];
+    run(build_depth_clear_case);
+    CHECK(g_reference.count == 0);
+    CHECK((g_decoder.channels[0].logged != 0) == g_depth_clear->logged);
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -823,6 +921,7 @@ static uint32_t float_bits(float value) {
 }
 
 #define FRAME 0x10000u /* 64x32 RGBA, blocks of two GOBs: 0x2000 bytes */
+#define DEPTH 0x12000u /* 80x40, blocks of two GOBs: 0x6000 bytes */
 #define VERTICES 0x1000u
 #define INDICES 0x2000u
 #define PROGRAMS 0xE0000u
@@ -856,10 +955,14 @@ static void draw_state(void) {
   METHODS(S3D, 0x7C0, HI(VA), LO(VA + VERTICES + 2399));
   METHODS(S3D, 0x5F2, HI(VA), LO(VA + INDICES), HI(VA), LO(VA + INDICES + 0xFFF), 1, 0);
   method(S3D, 0x35D, 0);
+  depth_target(VA + DEPTH, 0x0A, 80, 40, 1);
+  METHODS(S3D, 0x302, F(0), F(1));
+  method(S3D, 0x4C3, 2);
   /* What the cases below change, apart from these. */
   static const uint32_t k_zero[] = {0x4D8, 0x4BB, 0x671, 0x574, 0x54F, 0x653, 0x556, 0x652,
                                     0x286, 0x591, 0x5A3, 0x44F, 0x59B, 0x54E, 0x4B3, 0x4E0,
-                                    0x800, 0x820, 0x830, 0x840, 0x620, 0x446, 0x50D, 0x214};
+                                    0x800, 0x820, 0x830, 0x840, 0x620, 0x446, 0x50D, 0x214,
+                                    0x4BA, 0x66F, 0x370, 0x371, 0x372};
   for (uint32_t i = 0; i < sizeof k_zero / 4; i++) method(S3D, k_zero[i], 0);
 }
 
@@ -871,15 +974,15 @@ static void draw_arrays(uint32_t begin, uint32_t count) {
 
 static const Gpu_Range *draw_ranges(const Gpu_Command_Draw *d, const Gpu_Memory *m) {
   CHECK(m->first_range + m->range_count <= d->range_count);
-  return ranges_of(d, 192) + m->first_range;
+  return ranges_of(d, 240) + m->first_range;
 }
 static const Gpu_Draw_Constant *draw_constant(const Gpu_Command_Draw *d, uint32_t i) {
   CHECK(i < d->constant_count);
-  return (const Gpu_Draw_Constant *)(ranges_of(d, 192) + d->range_count) + i;
+  return (const Gpu_Draw_Constant *)(ranges_of(d, 240) + d->range_count) + i;
 }
 static const Gpu_Draw_Stream *draw_stream(const Gpu_Command_Draw *d, uint32_t i) {
   CHECK(i < d->stream_count);
-  return (const Gpu_Draw_Stream *)((const Gpu_Draw_Constant *)(ranges_of(d, 192) + d->range_count) +
+  return (const Gpu_Draw_Stream *)((const Gpu_Draw_Constant *)(ranges_of(d, 240) + d->range_count) +
                                    d->constant_count) + i;
 }
 static const Gpu_Draw_Attribute *draw_attribute(const Gpu_Command_Draw *d, uint32_t i) {
@@ -932,7 +1035,7 @@ static void test_draw(void) {
   CHECK(d->target.layout == 1 && d->target.pitch == 256 && d->target.rows == 32 &&
         d->target.block_height_log2 == 1 && d->target.first_range == 0 &&
         d->target.range_count == 1);
-  CHECK(ranges_of(d, 192)->guest_pa == PA + FRAME && ranges_of(d, 192)->size == 0x2000);
+  CHECK(ranges_of(d, 240)->guest_pa == PA + FRAME && ranges_of(d, 240)->size == 0x2000);
   CHECK(d->format == 0xD5 && d->width == 64 && d->height == 32 && d->color_mask == 15);
   CHECK(d->viewport_scale[0] == 32 && d->viewport_scale[1] == -16 && d->viewport_scale[2] == 1);
   CHECK(d->viewport_offset[0] == 32 && d->viewport_offset[1] == 16 && d->viewport_offset[2] == 0);
@@ -966,7 +1069,7 @@ static void test_draw(void) {
   check_memory(d, &draw_constant(d, 2)->memory, 0x5000, 0x100);
   CHECK(draw_constant(d, 3)->memory.range_count == 0 && draw_constant(d, 3)->memory.size == 0);
   check_memory(d, &draw_constant(d, 4)->memory, SIZE - 0x80, 0x80);
-  CHECK(d->header.size == 192 + d->range_count * 16 + 5 * 20 + 20 + 2 * 8);
+  CHECK(d->header.size == 240 + d->range_count * 16 + 5 * 20 + 20 + 2 * 8);
   CHECK(d->range_count == 1 + 2 + 1 + 1 + 2 + 1 + 1);
 
   d = record(1, 6);
@@ -976,17 +1079,19 @@ static void test_draw(void) {
   check_memory(d, &draw_stream(d, 0)->memory, VERTICES, 2400); /* any vertex can be meant */
 }
 
+#define CASE_SETTINGS 6u
 typedef struct Setting {
   uint32_t method, value;
 } Setting;
 
 /* What a register does to the record's field at `offset`. */
 typedef struct Field_Case {
-  Setting set[3];
+  Setting set[CASE_SETTINGS];
   uint32_t begin;
   bool indexed;
   uint32_t offset, expected;
 } Field_Case;
+#define TESTS {0x54E, 1}, {0x4B3, 1}
 #define FIELD(name) (uint32_t) offsetof(Gpu_Command_Draw, name)
 
 static const Field_Case k_fields[] = {
@@ -1044,6 +1149,58 @@ static const Field_Case k_fields[] = {
     {{{0x286, 0x6420}}, 4, false, FIELD(count), 3},
     {{{0x556, 1}}, 4, false, FIELD(count), 3},
     {{{0x36B, 0}, {0x36C, 0}}, 4, false, FIELD(count), 3}, /* never set */
+    /* Depth. A target that is not tested is named too. */
+    {{{0x4C3, 2}}, 4, false, FIELD(depth.format), 0},
+    {{{0x4B3, 1}, {0x4BA, 1}}, 4, false, FIELD(depth.format), 0},
+    {{{0x54E, 1}}, 4, false, FIELD(depth.format), 0x0A},
+    {{{0x54E, 1}, {0x4BA, 1}}, 4, false, FIELD(depth.compare), 0},
+    {{{0x54E, 1}, {0x4BA, 1}}, 4, false, FIELD(depth.write), 0},
+    {{{0x54E, 1}}, 4, false, FIELD(depth.surface.layout), 1},
+    {{{0x54E, 1}}, 4, false, FIELD(depth.surface.pitch), 320},
+    {{{0x54E, 1}}, 4, false, FIELD(depth.surface.rows), 48},
+    {{{0x54E, 1}}, 4, false, FIELD(depth.surface.block_height_log2), 1},
+    {{{0x54E, 1}}, 4, false, FIELD(depth.surface.first_range), 1},
+    {{{0x54E, 1}}, 4, false, FIELD(depth.surface.range_count), 1},
+    {{{0x54E, 1}}, 4, false, FIELD(programs[0].first_range), 2},
+    {{TESTS, {0x4BA, 1}}, 4, false, FIELD(depth.write), 1},
+    {{TESTS}, 4, false, FIELD(depth.write), 0},
+    {{TESTS, {0x4BA, 1}, {0x680, 0}}, 4, false, FIELD(color_mask), 0},
+    {{TESTS, {0x4BA, 1}, {0x680, 0}}, 4, false, FIELD(depth.compare), 2},
+    {{TESTS, {0x4C3, 1}}, 4, false, FIELD(depth.compare), 1},
+    {{TESTS, {0x4C3, 0x200}}, 4, false, FIELD(depth.compare), 1},
+    {{TESTS, {0x4C3, 2}}, 4, false, FIELD(depth.compare), 2},
+    {{TESTS, {0x4C3, 0x201}}, 4, false, FIELD(depth.compare), 2},
+    {{TESTS, {0x4C3, 3}}, 4, false, FIELD(depth.compare), 3},
+    {{TESTS, {0x4C3, 0x202}}, 4, false, FIELD(depth.compare), 3},
+    {{TESTS, {0x4C3, 4}}, 4, false, FIELD(depth.compare), 4},
+    {{TESTS, {0x4C3, 0x203}}, 4, false, FIELD(depth.compare), 4},
+    {{TESTS, {0x4C3, 5}}, 4, false, FIELD(depth.compare), 5},
+    {{TESTS, {0x4C3, 0x204}}, 4, false, FIELD(depth.compare), 5},
+    {{TESTS, {0x4C3, 6}}, 4, false, FIELD(depth.compare), 6},
+    {{TESTS, {0x4C3, 0x205}}, 4, false, FIELD(depth.compare), 6},
+    {{TESTS, {0x4C3, 7}}, 4, false, FIELD(depth.compare), 7},
+    {{TESTS, {0x4C3, 0x206}}, 4, false, FIELD(depth.compare), 7},
+    {{TESTS, {0x4C3, 8}}, 4, false, FIELD(depth.compare), 8},
+    {{TESTS, {0x4C3, 0x207}}, 4, false, FIELD(depth.compare), 8},
+    /* Ranges: a part, reversed, OpenGL's, off by rounding, limits swapped. */
+    {{TESTS, {0x282, 0x3F000000}, {0x285, 0x3E800000}}, 4, false, FIELD(depth.compare), 2},
+    {{TESTS, {0x282, 0xBF800000}, {0x285, 0x3F800000}}, 4, false, FIELD(depth.compare), 2},
+    {{TESTS, {0x35F, 0}, {0x282, 0x3F000000}, {0x285, 0x3F000000}}, 4, false,
+     FIELD(depth.compare), 2},
+    {{TESTS, {0x282, 0x3F800001}, {0x303, 0x3F7FFFFF}}, 4, false, FIELD(depth.compare), 2},
+    {{TESTS, {0x302, 0x3F800000}, {0x303, 0}}, 4, false, FIELD(depth.compare), 2},
+    /* Without a test none of this matters, nor what cannot be named. */
+    {{{0x54E, 1}, {0x4C3, 0}, {0x66F, 1}, {0x372, 1}, {0x64F, 0x101A}, {0x282, 0x40000000}}, 4,
+     false, FIELD(depth.format), 0x0A},
+    {{{0x54E, 1}, {0x3FA, 0x14}}, 4, false, FIELD(depth.format), 0},
+    {{{0x54E, 1}, {0x3FA, 0x14}}, 4, false, FIELD(programs[0].first_range), 1},
+    {{{0x54E, 1}, {0x48A, 63}}, 4, false, FIELD(depth.format), 0},
+    {{{0x54E, 1}, {0x48B, 31}}, 4, false, FIELD(depth.format), 0},
+    {{{0x54E, 1}, {0x48C, 1u << 16 | 1}}, 4, false, FIELD(depth.format), 0},
+    /* Bias of other topologies. */
+    {{TESTS, {0x370, 1}, {0x371, 1}}, 4, false, FIELD(depth.compare), 2},
+    {{TESTS, {0x370, 1}, {0x372, 1}}, 1, false, FIELD(depth.compare), 2},
+    {{TESTS, {0x371, 1}, {0x372, 1}}, 0, false, FIELD(depth.compare), 2},
     /* Eight targets, seven of them off; and the first one elsewhere. */
     {{{0x487, 8 | 076543210u << 4}}, 4, false, FIELD(count), 3},
     {{{0x487, 1 | 1u << 4}, {0x214, 0xCF}, {0x212, 16}}, 4, false, FIELD(format), 0xCF},
@@ -1059,7 +1216,7 @@ static void build_fields(void) {
     draw_state();
     method(S3D, 0x212, 64 * 4);
     method(S3D, 0x586, k_fields[i].begin);
-    for (uint32_t s = 0; s < 3 && k_fields[i].set[s].method; s++) {
+    for (uint32_t s = 0; s < CASE_SETTINGS && k_fields[i].set[s].method; s++) {
       if (k_fields[i].set[s].method == 0x586) continue;
       method(S3D, k_fields[i].set[s].method, k_fields[i].set[s].value);
     }
@@ -1088,7 +1245,7 @@ static void test_draw_fields(void) {
  * because there is nothing to see. */
 typedef struct Skip_Case {
   const char *name;
-  Setting set[3];
+  Setting set[CASE_SETTINGS];
   uint32_t begin;
   bool indexed;
   bool logged;
@@ -1119,7 +1276,30 @@ static const Skip_Case k_skips[] = {
     {"quads", {{0}}, 7, false, true},
     {"patches", {{0}}, 14, true, true},
     {"no transform", {{0x64B, 0}}, 4, false, true},
-    {"depth test", {{0x54E, 1}, {0x4B3, 1}}, 4, false, true},
+    {"depth: 16 bits", {TESTS, {0x3FA, 0x13}}, 4, false, true},
+    {"depth: 24 bits", {TESTS, {0x3FA, 0x16}}, 4, false, true},
+    {"depth: narrow", {TESTS, {0x48A, 63}}, 4, false, true},
+    {"depth: low", {TESTS, {0x48B, 31}}, 4, false, true},
+    {"depth: wide", {TESTS, {0x48A, 0x10000}}, 4, false, true},
+    {"depth: 3D", {TESTS, {0x48C, 1u << 16 | 1}}, 4, false, true},
+    {"depth: not mapped", {TESTS, {0x3F9, LO(VA + SIZE - 0x1000)}}, 4, false, true},
+    {"depth: comparison 0", {TESTS, {0x4C3, 0}}, 4, false, true},
+    {"depth: comparison 9", {TESTS, {0x4C3, 9}}, 4, false, true},
+    {"depth: comparison 0x1FF", {TESTS, {0x4C3, 0x1FF}}, 4, false, true},
+    {"depth: comparison 0x208", {TESTS, {0x4C3, 0x208}}, 4, false, true},
+    {"depth: bounds", {TESTS, {0x66F, 1}}, 4, false, true},
+    {"depth: bias", {TESTS, {0x372, 1}}, 4, false, true},
+    {"depth: bias of lines", {TESTS, {0x371, 1}}, 1, false, true},
+    {"depth: bias of points", {TESTS, {0x370, 1}}, 0, false, true},
+    {"depth: clamping", {TESTS, {0x64F, 0x101A}}, 4, false, true},
+    {"depth: range above 1", {TESTS, {0x282, 0x40000000}}, 4, false, true},
+    {"depth: range below 0", {TESTS, {0x285, 0xBE800000}}, 4, false, true},
+    {"depth: range below 0, OpenGL's", {TESTS, {0x35F, 0}}, 4, false, true},
+    {"depth: range not a number", {TESTS, {0x282, 0x7FC00000}}, 4, false, true},
+    {"depth: near limit", {TESTS, {0x302, 0x3A800000}}, 4, false, true},
+    {"depth: far limit", {TESTS, {0x303, 0x3F000000}}, 4, false, true},
+    {"depth: limit not a number", {TESTS, {0x303, 0x7FC00000}}, 4, false, true},
+    {"depth: no color target", {TESTS, {0x4BA, 1}, {0x487, 0}}, 4, false, true},
     {"stencil test", {{0x54E, 1}, {0x4E0, 1}}, 4, false, true},
     {"first vertex program", {{0x800, 1}}, 4, false, true},
     {"tessellation", {{0x820, 1}}, 4, false, true},
@@ -1152,6 +1332,9 @@ static const Skip_Case k_skips[] = {
      true},
     {"raster off", {{0xDF, 0}, {0x4D8, 1}}, 4, false, false},
     {"no channels", {{0x680, 0}, {0x4D8, 1}}, 4, false, false},
+    {"no channels, depth read", {TESTS, {0x680, 0}}, 4, false, false},
+    {"no channels, depth not tested", {{0x54E, 1}, {0x4BA, 1}, {0x680, 0}}, 4, false, false},
+    {"no channels, no depth", {{0x4B3, 1}, {0x4BA, 1}, {0x680, 0}}, 4, false, false},
     {"all culled", {{0x648, 0x408}}, 4, false, false},
     {"viewport empty", {{0x300, 64}}, 4, false, false},
     {"clip empty", {{0x3FE, 0}}, 4, false, false},
@@ -1165,7 +1348,7 @@ static void build_skip(void) {
   bind_engines();
   other_target();
   draw_state();
-  for (uint32_t s = 0; s < 3 && g_skip->set[s].method; s++) {
+  for (uint32_t s = 0; s < CASE_SETTINGS && g_skip->set[s].method; s++) {
     method(S3D, g_skip->set[s].method, g_skip->set[s].value);
   }
   method(S3D, 0x586, g_skip->begin);
@@ -1188,10 +1371,10 @@ static void test_draw_skips(void) {
     CHECK(!g_decoder.unsettled);
     reasons |= logged;
   }
-  /* One bit for each register that is looked at, nine for all the rest. */
+  /* One bit for each register that is looked at, ten for all the rest. */
   uint32_t reason_count = 0;
   for (; reasons; reasons &= reasons - 1) reason_count++;
-  CHECK(reason_count == 18 + 9);
+  CHECK(reason_count == 18 + 10);
 }
 
 static void build_odd_draws(void) {
@@ -1239,7 +1422,7 @@ static void test_odd_draws(void) {
   d = record(1, 6);
   CHECK(d->target.layout == 0 && d->target.pitch == 512 && d->width == 128 && d->height == 32 &&
         d->format == 0xD6);
-  CHECK(ranges_of(d, 192)->guest_pa == PA + 0x28000 && ranges_of(d, 192)->size == 32 * 512);
+  CHECK(ranges_of(d, 240)->guest_pa == PA + 0x28000 && ranges_of(d, 240)->size == 32 * 512);
   CHECK(d->scissor_width == 64 && d->first == 2 && d->count == 1);
   check_memory(d, &draw_stream(d, 0)->memory, VERTICES, 2 * 24 + 16);
   d = record(2, 6);
@@ -1393,7 +1576,7 @@ static void test_headers(void) {
 static void test_noise(void) {
   uint32_t random = 7;
   uint32_t draws = 0;
-  for (uint32_t pass = 0; pass < 300; pass++) {
+  for (uint32_t pass = 0; pass < 500; pass++) {
     restart();
     bind_engines();
     draw_state();
@@ -1402,13 +1585,14 @@ static void test_noise(void) {
       random = random * 1664525u + 1013904223u;
       static const uint32_t k_starts[] = {0x04, 0x1C, 0x46, 0x60, 0x6C, 0x90, 0xB2, 0xC0, 0x100,
                                           0x1C3, 0x200, 0x360, 0x43E, 0x674, 0x6C0, 0x8E0, 0xE00,
-                                          0x35D, 0x35E, 0x458, 0x5F2, 0x5F8, 0x700, 0x7C0, 0x904};
+                                          0x35D, 0x35E, 0x458, 0x5F2, 0x5F8, 0x700, 0x7C0, 0x904,
+                                          0x3F8, 0x48A, 0x4B3, 0x4C3, 0x54E};
       const uint32_t count = 1 + (random >> 9) % 9;
       word(0x20000000u | count << 16 | ((random >> 13) % 5) << 13 |
-           (k_starts[(random >> 16) % 25] + (random >> 21) % 4));
+           (k_starts[(random >> 16) % 30] + (random >> 21) % 4));
       for (uint32_t w = 0; w < count; w++) {
         random = random * 1664525u + 1013904223u;
-        static const uint32_t k_small[] = {0, 1, 0x12, 0x13, 64, 0xD5, 0xE8, 0x3C, 0x1000};
+        static const uint32_t k_small[] = {0, 1, 0x0A, 0x13, 64, 0xD5, 0xE8, 0x3C, 0x1000};
         word((random >> 5) % 4 == 0   ? random
              : (random >> 5) % 4 == 1 ? LO(VA) + (random >> 8) % SIZE
                                       : k_small[(random >> 8) % 9]);
@@ -1419,7 +1603,11 @@ static void test_noise(void) {
       METHODS(S3D, 0x200, HI(VA), LO(VA + FRAME), 64, 32, 0xD5);
       METHODS(S3D, 0x5F2, HI(VA), LO(VA + INDICES), HI(VA), LO(VA + SIZE), 1);
       draw_arrays(4, 3);
+      METHODS(S3D, 0x3F8, HI(VA), LO(VA + DEPTH), 0x0A, 1u << 4);
+      METHODS(S3D, 0x48A, 64, 32);
+      method(S3D, 0x54E, 1);
       method(S3D, 0x5F8, 3);
+      method(S3D, 0x674, 0x3D);
     }
     submit(0);
     for (uint32_t i = 0; update(1u << 18); i++) {
@@ -1429,12 +1617,14 @@ static void test_noise(void) {
         const Gpu_Surface *last = type == 3   ? &((const Gpu_Command_Write *)h)->destination
                                   : type == 4 ? &((const Gpu_Command_Copy *)h)->destination
                                   : type == 5 ? &((const Gpu_Command_Clear_Color *)h)->target
+                                  : type == 8 ? &((const Gpu_Command_Clear_Depth *)h)->target
                                               : NULL;
         if (last || type == 6) {
           const Gpu_Range *r = ranges_of(h, type == 3   ? 56
                                             : type == 4 ? 96
                                             : type == 5 ? 80
-                                                        : 192);
+                                            : type == 8 ? 64
+                                                        : 240);
           const uint32_t ranges = type == 6 ? ((const Gpu_Command_Draw *)h)->range_count
                                             : last->first_range + last->range_count;
           if (type == 6) draws++;
@@ -1466,6 +1656,7 @@ int main(void) {
   test_constants();
   test_copies();
   test_clears();
+  test_depth_clears();
   test_macros();
   test_endless_macro();
   test_draw();

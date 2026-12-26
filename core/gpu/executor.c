@@ -235,29 +235,24 @@ static bool is_full_mask(const Gpu_Clear_Pixel *pixel) {
   return true;
 }
 
-static bool run_clear(const Gpu_Command_Header *header) {
-  uint64_t bytes = 0;
-  const Gpu_Command_Clear_Color *record = (const void *)header;
-  const Gpu_Range *ranges = payload_of(header, sizeof *record, &bytes);
-  Gpu_Clear_Pixel pixel;
-  if (!ranges || !gpu_clear_pixel(record->format, record->value, record->channels, &pixel)) {
-    return false;
-  }
-  const uint64_t x = (uint64_t)record->x * pixel.size;
-  const uint64_t width = (uint64_t)record->width * pixel.size;
+/* Fills pixels x, y, width, height of the target, whose ranges are given. */
+static bool fill(const Gpu_Surface *target, const Gpu_Range *ranges, uint64_t range_bytes,
+                 const Gpu_Clear_Pixel *pixel, const Gpu_Rect *pixels) {
+  const uint64_t x = (uint64_t)pixels->x_bytes * pixel->size;
+  const uint64_t width = (uint64_t)pixels->width_bytes * pixel->size;
   if (x > UINT32_MAX || width > UINT32_MAX) return false;
-  const Gpu_Rect rect = {(uint32_t)x, record->y, (uint32_t)width, record->height};
+  const Gpu_Rect rect = {(uint32_t)x, pixels->y, (uint32_t)width, pixels->rows};
   Gpu_Surface_View view;
-  if (!gpu_surface_open(&record->target, ranges, (uint32_t)(bytes / sizeof(Gpu_Range)), &view) ||
+  if (!gpu_surface_open(target, ranges, (uint32_t)(range_bytes / sizeof(Gpu_Range)), &view) ||
       !gpu_surface_contains(&view, &rect) || !gpu_surface_rows_are_apart(&view, &rect)) {
     return false;
   }
   uint8_t pattern[CHUNK_BYTES], mask[CHUNK_BYTES], chunk[CHUNK_BYTES];
   for (uint32_t i = 0; i < CHUNK_BYTES; i++) {
-    mask[i] = pixel.mask[i % pixel.size];
-    pattern[i] = pixel.bytes[i % pixel.size] & mask[i];
+    mask[i] = pixel->mask[i % pixel->size];
+    pattern[i] = pixel->bytes[i % pixel->size] & mask[i];
   }
-  const bool full = is_full_mask(&pixel);
+  const bool full = is_full_mask(pixel);
   for (uint32_t row = 0; row < rect.rows; row++) {
     for (uint32_t done = 0; done < rect.width_bytes;) {
       const uint32_t left = rect.width_bytes - done;
@@ -273,6 +268,33 @@ static bool run_clear(const Gpu_Command_Header *header) {
     }
   }
   return true;
+}
+
+static bool run_clear_color(const Gpu_Command_Header *header) {
+  uint64_t bytes = 0;
+  const Gpu_Command_Clear_Color *record = (const void *)header;
+  const Gpu_Range *ranges = payload_of(header, sizeof *record, &bytes);
+  Gpu_Clear_Pixel pixel;
+  if (!ranges || !gpu_clear_pixel(record->format, record->value, record->channels, &pixel)) {
+    return false;
+  }
+  return fill(&record->target, ranges, bytes, &pixel,
+              &(Gpu_Rect){record->x, record->y, record->width, record->height});
+}
+
+static bool run_clear_depth(const Gpu_Command_Header *header) {
+  uint64_t bytes = 0;
+  const Gpu_Command_Clear_Depth *record = (const void *)header;
+  const Gpu_Range *ranges = payload_of(header, sizeof *record, &bytes);
+  if (!ranges || record->format != MAXWELL_DEPTH_D32_FLOAT) return false;
+  uint32_t bits;
+  memcpy(&bits, &record->value, sizeof bits);
+  const float depth = (float)unit_value(bits); /* it was one, so nothing is rounded */
+  Gpu_Clear_Pixel pixel = {.size = sizeof depth};
+  memcpy(pixel.bytes, &depth, sizeof depth);
+  memset(pixel.mask, 0xFF, sizeof depth);
+  return fill(&record->target, ranges, bytes, &pixel,
+              &(Gpu_Rect){record->x, record->y, record->width, record->height});
 }
 
 /* Nothing here draws. A program that does would repeat this without end. */
@@ -302,7 +324,8 @@ uint32_t gpu_executor_run(uint32_t max_records) {
       case GPU_COMMAND_SEMAPHORE: valid = run_semaphore(header); break;
       case GPU_COMMAND_WRITE: valid = run_write(header); break;
       case GPU_COMMAND_COPY: valid = run_copy(header); break;
-      case GPU_COMMAND_CLEAR_COLOR: valid = run_clear(header); break;
+      case GPU_COMMAND_CLEAR_COLOR: valid = run_clear_color(header); break;
+      case GPU_COMMAND_CLEAR_DEPTH: valid = run_clear_depth(header); break;
       case GPU_COMMAND_DRAW: valid = skip_draw(header); break;
       case GPU_COMMAND_BARRIER: valid = true; break; /* nothing is drawn */
       case GPU_COMMAND_PAD: /* gpu_ring_peek skips it */

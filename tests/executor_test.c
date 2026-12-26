@@ -331,6 +331,48 @@ static void test_semaphores_and_order(void) {
 }
 
 /* Records that make no sense: skipped, nothing written, the next one runs. */
+static void push_depth_clear(const Test_Surface *t, uint32_t format, uint32_t value,
+                             const Gpu_Rect *pixels) {
+  Gpu_Command_Clear_Depth *record = gpu_ring_reserve(
+      GPU_COMMAND_CLEAR_DEPTH, (uint32_t)sizeof *record + t->s.range_count * 16u);
+  record->target = t->s;
+  record->format = format;
+  memcpy(&record->value, &value, 4);
+  record->x = pixels->x_bytes;
+  record->y = pixels->y;
+  record->width = pixels->width_bytes;
+  record->height = pixels->rows;
+  memcpy(record + 1, t->ranges, t->s.range_count * 16u);
+  gpu_ring_commit();
+}
+
+static void test_depth_clears(void) {
+  static const struct {
+    uint32_t value, stored;
+  } k_values[] = {
+      {0x3F800000, 0x3F800000}, {0x3EAAAAAB, 0x3EAAAAAB}, {0, 0},
+      {0x80000000, 0},          {0xBF800000, 0},          {0x3F800001, 0x3F800000},
+      {0x7F800000, 0x3F800000}, {0xFF800000, 0},          {0x7FC00000, 0},
+      {0xFFC00000, 0},          {0x3F7FFFFF, 0x3F7FFFFF},
+  };
+  for (uint32_t i = 0; i < 66; i++) {
+    fill_window();
+    const uint32_t v = i % 11;
+    const Gpu_Rect pixels = {random_below(20), random_below(40),
+                             1 + random_below(i < 11 ? 400 : 50), 1 + random_below(40)};
+    const Gpu_Rect rect = {pixels.x_bytes * 4, pixels.y, pixels.width_bytes * 4, pixels.rows};
+    const Test_Surface target = random_surface(0x20000, &rect);
+    for (uint32_t y = 0; y < rect.rows; y++) {
+      for (uint32_t x = 0; x < rect.width_bytes; x++) {
+        g_expected[place(&target, rect.x_bytes + x, rect.y + y)] =
+            (uint8_t)(k_values[v].stored >> x % 4 * 8);
+      }
+    }
+    push_depth_clear(&target, 0x0A, k_values[v].value, &pixels);
+    run_and_compare("depth clear", i);
+  }
+}
+
 static void test_bad_records(void) {
   fill_window();
   const uint64_t ram_size = layout_get()->guest_ram_size;
@@ -387,6 +429,12 @@ static void test_bad_records(void) {
   push_clear(&good, 0xC0, 15, (const uint32_t[4]){0}, &(Gpu_Rect){0, 0, 1, 1});
   push_clear(&good, 0xD5, 15, (const uint32_t[4]){0}, &(Gpu_Rect){0x40000000, 0, 1, 1});
   push_clear(&good, 0xD5, 15, (const uint32_t[4]){0}, &(Gpu_Rect){0, 0, 0x40000001, 1});
+  push_depth_clear(&flat, 0x0A, 0, &(Gpu_Rect){0, 0, 4, 0x7FFFFFFF});
+  push_depth_clear(&good, 0x0A, 0, &(Gpu_Rect){1, 1, 4, 1});
+  push_depth_clear(&good, 0x0A, 0, &(Gpu_Rect){0x40000000, 0, 1, 1});
+  push_depth_clear(&good, 0x0A, 0, &(Gpu_Rect){0, 0, 0, 1});
+  push_depth_clear(&good, 0x13, 0, &(Gpu_Rect){0, 0, 1, 1});
+  push_depth_clear(&good, 0, 0, &(Gpu_Rect){0, 0, 1, 1});
   push_semaphore(ram_size - 3, 1, 0);
   push_semaphore(ram_size - 15, 1, 1);
 
@@ -425,7 +473,7 @@ static void test_bad_records(void) {
       }
     }
   }
-  for (uint32_t type = 1; type <= 7; type++) {
+  for (uint32_t type = 1; type <= 8; type++) {
     CHECK(gpu_ring_reserve((Gpu_Command_Type)type, 8));
     gpu_ring_commit();
   }
@@ -560,6 +608,7 @@ int main(void) {
   test_writes();
   test_clears();
   gpu_ring_reset();
+  test_depth_clears();
   test_bad_records();
   test_syncpoints();
   vmm_destroy(g_vmm);

@@ -1,6 +1,6 @@
 # GPU command stream
 
-**Version 2.** The records the CPU worker sends the GPU side ([DESIGN.md §13](DESIGN.md)). The definitions are in `core/gpu/command_stream.h`; any change there bumps `GPU_COMMAND_STREAM_VERSION` and this document in the same PR.
+**Version 3.** The records the CPU worker sends the GPU side ([DESIGN.md §13](DESIGN.md)). The definitions are in `core/gpu/command_stream.h`; any change there bumps `GPU_COMMAND_STREAM_VERSION` and this document in the same PR.
 
 ## Ring
 
@@ -19,7 +19,7 @@ A consumer that finds another version, or a record size that is 0, unaligned, ab
 ## Rules
 
 - Records are carried out in order. What one wrote to guest memory is visible before the next one's effects.
-- DRAW is the exception: its pixels are in guest memory once a later SYNCPOINT, SEMAPHORE or BARRIER is carried out, or a record that touches the same target.
+- DRAW is the exception: its pixels and depths are in guest memory once a later SYNCPOINT, SEMAPHORE or BARRIER is carried out, or a record that touches the same color or depth target.
 - Guest memory is named by guest physical ranges (`guest_pa`, `size`, both u64). The consumer checks each against guest RAM.
 - The consumer of this ring is the only producer of the completion ring. It is the renderer (in the GPU worker on web, in `voland-cli --renderer webgpu` on native), or the core where none runs (DESIGN.md §13). It changes only with the ring empty and no program loaded.
 
@@ -35,18 +35,26 @@ Each starts with `type` and `size` (u32 each; `size` includes the header and is 
 | 3 | WRITE | 56 | ranges, then the data, rows packed |
 | 4 | COPY | 96 | the source's ranges, then the destination's |
 | 5 | CLEAR_COLOR | 80 | ranges |
-| 6 | DRAW | 192 | ranges, constant buffers (20 bytes each), vertex streams (20), attributes (8) |
+| 6 | DRAW | 240 | ranges, constant buffers (20 bytes each), vertex streams (20), attributes (8) |
 | 7 | BARRIER | 8 | |
+| 8 | CLEAR_DEPTH | 64 | ranges |
 
 A surface is rows of bytes, in pitch or block-linear layout, over the concatenation of its ranges. A record has at most 4096 ranges per surface and 4096 bytes of data; a longer upload is split. A DRAW has at most 8192 ranges for everything it names.
 
+## CLEAR_DEPTH
+
+One layer of the depth target, inside a rectangle. `format` is the 3D engine's depth format number; only D32_FLOAT is recorded. `value` is what the register holds: the consumer clamps it to [0, 1] and takes a NaN as 0.
+
 ## DRAW
 
-One instance, one color target, and all the state it needs: nothing carries over from an earlier record. The CPU side records a draw only if the record can say all that matters; anything else is skipped there and logged.
+One instance, one color target, at most one depth target, and all the state it needs: nothing carries over from an earlier record. The CPU side records a draw only if the record can say all that matters; anything else is skipped there and logged.
 
 - **Memory** is `first_range`, `range_count`, `size`. With no ranges it reads as 0.
 - **Numbers from the hardware:** `format`, `topology` and each attribute's `value` are the 3D engine's register values.
 - **Scissor:** already cut to the target, the surface clip and the viewport clip. Never empty.
+- **Depth:** `format` 0 means no depth target. Otherwise it is at least as wide and high as the color target. `compare` 0 means no test, and `write` is then 0. A target that the draw does not test is named too, so that it can share a pass with draws that do; a consumer that cannot use such a target draws without it.
+- **Depth range:** a tested draw clips in depth, and its viewport keeps depths in [0, 1], apart from rounding. The range may be reversed.
+- **`color_mask`** is 0 only if the draw writes depth.
 - **Indices:** only those drawn. `first` is then 0.
 - **Vertex streams** start at vertex 0. Without indices they end with the last vertex drawn, with indices where the program's buffer ends.
 - **Programs** are windows of up to 64 KiB that start with the shader's header. The consumer reads them and knows them again by their bytes.
@@ -55,5 +63,6 @@ One instance, one color target, and all the state it needs: nothing carries over
 
 ## Versions
 
+- **3** (v3.77): CLEAR_DEPTH, and the depth target and test in DRAW.
 - **2** (v3.74): DRAW and BARRIER.
 - **1** (v3.69): the first.

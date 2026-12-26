@@ -4,7 +4,7 @@ A Nintendo Switch emulator targeting the web as a primary platform, with native 
 
 Play Switch games in your browser. No installation. No setup beyond providing your own keys and games.
 
-> **Status:** Early development: **Phase 4 (First Boot)** of [DESIGN.md §25](docs/DESIGN.md#25-development-phases); Phases 0 to 3 are complete. Small programs run on the web page and in `voland-cli`: they start the services homebrew expects, read a gamepad, show frames they paint themselves, and draw simple triangles with the GPU. Shaders with textures or branches, blending, depth and sound do not work yet, commercial games are not expected to boot, and everything runs slower than real time. Next are the rest of Phase 4 (audio, video stubs) and more of the GPU; the web JIT ([WASM_JIT.md](docs/WASM_JIT.md)) comes in Phase 5.
+> **Status:** Early development: **Phase 4 (First Boot)** of [DESIGN.md §25](docs/DESIGN.md#25-development-phases); Phases 0 to 3 are complete. Small programs run on the web page and in `voland-cli`: they start the services homebrew expects, read a gamepad, show frames they paint themselves, and draw simple 3D scenes with the GPU. Shaders with textures or branches, blending and sound do not work yet, commercial games are not expected to boot, and only small programs reach full speed. Next are the rest of Phase 4 (audio, video stubs) and more of the GPU; the web JIT ([WASM_JIT.md](docs/WASM_JIT.md)) comes in Phase 5.
 
 ---
 

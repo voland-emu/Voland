@@ -4,7 +4,7 @@
  * The command ring's consumer: on the CPU worker, or inside the renderer
  * (renderer.h) in the GPU worker, never both. It is what makes the
  * GPU's memory work real everywhere at once: fences, semaphores, uploads,
- * copies and color clears, with no graphics API, in the noop, headless and
+ * copies and clears, with no graphics API, in the noop, headless and
  * web builds alike. A frame that was only cleared or copied then reaches the
  * screen through vi:'s existing copy.
  *

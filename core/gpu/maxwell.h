@@ -143,13 +143,36 @@
 #define MAXWELL_3D_TARGET_LAYER_STRIDE 0x207u /* bytes / 4 */
 #define MAXWELL_3D_TARGET_BASE_LAYER 0x208u
 
+/* 3D: the depth target. Never pitch-linear in deko3d. */
+#define MAXWELL_3D_DEPTH_ADDRESS_HIGH 0x3F8u
+#define MAXWELL_3D_DEPTH_ADDRESS_LOW 0x3F9u
+#define MAXWELL_3D_DEPTH_FORMAT 0x3FAu /* MAXWELL_DEPTH_* */
+#define MAXWELL_3D_DEPTH_MEMORY 0x3FBu /* block size, as a color target's */
+#define MAXWELL_3D_DEPTH_LAYER_STRIDE 0x3FCu /* bytes / 4 */
+#define MAXWELL_3D_DEPTH_WIDTH 0x48Au /* pixels */
+#define MAXWELL_3D_DEPTH_HEIGHT 0x48Bu
+#define MAXWELL_3D_DEPTH_LAYERS 0x48Cu /* count [0:16), then: */
+#define MAXWELL_3D_DEPTH_LAYERS_3D (1u << 16)
+#define MAXWELL_3D_DEPTH_TARGET_SELECT 0x54Eu /* 1: there is one */
+
+/* Depth formats. Only D32_FLOAT is implemented. */
+#define MAXWELL_DEPTH_D32_FLOAT 0x0Au
+#define MAXWELL_DEPTH_D16_UNORM 0x13u
+#define MAXWELL_DEPTH_S8_D24_UNORM 0x14u
+#define MAXWELL_DEPTH_D24_X8_UNORM 0x15u
+#define MAXWELL_DEPTH_D24_S8_UNORM 0x16u
+#define MAXWELL_DEPTH_D32_FLOAT_S8 0x19u
+
 /* 3D: clears. A clear is limited to the surface clip, and to scissor 0 and
  * the clear rectangle if CLEAR_CONTROL says so. */
 #define MAXWELL_3D_VIEWPORT_CLIP_HORIZONTAL 0x300u /* first [0:16), size [16:32) */
 #define MAXWELL_3D_VIEWPORT_CLIP_VERTICAL 0x301u
+#define MAXWELL_3D_VIEWPORT_DEPTH_NEAR 0x302u /* floats: depth is clamped to these */
+#define MAXWELL_3D_VIEWPORT_DEPTH_FAR 0x303u
 #define MAXWELL_3D_CLEAR_RECT_HORIZONTAL 0x35Bu /* min [0:16), max [16:32) */
 #define MAXWELL_3D_CLEAR_RECT_VERTICAL 0x35Cu
 #define MAXWELL_3D_CLEAR_COLOR 0x360u /* 4: red to alpha */
+#define MAXWELL_3D_CLEAR_DEPTH_VALUE 0x364u /* float */
 #define MAXWELL_3D_SCISSOR_ENABLE 0x380u
 #define MAXWELL_3D_SCISSOR_HORIZONTAL 0x381u /* min, max */
 #define MAXWELL_3D_SCISSOR_VERTICAL 0x382u
@@ -303,9 +326,21 @@
 #define MAXWELL_3D_COLOR_WRITE_SHIFT 4u /* from one to the next */
 #define MAXWELL_3D_COLOR_WRITE_CHANNELS 4u
 
-/* 3D: what a draw is skipped for while it is on. */
-#define MAXWELL_3D_DEPTH_TARGET_SELECT 0x54Eu
+/* 3D: the depth test. Off, nothing is written either. */
 #define MAXWELL_3D_DEPTH_TEST 0x4B3u
+#define MAXWELL_3D_DEPTH_WRITE 0x4BAu
+/* 1 never, 2 less, 3 equal, 4 less or equal, 5 greater, 6 not equal, 7
+ * greater or equal, 8 always; or GL's numbers, in the same order. */
+#define MAXWELL_3D_DEPTH_COMPARE 0x4C3u
+#define MAXWELL_3D_DEPTH_COMPARE_GL 0x200u /* never */
+
+/* 3D: what a draw that tests depth is skipped for while it is on. */
+#define MAXWELL_3D_DEPTH_BOUNDS 0x66Fu
+#define MAXWELL_3D_DEPTH_BIAS_POINTS 0x370u
+#define MAXWELL_3D_DEPTH_BIAS_LINES 0x371u
+#define MAXWELL_3D_DEPTH_BIAS_TRIANGLES 0x372u
+
+/* 3D: what a draw is skipped for while it is on. */
 #define MAXWELL_3D_STENCIL_TEST 0x4E0u
 #define MAXWELL_3D_ALPHA_TEST 0x4BBu
 #define MAXWELL_3D_BLEND 0x4D8u /* one register per target */

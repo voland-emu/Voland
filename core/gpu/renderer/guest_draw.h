@@ -11,13 +11,24 @@
  *                     CPU can map
  *   guest_draw_poll   once it is mapped, writes the pixels back
  *
+ * A pass can have a depth target too, which goes the same way and counts as
+ * part of "the target" below. It is attached if the draw that starts the
+ * pass names one, and stays for later draws that name none. A draw that
+ * tests depth in a pass without it, or on another one, waits for a store and
+ * starts its own. Depths are written back only if a draw could write them.
+ *
+ * WebGPU copies a 32-bit float depth texture out but not in. So loading
+ * draws one triangle over the whole target that takes each pixel's depth
+ * from an ordinary float texture. That clamps what guest memory holds to
+ * [0, 1], for the pixels the pass draws around.
+ *
  * The renderer stores before it carries out a record that the drawn pixels
  * have to be in memory for: a fence, a semaphore, a barrier, a draw to
  * another target, and any write, copy or clear that touches the target. A
  * draw's inputs are copied when it is added, so a program can go on changing
  * constants between draws without that.
  *
- * Costs: one load and one store of the target per frame, for a program that
+ * Costs: one load and one store of each target per frame, for a program that
  * draws it in one go. Presenting without the way through guest memory, and
  * keeping several targets, come later.
  *
@@ -49,6 +60,7 @@ typedef struct Guest_Draw Guest_Draw;
 
 typedef struct Guest_Draw_Counters {
   uint64_t draws, skipped, loads, stores;
+  uint64_t depth_loads, depth_stores; /* of those, with a depth target */
   uint32_t shaders, pipelines; /* compiled */
 } Guest_Draw_Counters;
 
