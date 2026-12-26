@@ -9,6 +9,7 @@
 import { For, Show, createSignal, onCleanup, onMount } from "solid-js";
 import type { LoadErrorView, LoadResult } from "../load-error";
 import { RESULT_OK, describeLoadError } from "../load-error";
+import { KEYBOARD_HELP } from "../input";
 import type { LogEntry } from "../log";
 import { getLogHistory, getStatus, subscribeLogs, subscribeStatus } from "../log";
 
@@ -72,6 +73,15 @@ function App(props: AppProps) {
             Select a decrypted NCA
             <input type="file" data-testid="load-input" onChange={(e) => void onFile(e)} />
           </label>
+          <details class="voland-controls">
+            <summary>Controls</summary>
+            <p>Press any button on a gamepad to connect it. The keyboard is player 1:</p>
+            <dl>
+              <For each={KEYBOARD_HELP}>
+                {(row) => <><dt>{row.control}</dt><dd>{row.keys}</dd></>}
+              </For>
+            </dl>
+          </details>
           <Show when={loaded()}>{(name) => <p class="voland-loaded">Loaded {name()}.</p>}</Show>
           <Show when={loadError()}>
             {(err) => (
