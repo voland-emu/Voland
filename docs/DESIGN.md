@@ -1892,7 +1892,7 @@ Three gates before renderer C is written (Phase 3 spike; clean fallback = the TS
 - **What WebGPU sees differently:** minimum and maximum take factors of one there, and ignore them here. A target without alpha (the X8 formats) has alpha 1 for the guest, so factors that read it become one or zero. The constant is cut to [0, 1], as the guest's targets have no other values.
 - **One register starts as 1:** "blend alpha on its own", per target. deko3d sets a target's alpha functions but never this register. *That it starts as 1 is a conclusion from this, not something documented.*
 - **Skipped, and logged once per reason:** a second source color, "advanced" equations, and a color function that takes both the constant's color and its alpha, since WebGPU has one constant for both.
-- **Accuracy:** the test compares every pair of factors with a simple reference, on random pixels, and allows one step of 255. The last bit can differ from the Tegra X1's.
+- **Accuracy:** the test compares every pair of factors with a simple reference, on random pixels. An Apple GPU stays within one step of 255; the test allows three, because software adapters round every product to 8 bits. The last bits can differ from the Tegra X1's.
 
 WebGPU-in-worker (transferred OffscreenCanvas, `getContext("webgpu")`, adapter/device, render pass inside a DedicatedWorker) is verified working on current Chromium, Firefox, and Safari 26; the Playwright matrix is meant to assert it per engine as a regression guard (since v3.56 `e2e/framebuffer.spec.ts` draws a frame wherever the engine offers an adapter, which in CI is Chromium with its software adapter; §16 browser table), since worker-context capabilities have shifted across Safari point releases before.
 
