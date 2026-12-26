@@ -49,7 +49,7 @@ static bool pop(uint32_t bytes, uint32_t value) {
 }
 
 static void test_format(void) {
-  CHECK(GPU_COMMAND_STREAM_VERSION == 1);
+  CHECK(GPU_COMMAND_STREAM_VERSION == 2);
   CHECK(offsetof(Gpu_Command_Syncpoint, value) == 12);
   CHECK(offsetof(Gpu_Command_Semaphore, timestamp) == 16);
   CHECK(offsetof(Gpu_Command_Semaphore, with_timestamp) == 28);
@@ -58,12 +58,20 @@ static void test_format(void) {
         offsetof(Gpu_Command_Copy, destination_rect) == 80);
   CHECK(offsetof(Gpu_Command_Clear_Color, format) == 40 &&
         offsetof(Gpu_Command_Clear_Color, height) == 76);
+  CHECK(offsetof(Gpu_Command_Draw, format) == 40 && offsetof(Gpu_Command_Draw, color_mask) == 52 &&
+        offsetof(Gpu_Command_Draw, viewport_scale) == 56 &&
+        offsetof(Gpu_Command_Draw, scissor_x) == 80 && offsetof(Gpu_Command_Draw, topology) == 100 &&
+        offsetof(Gpu_Command_Draw, first) == 116 && offsetof(Gpu_Command_Draw, indices) == 140 &&
+        offsetof(Gpu_Command_Draw, programs) == 152 &&
+        offsetof(Gpu_Command_Draw, constant_count) == 176 && sizeof(Gpu_Command_Draw) == 192);
+  CHECK(offsetof(Gpu_Memory, size) == 8 && offsetof(Gpu_Draw_Constant, memory) == 8 &&
+        offsetof(Gpu_Draw_Stream, memory) == 8 && offsetof(Gpu_Draw_Attribute, value) == 4);
   CHECK(offsetof(Gpu_Surface, pitch) == 12 && offsetof(Gpu_Surface, block_height_log2) == 24);
 }
 
 static void test_layout_and_order(void) {
   gpu_ring_reset();
-  CHECK(*word_at(0) == 0 && *word_at(4) == 0 && *word_at(8) == 1 && !gpu_ring_peek());
+  CHECK(*word_at(0) == 0 && *word_at(4) == 0 && *word_at(8) == 2 && !gpu_ring_peek());
   gpu_ring_consume(); /* nothing there */
   CHECK(*word_at(4) == 0);
 
@@ -138,7 +146,7 @@ static void test_full(uint32_t start) {
 static void expect_stopped(void) {
   CHECK(!gpu_ring_peek());
   *word_at(0) = *word_at(4); /* even once the ring looks fine again */
-  *word_at(8) = 1;
+  *word_at(8) = 2;
   CHECK(push(16, 1) && !gpu_ring_peek());
   gpu_ring_reset();
   CHECK(push(16, 1) && pop(16, 1));
@@ -147,7 +155,7 @@ static void expect_stopped(void) {
 static void test_distrust(void) {
   gpu_ring_reset();
   CHECK(push(16, 1));
-  *word_at(8) = 2; /* another version */
+  *word_at(8) = 9; /* another version */
   expect_stopped();
   static const uint32_t k_sizes[] = {0, 4, 12, 17, 24, 0x40008, 0xFFFFFFF8u};
   for (uint32_t i = 0; i < sizeof k_sizes / sizeof k_sizes[0]; i++) {

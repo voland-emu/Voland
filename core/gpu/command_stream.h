@@ -15,7 +15,9 @@
  *
  * Records are carried out in order, and a record's effects on guest memory
  * are visible before the next record's. So a semaphore or syncpoint record
- * needs no "wait for idle": being behind the work is enough.
+ * needs no "wait for idle": being behind the work is enough. DRAW is the
+ * exception: its pixels are in guest memory once a later SYNCPOINT, SEMAPHORE
+ * or BARRIER is carried out, or a record that touches the same target.
  *
  * Records name guest memory by guest physical range, never by pointer or
  * GPU address, and hold no host state. A consumer checks every range and
@@ -34,7 +36,7 @@
 #include "common/layout.h"
 #include "gpu/memory/gmmu.h"
 
-#define GPU_COMMAND_STREAM_VERSION 1u
+#define GPU_COMMAND_STREAM_VERSION 2u
 
 /* Region offsets, in bytes from Memory_Layout.gpu_ring_base. */
 #define GPU_RING_WRITE_INDEX_OFFSET 0u /* u32; the producer's */
@@ -56,6 +58,8 @@ typedef enum Gpu_Command_Type {
   GPU_COMMAND_WRITE = 3,
   GPU_COMMAND_COPY = 4,
   GPU_COMMAND_CLEAR_COLOR = 5,
+  GPU_COMMAND_DRAW = 6,
+  GPU_COMMAND_BARRIER = 7, /* only a header: what was drawn is in guest memory */
 } Gpu_Command_Type;
 
 typedef struct Gpu_Command_Header {
@@ -144,10 +148,90 @@ typedef struct Gpu_Command_Clear_Color {
   uint32_t x, y, width, height; /* pixels; inside the target */
 } Gpu_Command_Clear_Color;
 
+/* Some of the ranges behind a draw: `size` bytes, from the first one on. */
+typedef struct Gpu_Memory {
+  uint32_t first_range;
+  uint32_t range_count; /* 0: nothing is there, and it reads as 0 */
+  uint32_t size;
+} Gpu_Memory;
+
+typedef enum Gpu_Draw_Stage {
+  GPU_DRAW_STAGE_VERTEX = 0,
+  GPU_DRAW_STAGE_FRAGMENT = 1,
+  GPU_DRAW_STAGE_COUNT = 2,
+} Gpu_Draw_Stage;
+
+/* A constant buffer as it is when the record is carried out. */
+typedef struct Gpu_Draw_Constant {
+  uint32_t stage; /* Gpu_Draw_Stage */
+  uint32_t slot;
+  Gpu_Memory memory;
+} Gpu_Draw_Constant;
+
+typedef struct Gpu_Draw_Stream {
+  uint32_t index;
+  uint32_t stride; /* bytes */
+  Gpu_Memory memory; /* from vertex 0 to the end the program gave, or the last one drawn */
+} Gpu_Draw_Stream;
+
+typedef struct Gpu_Draw_Attribute {
+  uint32_t index;
+  uint32_t value; /* the 3D engine's register: stream, offset, format */
+} Gpu_Draw_Attribute;
+
+typedef enum Gpu_Draw_Cull {
+  GPU_DRAW_CULL_NONE = 0,
+  GPU_DRAW_CULL_FRONT = 1,
+  GPU_DRAW_CULL_BACK = 2,
+} Gpu_Draw_Cull;
+
+typedef enum Gpu_Draw_Clip {
+  GPU_DRAW_CLIP_NONE = 0,
+  GPU_DRAW_CLIP_ZERO_TO_ONE = 1,       /* z in [0, w] */
+  GPU_DRAW_CLIP_MINUS_ONE_TO_ONE = 2, /* z in [-w, w] */
+} Gpu_Draw_Clip;
+
+/* One draw of one instance to one color target, with all the state it needs:
+ * nothing carries over from an earlier record. Then:
+ *   Gpu_Range[range_count]
+ *   Gpu_Draw_Constant[constant_count]
+ *   Gpu_Draw_Stream[stream_count]
+ *   Gpu_Draw_Attribute[attribute_count]
+ * The target and every Gpu_Memory count their ranges from the first of
+ * those. Shaders are read from guest memory too: the consumer knows by their
+ * bytes whether it has compiled them before. */
+typedef struct Gpu_Command_Draw {
+  Gpu_Command_Header header;
+  Gpu_Surface target;
+  uint32_t format; /* the 3D engine's color target format number */
+  uint32_t width, height;       /* pixels */
+  uint32_t color_mask;          /* GPU_CLEAR_* */
+  float viewport_scale[3];      /* clip space to pixels, as the registers have it */
+  float viewport_offset[3];
+  uint32_t scissor_x, scissor_y; /* pixels; inside the target, not empty */
+  uint32_t scissor_width, scissor_height;
+  uint32_t depth_clip; /* Gpu_Draw_Clip */
+  uint32_t topology;   /* the 3D engine's BEGIN number */
+  uint32_t cull;       /* Gpu_Draw_Cull */
+  uint32_t front_is_clockwise; /* 0 or 1, as seen on the screen */
+  uint32_t flat_takes_last;    /* 1: a flat input is the last vertex's, 0: the first's */
+  uint32_t first, count; /* vertices; or `first` is 0, and the number of indices */
+  uint32_t instance;     /* what the vertex shader reads as its number */
+  int32_t vertex_offset; /* added to every index */
+  int32_t vertex_number_offset; /* what the shader reads as the vertex's number, minus the
+                                 * number of the vertex it is given; 0 but for odd programs */
+  uint32_t index_bytes;  /* 0 not indexed, or 1, 2, 4 */
+  Gpu_Memory indices;    /* only those drawn */
+  Gpu_Memory programs[GPU_DRAW_STAGE_COUNT]; /* a window that holds each */
+  uint32_t constant_count, stream_count, attribute_count, range_count;
+} Gpu_Command_Draw;
+
 _Static_assert(sizeof(Gpu_Command_Header) == 8 && sizeof(Gpu_Command_Syncpoint) == 16 &&
                    sizeof(Gpu_Command_Semaphore) == 32 && sizeof(Gpu_Surface) == 32 &&
                    sizeof(Gpu_Command_Write) == 56 && sizeof(Gpu_Command_Copy) == 96 &&
-                   sizeof(Gpu_Command_Clear_Color) == 80 && sizeof(Gpu_Range) == 16,
+                   sizeof(Gpu_Command_Clear_Color) == 80 && sizeof(Gpu_Command_Draw) == 192 &&
+                   sizeof(Gpu_Draw_Constant) == 20 && sizeof(Gpu_Draw_Stream) == 20 &&
+                   sizeof(Gpu_Draw_Attribute) == 8 && sizeof(Gpu_Range) == 16,
                "record layouts are shared with the GPU worker's module");
 _Static_assert((GPU_RING_CAPACITY_BYTES & (GPU_RING_CAPACITY_BYTES - 1u)) == 0,
                "the capacity must be a power of two");

@@ -86,13 +86,17 @@ void nvdrv_set_external_ring_consumer(Nvdrv_Context *nvdrv, bool external) {
 
 bool nvdrv_is_gpu_idle(Nvdrv_Context *nvdrv) {
   if (!nvdrv->ring_consumer_is_external) return true;
-  const bool idle = gpu_ring_is_empty();
+  const bool idle = gpu_decoder_settle(&nvdrv->gpu) && gpu_ring_is_empty();
   (void)drain_completions(nvdrv);
   return idle;
 }
 
 uint64_t nvdrv_next_deadline(const Nvdrv_Context *nvdrv, uint64_t now) {
-  return gpu_decoder_has_work(&nvdrv->gpu) ? now + VT_QUANTUM_CYCLES : UINT64_MAX;
+  const bool decoding = gpu_decoder_has_work(&nvdrv->gpu);
+  /* With a host clock, waiting for the GPU takes the time it takes. */
+  const bool drawing = nvdrv->ring_consumer_is_external &&
+                       nvdrv->hle->scheduler->config.deterministic && !gpu_ring_is_empty();
+  return decoding || drawing ? now + VT_QUANTUM_CYCLES : UINT64_MAX;
 }
 
 static Nvdrv_File *file_at(Nvdrv_Context *nvdrv, uint32_t file) {

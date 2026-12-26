@@ -85,10 +85,15 @@
 #define MAXWELL_REPORT_REDUCTION (1u << 3)
 #define MAXWELL_REPORT_4_BYTES (1u << 28)
 
-/* What starts drawing or computing. Only named so that it can be logged. */
-#define MAXWELL_3D_BEGIN 0x586u
+/* What starts drawing or computing. Computing is only named so that it can
+ * be logged, like the 2D engine and the draws that need no BEGIN. */
+#define MAXWELL_3D_BEGIN 0x586u /* fields below */
 #define MAXWELL_3D_DRAW_VERTEX_ARRAY 0x35Eu
 #define MAXWELL_3D_DRAW_INDEX_BUFFER 0x5F8u
+#define MAXWELL_3D_COMPACT_VERTEX_DRAW 0x485u /* 2: first instance, next */
+#define MAXWELL_3D_COMPACT_VERTEX_DRAW_COUNT 2u
+#define MAXWELL_3D_COMPACT_INDEX_DRAW 0x5F9u /* 6: the same for 32, 16 and 8 bits */
+#define MAXWELL_3D_COMPACT_INDEX_DRAW_COUNT 6u
 #define MAXWELL_COMPUTE_DISPATCH 0xAFu /* envytools: LAUNCH */
 #define MAXWELL_2D_BLIT 0x237u         /* PIXELS_FROM_MEMORY_SRC_Y0_INT */
 
@@ -164,8 +169,8 @@
 #define MAXWELL_3D_CLEAR_LAYER_SHIFT 10u
 #define MAXWELL_3D_CLEAR_LAYER_MASK 0xFFFFu
 
-/* Color target formats that can be cleared so far. NVIDIA names channels
- * from the highest bits down; L marks sRGB. */
+/* Color target formats that can be cleared so far; all but R5G6B5 can be
+ * drawn to. NVIDIA names channels from the highest bits down; L marks sRGB. */
 #define MAXWELL_COLOR_DISABLED 0x00u
 #define MAXWELL_COLOR_A8R8G8B8 0xCFu
 #define MAXWELL_COLOR_A8RL8GL8BL8 0xD0u
@@ -176,6 +181,153 @@
 #define MAXWELL_COLOR_R5G6B5 0xE8u
 #define MAXWELL_COLOR_X8B8G8R8 0xF9u
 #define MAXWELL_COLOR_X8BL8GL8RL8 0xFAu
+
+/* 3D: draws. BEGIN names the topology, one of the DRAW methods carries out
+ * the draw, END closes it. */
+#define MAXWELL_3D_BEGIN_TOPOLOGY_MASK 0xFFFFu
+#define MAXWELL_3D_BEGIN_INSTANCE_SHIFT 26u /* 0 first, 1 next, 2 the same */
+#define MAXWELL_3D_BEGIN_INSTANCE_MASK 0x3u
+#define MAXWELL_3D_BEGIN_INSTANCE_FIRST 0u
+#define MAXWELL_3D_BEGIN_INSTANCE_NEXT 1u
+#define MAXWELL_TOPOLOGY_POINTS 0u
+#define MAXWELL_TOPOLOGY_LINES 1u
+#define MAXWELL_TOPOLOGY_LINE_STRIP 3u
+#define MAXWELL_TOPOLOGY_TRIANGLES 4u
+#define MAXWELL_TOPOLOGY_TRIANGLE_STRIP 5u
+#define MAXWELL_3D_VERTEX_FIRST 0x35Du
+#define MAXWELL_3D_VERTEX_OFFSET 0x50Du /* signed; added to every index */
+#define MAXWELL_3D_VERTEX_NUMBER_OFFSET 0x446u /* added to what the shader reads */
+#define MAXWELL_3D_VERTEX_NUMBER 0x593u
+#define MAXWELL_3D_VERTEX_NUMBER_HAS_FIRST (1u << 12) /* it includes VERTEX_FIRST */
+#define MAXWELL_3D_PRIMITIVE_RESTART 0x591u
+
+/* 3D: index buffer. */
+#define MAXWELL_3D_INDEX_ADDRESS_HIGH 0x5F2u
+#define MAXWELL_3D_INDEX_ADDRESS_LOW 0x5F3u
+#define MAXWELL_3D_INDEX_LIMIT_HIGH 0x5F4u /* the last byte */
+#define MAXWELL_3D_INDEX_LIMIT_LOW 0x5F5u
+#define MAXWELL_3D_INDEX_SIZE 0x5F6u /* log2 of bytes */
+#define MAXWELL_3D_INDEX_SIZE_MAX 2u
+#define MAXWELL_3D_INDEX_FIRST 0x5F7u
+
+/* 3D: vertex attributes, and the streams they come from. */
+#define MAXWELL_3D_ATTRIBUTE_COUNT 32u
+#define MAXWELL_3D_ATTRIBUTE 0x458u
+#define MAXWELL_ATTRIBUTE_STREAM_MASK 0x1Fu
+#define MAXWELL_ATTRIBUTE_INACTIVE (1u << 6)
+#define MAXWELL_ATTRIBUTE_OFFSET_SHIFT 7u
+#define MAXWELL_ATTRIBUTE_OFFSET_MASK 0x3FFFu
+#define MAXWELL_ATTRIBUTE_SIZE_SHIFT 21u
+#define MAXWELL_ATTRIBUTE_SIZE_MASK 0x3Fu
+#define MAXWELL_ATTRIBUTE_TYPE_SHIFT 27u
+#define MAXWELL_ATTRIBUTE_TYPE_MASK 0x7u
+#define MAXWELL_ATTRIBUTE_SWAP_RED_BLUE (1u << 31)
+#define MAXWELL_ATTRIBUTE_SIZE_32_32_32_32 0x01u
+#define MAXWELL_ATTRIBUTE_SIZE_32_32_32 0x02u
+#define MAXWELL_ATTRIBUTE_SIZE_16_16_16_16 0x03u
+#define MAXWELL_ATTRIBUTE_SIZE_32_32 0x04u
+#define MAXWELL_ATTRIBUTE_SIZE_8_8_8_8 0x0Au
+#define MAXWELL_ATTRIBUTE_SIZE_16_16 0x0Fu
+#define MAXWELL_ATTRIBUTE_SIZE_32 0x12u
+#define MAXWELL_ATTRIBUTE_TYPE_SNORM 1u
+#define MAXWELL_ATTRIBUTE_TYPE_UNORM 2u
+#define MAXWELL_ATTRIBUTE_TYPE_SINT 3u
+#define MAXWELL_ATTRIBUTE_TYPE_UINT 4u
+#define MAXWELL_ATTRIBUTE_TYPE_FLOAT 7u
+#define MAXWELL_3D_STREAM_COUNT 32u
+#define MAXWELL_3D_STREAM_PER_INSTANCE 0x620u /* one register each */
+#define MAXWELL_3D_STREAM 0x700u
+#define MAXWELL_3D_STREAM_REGISTERS 4u /* control, address high and low, divisor */
+#define MAXWELL_3D_STREAM_ADDRESS 1u
+#define MAXWELL_3D_STREAM_STRIDE_MASK 0xFFFu
+#define MAXWELL_3D_STREAM_ENABLE (1u << 12)
+#define MAXWELL_3D_STREAM_LIMIT 0x7C0u /* the last byte: high, low */
+#define MAXWELL_3D_STREAM_LIMIT_REGISTERS 2u
+
+/* 3D: programs, at an offset in one region. Stage 0 is a second vertex
+ * program that hardly anyone uses. */
+#define MAXWELL_3D_PROGRAM_REGION_HIGH 0x582u
+#define MAXWELL_3D_PROGRAM_REGION_LOW 0x583u
+#define MAXWELL_3D_PROGRAM_COUNT 6u
+#define MAXWELL_3D_PROGRAM 0x800u
+#define MAXWELL_3D_PROGRAM_REGISTERS 0x10u
+#define MAXWELL_3D_PROGRAM_CONTROL 0u
+#define MAXWELL_3D_PROGRAM_ENABLE (1u << 0)
+#define MAXWELL_3D_PROGRAM_OFFSET 1u
+#define MAXWELL_3D_PROGRAM_VERTEX 1u
+#define MAXWELL_3D_PROGRAM_FRAGMENT 5u
+
+/* 3D: binds the window at CONSTANT_ADDRESS to a slot of a stage. Group n
+ * is program n + 1. */
+#define MAXWELL_3D_BIND 0x904u
+#define MAXWELL_3D_BIND_REGISTERS 8u
+#define MAXWELL_3D_BIND_GROUP_COUNT 5u
+#define MAXWELL_3D_BIND_SLOT_COUNT 18u
+#define MAXWELL_3D_BIND_VALID (1u << 0)
+#define MAXWELL_3D_BIND_SLOT_SHIFT 4u
+#define MAXWELL_3D_BIND_SLOT_MASK 0x1Fu
+
+/* 3D: from clip space to pixels, viewport 0; six floats. */
+#define MAXWELL_3D_VIEWPORT_SCALE 0x280u
+#define MAXWELL_3D_VIEWPORT_OFFSET 0x283u
+#define MAXWELL_3D_WINDOW_ORIGIN 0x4EBu
+#define MAXWELL_3D_WINDOW_ORIGIN_LOWER_LEFT (1u << 0)
+/* Winding is judged with y going up, although rows go down in memory; with
+ * this bit it is judged as the picture looks. */
+#define MAXWELL_3D_WINDOW_ORIGIN_FLIP (1u << 4)
+#define MAXWELL_3D_CLIP_CONTROL 0x64Fu
+#define MAXWELL_3D_CLIP_CLAMP_Z (3u << 3) /* below, above: clamp pixels, do not drop them */
+#define MAXWELL_3D_CLIP_GEOMETRY_SHIFT 11u
+#define MAXWELL_3D_CLIP_GEOMETRY_MASK 0x7u
+#define MAXWELL_3D_CLIP_GEOMETRY_XYZ 3u
+#define MAXWELL_3D_CLIP_GEOMETRY_Z 5u
+#define MAXWELL_3D_CLIP_Z_RANGE 0x35Fu
+#define MAXWELL_3D_CLIP_Z_ZERO_TO_ONE (1u << 0)
+
+/* 3D: rasterizing and output. */
+#define MAXWELL_3D_RASTER_ENABLE 0xDFu
+#define MAXWELL_3D_PROVOKING_VERTEX_LAST 0x5A1u /* 0 first, 1 last */
+#define MAXWELL_3D_CULL_ENABLE 0x646u
+#define MAXWELL_3D_FRONT_FACE 0x647u /* GL's numbers */
+#define MAXWELL_3D_FRONT_FACE_CLOCKWISE 0x900u
+#define MAXWELL_3D_CULL_FACE 0x648u
+#define MAXWELL_3D_CULL_FACE_FRONT 0x404u
+#define MAXWELL_3D_CULL_FACE_BACK 0x405u
+#define MAXWELL_3D_CULL_FACE_BOTH 0x408u
+#define MAXWELL_3D_TARGET_SELECT 0x487u /* count [0:4), then 3 bits each */
+#define MAXWELL_3D_TARGET_SELECT_COUNT_MASK 0xFu
+#define MAXWELL_3D_TARGET_SELECT_SHIFT 4u
+#define MAXWELL_3D_TARGET_SELECT_BITS 3u
+#define MAXWELL_3D_TARGET_SELECT_MASK 0x7u
+#define MAXWELL_3D_COLOR_WRITE 0x680u /* output 0's: red to alpha */
+#define MAXWELL_3D_COLOR_WRITE_SHIFT 4u /* from one to the next */
+#define MAXWELL_3D_COLOR_WRITE_CHANNELS 4u
+
+/* 3D: what a draw is skipped for while it is on. */
+#define MAXWELL_3D_DEPTH_TARGET_SELECT 0x54Eu
+#define MAXWELL_3D_DEPTH_TEST 0x4B3u
+#define MAXWELL_3D_STENCIL_TEST 0x4E0u
+#define MAXWELL_3D_ALPHA_TEST 0x4BBu
+#define MAXWELL_3D_BLEND 0x4D8u /* one register per target */
+#define MAXWELL_3D_LOGIC_OPERATION 0x671u
+#define MAXWELL_3D_SAMPLES 0x574u
+#define MAXWELL_3D_SAMPLES_MASK 0xFu
+#define MAXWELL_3D_ALPHA_TO_COVERAGE 0x54Fu
+#define MAXWELL_3D_WINDOW_CLIP 0x653u
+#define MAXWELL_3D_CONDITION 0x556u /* 0 never, 1 always, above: ask memory */
+#define MAXWELL_3D_CONDITION_ASKS 0x6u
+#define MAXWELL_3D_SEPARATE_TOPOLOGY 0x652u
+#define MAXWELL_3D_VIEWPORT_SWIZZLE 0x286u
+#define MAXWELL_3D_VIEWPORT_SWIZZLE_NONE 0x6420u
+#define MAXWELL_3D_VIEWPORT_TRANSFORM 0x64Bu /* off: positions are pixels */
+#define MAXWELL_3D_POLYGON_MODE_FRONT 0x36Bu /* GL's numbers */
+#define MAXWELL_3D_POLYGON_MODE_BACK 0x36Cu
+#define MAXWELL_3D_POLYGON_MODE_FILL 0x1B02u
+#define MAXWELL_3D_POLYGON_STIPPLE 0x5A3u
+#define MAXWELL_3D_FILL_RECTANGLE 0x44Fu
+#define MAXWELL_3D_LINE_STIPPLE 0x59Bu
+#define MAXWELL_3D_LINE_WIDTH 0x4ECu /* float */
+#define MAXWELL_3D_POINT_SIZE 0x546u /* float */
 
 /* DMA copy engine. */
 #define MAXWELL_COPY_SEMAPHORE_ADDRESS_HIGH 0x90u

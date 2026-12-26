@@ -18,16 +18,25 @@
  *
  * What is carried out:
  *   channel   SET_OBJECT, semaphores, syncpoint increment and wait
- *   3D        macros, inline uploads, constant buffer updates, color clears,
- *             semaphores, syncpoint increment
+ *   3D        macros, inline uploads, constant buffer updates and bindings,
+ *             color clears, draws, semaphores, syncpoint increment
  *   compute   inline uploads, semaphores
  *   inline    inline uploads
  *   copy      pitch and block-linear copies, semaphores
  * Everything else only sets registers. What a program would miss is logged,
- * once per kind and channel: draws, dispatches, 2D blits, depth and stencil
+ * once per kind and channel: dispatches, 2D blits, depth and stencil
  * clears, counter reports, semaphore arithmetic, copies that rearrange
  * components, block depths above one GOB, other clear formats. Counter
  * reports write 0 with a timestamp, so no one waits for them forever.
+ *
+ * Draws. A draw becomes one record with all its state, so the consumer keeps
+ * none. Taken so far: triangles, strips, lines, line strips and points, with
+ * or without indices, a vertex and a fragment program, one color target. A
+ * draw that needs more is skipped as a whole, and logged with what it was:
+ * blending, depth or stencil tests with a depth target, alpha test, logic
+ * operations, several targets or samples, other shader stages, streams that
+ * advance per instance, primitive restart, the topologies WebGPU lacks, wide
+ * lines and points, stippling, and rarer state named in maxwell.h.
  *
  * Fences. An increment in the commands becomes a SYNCPOINT record behind the
  * work before it. When a submission ends, the syncpoint is also brought up
@@ -62,6 +71,8 @@
  * time). */
 #define GPU_DECODER_STEPS_PER_UPDATE (1u << 18)
 #define GPU_SEGMENT_CHUNK_WORDS 256u
+/* A copy's two surfaces. A draw's target, buffers and programs share it. */
+#define GPU_DECODER_RECORD_RANGES (2u * GPU_COMMAND_MAX_RANGES)
 
 typedef enum Gpu_Work_Kind {
   GPU_WORK_SEGMENT = 0, /* value: the GPFIFO entry */
@@ -99,6 +110,13 @@ typedef struct Gpu_Inline_Upload {
   uint8_t staged[GPU_COMMAND_MAX_INLINE_BYTES + sizeof(uint32_t)]; /* a word may reach over */
 } Gpu_Inline_Upload;
 
+/* A constant buffer bound to a shader stage: the window the constant buffer
+ * registers described when BIND was written. */
+typedef struct Gpu_Constant_Binding {
+  uint64_t gpu_va;
+  uint32_t size; /* bytes; 0: nothing bound */
+} Gpu_Constant_Binding;
+
 typedef struct Gpu_Channel {
   bool in_use;
   bool waiting;   /* stopped at a semaphore or syncpoint */
@@ -120,7 +138,9 @@ typedef struct Gpu_Channel {
   Macro_Memory macro_memory;
   Macro_Processor macro;
   Gpu_Inline_Upload upload;
-  uint32_t logged; /* what has been logged once: bits private to decoder.c */
+  Gpu_Constant_Binding constants[MAXWELL_3D_BIND_GROUP_COUNT][MAXWELL_3D_BIND_SLOT_COUNT];
+  uint32_t instance; /* counted by BEGIN, for the draws after it */
+  uint64_t logged; /* what has been logged once: bits private to decoder.c */
 } Gpu_Channel;
 
 typedef struct Gpu_Decoder {
@@ -135,7 +155,9 @@ typedef struct Gpu_Decoder {
   bool owes[SYNCPOINT_COUNT];
   uint32_t next_channel; /* where the next update starts */
   uint64_t gpu_time;     /* of the update under way */
-  Gpu_Range ranges[2u * GPU_COMMAND_MAX_RANGES]; /* of the record being made */
+  bool unsettled;        /* a draw was recorded, and no record behind it that
+                          * brings its pixels to guest memory */
+  Gpu_Range ranges[GPU_DECODER_RECORD_RANGES]; /* of the record being made */
 } Gpu_Decoder;
 
 /* Both pointers must outlive the decoder. */
@@ -161,6 +183,9 @@ bool gpu_decoder_update(Gpu_Decoder *decoder, uint64_t gpu_time, uint32_t *steps
 /* For whoever completes work without a channel (the video stubs): a SYNCPOINT
  * record for `value`. False, and nothing done, if the ring is full. */
 bool gpu_decoder_signal(Gpu_Decoder *decoder, uint32_t syncpoint_id, uint32_t value);
+/* Makes sure that an empty ring means the GPU is done: records a BARRIER if
+ * something was drawn since the last fence. False if the ring is full. */
+bool gpu_decoder_settle(Gpu_Decoder *decoder);
 /* Whether a channel has work and is not waiting: the scheduler must not skip
  * far ahead then. */
 bool gpu_decoder_has_work(const Gpu_Decoder *decoder);

@@ -9,7 +9,8 @@
  * screen through vi:'s existing copy.
  *
  * It does not draw and never will. The renderer uses it for the records that
- * only touch memory; builds without a GPU use it alone.
+ * only touch memory; builds without a GPU use it alone, and then a DRAW is
+ * logged once and skipped, and a BARRIER does nothing.
  */
 #ifndef SWITCH_GPU_EXECUTOR_H
 #define SWITCH_GPU_EXECUTOR_H

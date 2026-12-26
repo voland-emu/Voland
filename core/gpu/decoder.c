@@ -4,28 +4,37 @@
 
 #include "common/log.h"
 #include "gpu/block_linear.h"
+#include "gpu/shader/decompiler.h"
 
-/* What is logged once per channel. */
-#define LOG_SEGMENT (1u << 0)
-#define LOG_HEADER (1u << 1)
-#define LOG_CLASS (1u << 2)
-#define LOG_DRAW (1u << 3)
-#define LOG_DISPATCH (1u << 4)
-#define LOG_BLIT (1u << 5)
-#define LOG_DEPTH_CLEAR (1u << 6)
-#define LOG_CLEAR_FORMAT (1u << 7)
-#define LOG_REPORT (1u << 8)
-#define LOG_REDUCTION (1u << 9)
-#define LOG_REMAP (1u << 10)
-#define LOG_PHYSICAL (1u << 11)
-#define LOG_BLOCK (1u << 12)
-#define LOG_SURFACE (1u << 13)
-#define LOG_MACRO (1u << 14)
-#define LOG_SHORT_FENCE (1u << 15)
-#define LOG_SYNCPOINT (1u << 16)
-#define LOG_SEMAPHORE (1u << 17)
-#define LOG_FIRMWARE (1u << 18)
-#define LOG_INLINE_SEMAPHORE (1u << 19)
+/* What is logged once per channel: bits of `logged`. */
+#define LOG_SEGMENT 0u
+#define LOG_HEADER 1u
+#define LOG_CLASS 2u
+#define LOG_DRAW 3u
+#define LOG_DISPATCH 4u
+#define LOG_BLIT 5u
+#define LOG_DEPTH_CLEAR 6u
+#define LOG_CLEAR_FORMAT 7u
+#define LOG_REPORT 8u
+#define LOG_REDUCTION 9u
+#define LOG_REMAP 10u
+#define LOG_PHYSICAL 11u
+#define LOG_BLOCK 12u
+#define LOG_SURFACE 13u
+#define LOG_MACRO 14u
+#define LOG_SHORT_FENCE 15u
+#define LOG_SYNCPOINT 16u
+#define LOG_SEMAPHORE 17u
+#define LOG_FIRMWARE 18u
+#define LOG_INLINE_SEMAPHORE 19u
+#define LOG_BUFFER 20u
+#define LOG_PROGRAM 21u
+#define LOG_TARGET 22u
+#define LOG_TOPOLOGY 23u
+#define LOG_CLIP 24u
+#define LOG_SIZE 25u
+#define LOG_STREAM_STEP 26u
+#define LOG_STATE 32u /* and one for each of k_unsupported_state */
 
 #define WORD_BYTES ((uint32_t)sizeof(uint32_t))
 #define SEMAPHORE_SHORT_BYTES 4u
@@ -34,8 +43,9 @@
 #define ADDRESS_LIMIT ((uint64_t)1 << GMMU_ADDRESS_BITS)
 
 static void log_once(Gpu_Channel *channel, uint32_t what, const char *message, uint32_t detail) {
-  if (channel->logged & what) return;
-  channel->logged |= what;
+  const uint64_t bit = (uint64_t)1 << what;
+  if (channel->logged & bit) return;
+  channel->logged |= bit;
   log_warn("[gpu] %s (0x%x); logged once per channel", message, detail);
 }
 
@@ -65,6 +75,7 @@ bool gpu_decoder_signal(Gpu_Decoder *decoder, uint32_t syncpoint_id, uint32_t va
   record->value = value;
   gpu_ring_commit();
   decoder->issued[syncpoint_id] = value;
+  decoder->unsettled = false;
   return true;
 }
 
@@ -101,6 +112,15 @@ static bool release_semaphore(Gpu_Decoder *decoder, Gpu_Channel *channel, uint64
   record->payload = payload;
   record->with_timestamp = with_timestamp ? 1u : 0u;
   gpu_ring_commit();
+  decoder->unsettled = false;
+  return true;
+}
+
+bool gpu_decoder_settle(Gpu_Decoder *decoder) {
+  if (!decoder->unsettled) return true;
+  if (!gpu_ring_reserve(GPU_COMMAND_BARRIER, sizeof(Gpu_Command_Header))) return false;
+  gpu_ring_commit();
+  decoder->unsettled = false;
   return true;
 }
 
@@ -364,29 +384,75 @@ typedef struct Span {
 static uint32_t low_half(uint32_t value) { return value & 0xFFFFu; }
 static uint32_t high_half(uint32_t value) { return value >> 16; }
 
-static Span intersect(Span a, uint32_t first, uint32_t end) {
-  return (Span){a.first > first ? a.first : first, a.end < end ? a.end : end};
+static Span intersect(Span a, Span b) {
+  return (Span){a.first > b.first ? a.first : b.first, a.end < b.end ? a.end : b.end};
 }
+/* Registers that limit where pixels go. The one for the vertical direction
+ * directly follows the horizontal one. */
+static Span first_and_size(uint32_t value) {
+  return (Span){low_half(value), low_half(value) + high_half(value)};
+}
+static Span first_and_end(uint32_t value) { return (Span){low_half(value), high_half(value)}; }
 
-/* The part of the target a clear covers, in one direction. The registers for
- * the vertical one directly follow the horizontal ones. */
+/* The part of the target a clear covers, in one direction. */
 static Span clear_span(const uint32_t *registers, uint32_t vertical, uint32_t size) {
   const uint32_t control = registers[MAXWELL_3D_CLEAR_CONTROL];
-  const uint32_t clip = registers[MAXWELL_3D_SURFACE_CLIP_HORIZONTAL + vertical];
-  Span span = intersect((Span){0, size}, low_half(clip), low_half(clip) + high_half(clip));
+  Span span = intersect((Span){0, size},
+                        first_and_size(registers[MAXWELL_3D_SURFACE_CLIP_HORIZONTAL + vertical]));
   if (control & MAXWELL_3D_CLEAR_CONTROL_RECT) {
-    const uint32_t rect = registers[MAXWELL_3D_CLEAR_RECT_HORIZONTAL + vertical];
-    span = intersect(span, low_half(rect), high_half(rect));
+    span = intersect(span, first_and_end(registers[MAXWELL_3D_CLEAR_RECT_HORIZONTAL + vertical]));
   }
   if ((control & MAXWELL_3D_CLEAR_CONTROL_SCISSOR) && registers[MAXWELL_3D_SCISSOR_ENABLE]) {
-    const uint32_t scissor = registers[MAXWELL_3D_SCISSOR_HORIZONTAL + vertical];
-    span = intersect(span, low_half(scissor), high_half(scissor));
+    span = intersect(span, first_and_end(registers[MAXWELL_3D_SCISSOR_HORIZONTAL + vertical]));
   }
   if (control & MAXWELL_3D_CLEAR_CONTROL_VIEWPORT) {
-    const uint32_t view = registers[MAXWELL_3D_VIEWPORT_CLIP_HORIZONTAL + vertical];
-    span = intersect(span, low_half(view), low_half(view) + high_half(view));
+    span = intersect(span,
+                     first_and_size(registers[MAXWELL_3D_VIEWPORT_CLIP_HORIZONTAL + vertical]));
   }
   return span;
+}
+
+/* A whole color target, in pixels. */
+typedef struct Target {
+  uint32_t width, height;
+  bool is_pitch;
+} Target;
+
+static Target target_size(const uint32_t *target, uint32_t pixel_bytes) {
+  const bool is_pitch = (target[MAXWELL_3D_TARGET_MEMORY] & MAXWELL_3D_TARGET_MEMORY_PITCH) != 0;
+  return (Target){.width = target[MAXWELL_3D_TARGET_WIDTH] / (is_pitch ? pixel_bytes : 1u),
+                  .height = target[MAXWELL_3D_TARGET_HEIGHT],
+                  .is_pitch = is_pitch};
+}
+
+/* The pixels x, y of a target's layer, which are not none. False if the layer
+ * is nowhere: logged. */
+static bool target_surface(Gpu_Channel *channel, const uint32_t *target, uint32_t pixel_bytes,
+                           uint32_t layer_in_target, Span x, Span y, Surface *out) {
+  const Target size = target_size(target, pixel_bytes);
+  const uint64_t layer = (uint64_t)target[MAXWELL_3D_TARGET_BASE_LAYER] + layer_in_target;
+  const uint64_t layer_stride = (uint64_t)target[MAXWELL_3D_TARGET_LAYER_STRIDE] * WORD_BYTES;
+  if (layer != 0 && layer_stride > ADDRESS_LIMIT / layer) {
+    log_once(channel, LOG_SURFACE, "layer outside the address space", (uint32_t)layer);
+    return false;
+  }
+  const uint32_t block_mask = MAXWELL_BLOCK_FIELD_MASK << MAXWELL_BLOCK_WIDTH_SHIFT |
+                              MAXWELL_BLOCK_FIELD_MASK << MAXWELL_BLOCK_HEIGHT_SHIFT |
+                              MAXWELL_BLOCK_FIELD_MASK << MAXWELL_BLOCK_DEPTH_SHIFT;
+  *out = (Surface){
+      .gpu_va = address_at(target, MAXWELL_3D_TARGET_ADDRESS_HIGH) + layer * layer_stride,
+      .is_pitch = size.is_pitch,
+      .pitch = (int32_t)target[MAXWELL_3D_TARGET_WIDTH],
+      .block = target[MAXWELL_3D_TARGET_MEMORY] & block_mask,
+      /* Wider than the clip can reach is as good as endless. */
+      .width_bytes = size.width > INT32_MAX / pixel_bytes ? INT32_MAX : size.width * pixel_bytes,
+      .height = size.height,
+      .x_bytes = x.first * pixel_bytes,
+      .y = y.first,
+      .rect_bytes = (x.end - x.first) * pixel_bytes,
+      .rect_rows = y.end - y.first,
+  };
+  return true;
 }
 
 static bool clear(Gpu_Decoder *decoder, Gpu_Channel *channel, uint32_t value) {
@@ -407,37 +473,14 @@ static bool clear(Gpu_Decoder *decoder, Gpu_Channel *channel, uint32_t value) {
   }
   if (!room_for(1)) return false;
 
-  const uint32_t memory = target[MAXWELL_3D_TARGET_MEMORY];
-  const bool is_pitch = (memory & MAXWELL_3D_TARGET_MEMORY_PITCH) != 0;
-  const uint32_t width = target[MAXWELL_3D_TARGET_WIDTH] / (is_pitch ? pixel_bytes : 1u);
-  const uint32_t height = target[MAXWELL_3D_TARGET_HEIGHT];
-  const Span x = clear_span(registers, 0, width);
-  const Span y = clear_span(registers, 1, height);
+  const Target size = target_size(target, pixel_bytes);
+  const Span x = clear_span(registers, 0, size.width);
+  const Span y = clear_span(registers, 1, size.height);
   if (x.first >= x.end || y.first >= y.end) return true;
-  /* Clip registers are 16 bits wide, so none of these products overflow. */
-  const uint64_t layer = (uint64_t)target[MAXWELL_3D_TARGET_BASE_LAYER] +
-                         (value >> MAXWELL_3D_CLEAR_LAYER_SHIFT & MAXWELL_3D_CLEAR_LAYER_MASK);
-  const uint64_t layer_stride = (uint64_t)target[MAXWELL_3D_TARGET_LAYER_STRIDE] * WORD_BYTES;
-  if (layer != 0 && layer_stride > ADDRESS_LIMIT / layer) {
-    log_once(channel, LOG_SURFACE, "layer outside the address space", (uint32_t)layer);
-    return true;
-  }
-  const uint32_t block_mask = MAXWELL_BLOCK_FIELD_MASK << MAXWELL_BLOCK_WIDTH_SHIFT |
-                              MAXWELL_BLOCK_FIELD_MASK << MAXWELL_BLOCK_HEIGHT_SHIFT |
-                              MAXWELL_BLOCK_FIELD_MASK << MAXWELL_BLOCK_DEPTH_SHIFT;
-  const Surface surface = {
-      .gpu_va = address_at(target, MAXWELL_3D_TARGET_ADDRESS_HIGH) + layer * layer_stride,
-      .is_pitch = is_pitch,
-      .pitch = (int32_t)target[MAXWELL_3D_TARGET_WIDTH],
-      .block = memory & block_mask,
-      /* Wider than the clip can reach is as good as endless. */
-      .width_bytes = width > INT32_MAX / pixel_bytes ? INT32_MAX : width * pixel_bytes,
-      .height = height,
-      .x_bytes = x.first * pixel_bytes,
-      .y = y.first,
-      .rect_bytes = (x.end - x.first) * pixel_bytes,
-      .rect_rows = y.end - y.first,
-  };
+  const uint32_t layer = value >> MAXWELL_3D_CLEAR_LAYER_SHIFT & MAXWELL_3D_CLEAR_LAYER_MASK;
+  Surface surface;
+  /* Clip registers are 16 bits wide, so no product of pixels overflows. */
+  if (!target_surface(channel, target, pixel_bytes, layer, x, y, &surface)) return true;
   Placement place;
   if (!resolve_surface(decoder, channel, &surface, VMM_PERM_RW, 0, &place)) return true;
   const uint32_t range_bytes = place.surface.range_count * (uint32_t)sizeof(Gpu_Range);
@@ -454,6 +497,456 @@ static bool clear(Gpu_Decoder *decoder, Gpu_Channel *channel, uint32_t value) {
   record->height = y.end - y.first;
   memcpy(record + 1, decoder->ranges, range_bytes);
   gpu_ring_commit();
+  return true;
+}
+
+/* ------------------------------------------------------------------ */
+/* Draws. One is recorded with all its state, or skipped and logged.    */
+/* ------------------------------------------------------------------ */
+
+#define VERTEX_GROUP 0u
+#define FRAGMENT_GROUP 4u
+/* The widest attribute: four words. */
+#define ATTRIBUTE_MAX_BYTES 16u
+/* Scissor registers are 16 bits wide. */
+#define TARGET_MAX_PIXELS 0xFFFFu
+#define FLOAT_ONE 0x3F800000u
+/* Of every format that can be drawn to. */
+#define DRAW_PIXEL_BYTES 4u
+
+static bool is_triangles(uint32_t topology) {
+  return topology == MAXWELL_TOPOLOGY_TRIANGLES || topology == MAXWELL_TOPOLOGY_TRIANGLE_STRIP;
+}
+static bool is_lines(uint32_t topology) {
+  return topology == MAXWELL_TOPOLOGY_LINES || topology == MAXWELL_TOPOLOGY_LINE_STRIP;
+}
+
+static void begin(Gpu_Channel *channel, uint32_t value) {
+  switch (value >> MAXWELL_3D_BEGIN_INSTANCE_SHIFT & MAXWELL_3D_BEGIN_INSTANCE_MASK) {
+    case MAXWELL_3D_BEGIN_INSTANCE_FIRST: channel->instance = 0; break;
+    case MAXWELL_3D_BEGIN_INSTANCE_NEXT: channel->instance++; break;
+    default: break;
+  }
+}
+
+static void bind_constants(Gpu_Channel *channel, uint32_t group, uint32_t value) {
+  const uint32_t *registers = channel->registers[GPU_ENGINE_3D];
+  const uint32_t slot = value >> MAXWELL_3D_BIND_SLOT_SHIFT & MAXWELL_3D_BIND_SLOT_MASK;
+  if (slot >= MAXWELL_3D_BIND_SLOT_COUNT) return;
+  channel->constants[group][slot] =
+      value & MAXWELL_3D_BIND_VALID
+          ? (Gpu_Constant_Binding){address_at(registers, MAXWELL_3D_CONSTANT_ADDRESS_HIGH),
+                                   registers[MAXWELL_3D_CONSTANT_SIZE]}
+          : (Gpu_Constant_Binding){0};
+}
+
+/* State a draw is skipped for: a register with any bit of `mask` set, unless
+ * it holds `harmless`. A register nobody wrote is 0 here, and harmless too. */
+typedef enum Applies { TO_ALL, TO_TRIANGLES, TO_LINES, TO_POINTS, TO_INDEXED } Applies;
+typedef struct Unsupported_State {
+  uint32_t method, mask, harmless;
+  Applies applies;
+  const char *message;
+} Unsupported_State;
+
+static const Unsupported_State k_unsupported_state[] = {
+    {MAXWELL_3D_BLEND, 1, 0, TO_ALL, "draw skipped: blending"},
+    {MAXWELL_3D_ALPHA_TEST, 1, 0, TO_ALL, "draw skipped: alpha test"},
+    {MAXWELL_3D_LOGIC_OPERATION, 1, 0, TO_ALL, "draw skipped: logic operation"},
+    {MAXWELL_3D_SAMPLES, MAXWELL_3D_SAMPLES_MASK, 0, TO_ALL, "draw skipped: multisampling"},
+    {MAXWELL_3D_ALPHA_TO_COVERAGE, 1, 0, TO_ALL, "draw skipped: alpha to coverage"},
+    {MAXWELL_3D_WINDOW_CLIP, 1, 0, TO_ALL, "draw skipped: window clip rectangles"},
+    {MAXWELL_3D_CONDITION, MAXWELL_3D_CONDITION_ASKS, 0, TO_ALL, "draw skipped: conditional"},
+    {MAXWELL_3D_SEPARATE_TOPOLOGY, 1, 0, TO_ALL, "draw skipped: separate topology"},
+    {MAXWELL_3D_WINDOW_ORIGIN, MAXWELL_3D_WINDOW_ORIGIN_LOWER_LEFT, 0, TO_ALL,
+     "draw skipped: origin in the lower left"},
+    {MAXWELL_3D_VIEWPORT_SWIZZLE, UINT32_MAX, MAXWELL_3D_VIEWPORT_SWIZZLE_NONE, TO_ALL,
+     "draw skipped: viewport swizzle"},
+    {MAXWELL_3D_PRIMITIVE_RESTART, 1, 0, TO_INDEXED, "draw skipped: primitive restart"},
+    {MAXWELL_3D_POLYGON_MODE_FRONT, UINT32_MAX, MAXWELL_3D_POLYGON_MODE_FILL, TO_TRIANGLES,
+     "draw skipped: polygon mode"},
+    {MAXWELL_3D_POLYGON_MODE_BACK, UINT32_MAX, MAXWELL_3D_POLYGON_MODE_FILL, TO_TRIANGLES,
+     "draw skipped: polygon mode of back faces"},
+    {MAXWELL_3D_POLYGON_STIPPLE, 1, 0, TO_TRIANGLES, "draw skipped: polygon stipple"},
+    {MAXWELL_3D_FILL_RECTANGLE, 3, 0, TO_TRIANGLES, "draw skipped: rectangles from triangles"},
+    {MAXWELL_3D_LINE_STIPPLE, 1, 0, TO_LINES, "draw skipped: line stipple"},
+    {MAXWELL_3D_LINE_WIDTH, UINT32_MAX, FLOAT_ONE, TO_LINES, "draw skipped: line width"},
+    {MAXWELL_3D_POINT_SIZE, UINT32_MAX, FLOAT_ONE, TO_POINTS, "draw skipped: point size"},
+};
+#define UNSUPPORTED_STATE_COUNT \
+  ((uint32_t)(sizeof k_unsupported_state / sizeof k_unsupported_state[0]))
+_Static_assert(LOG_STATE + sizeof k_unsupported_state / sizeof k_unsupported_state[0] <= 64,
+               "a bit of `logged` for each");
+
+static bool state_applies(Applies applies, uint32_t topology, bool indexed) {
+  switch (applies) {
+    case TO_TRIANGLES: return is_triangles(topology);
+    case TO_LINES: return is_lines(topology);
+    case TO_POINTS: return topology == MAXWELL_TOPOLOGY_POINTS;
+    case TO_INDEXED: return indexed;
+    case TO_ALL:
+    default: return true;
+  }
+}
+
+static bool state_is_supported(Gpu_Channel *channel, uint32_t topology, bool indexed) {
+  const uint32_t *registers = channel->registers[GPU_ENGINE_3D];
+  if (!is_triangles(topology) && !is_lines(topology) && topology != MAXWELL_TOPOLOGY_POINTS) {
+    log_once(channel, LOG_TOPOLOGY, "draw skipped: topology", topology);
+    return false;
+  }
+  for (uint32_t i = 0; i < UNSUPPORTED_STATE_COUNT; i++) {
+    const Unsupported_State *state = &k_unsupported_state[i];
+    const uint32_t value = registers[state->method];
+    if ((value & state->mask) != 0 && value != state->harmless &&
+        state_applies(state->applies, topology, indexed)) {
+      log_once(channel, LOG_STATE + i, state->message, value);
+      return false;
+    }
+  }
+  if (!(registers[MAXWELL_3D_VIEWPORT_TRANSFORM] & 1u)) {
+    log_once(channel, LOG_CLIP, "draw skipped: positions in pixels", 0);
+    return false;
+  }
+  if (registers[MAXWELL_3D_DEPTH_TARGET_SELECT] != 0 &&
+      (registers[MAXWELL_3D_DEPTH_TEST] | registers[MAXWELL_3D_STENCIL_TEST]) != 0) {
+    log_once(channel, LOG_TARGET, "draw skipped: depth or stencil test", 0);
+    return false;
+  }
+  for (uint32_t i = 0; i < MAXWELL_3D_PROGRAM_COUNT; i++) {
+    const bool on = (registers[MAXWELL_3D_PROGRAM + i * MAXWELL_3D_PROGRAM_REGISTERS +
+                               MAXWELL_3D_PROGRAM_CONTROL] &
+                     MAXWELL_3D_PROGRAM_ENABLE) != 0;
+    if (on != (i == MAXWELL_3D_PROGRAM_VERTEX || i == MAXWELL_3D_PROGRAM_FRAGMENT)) {
+      log_once(channel, LOG_PROGRAM, "draw skipped: not a vertex and a fragment program", i);
+      return false;
+    }
+  }
+  return true;
+}
+
+/* False: not implemented, and logged. */
+static bool depth_clip(Gpu_Channel *channel, uint32_t *out) {
+  const uint32_t *registers = channel->registers[GPU_ENGINE_3D];
+  const uint32_t control = registers[MAXWELL_3D_CLIP_CONTROL];
+  const uint32_t geometry =
+      control >> MAXWELL_3D_CLIP_GEOMETRY_SHIFT & MAXWELL_3D_CLIP_GEOMETRY_MASK;
+  if (geometry == MAXWELL_3D_CLIP_GEOMETRY_XYZ || geometry == MAXWELL_3D_CLIP_GEOMETRY_Z) {
+    *out = registers[MAXWELL_3D_CLIP_Z_RANGE] & MAXWELL_3D_CLIP_Z_ZERO_TO_ONE
+               ? GPU_DRAW_CLIP_ZERO_TO_ONE
+               : GPU_DRAW_CLIP_MINUS_ONE_TO_ONE;
+    return true;
+  }
+  *out = GPU_DRAW_CLIP_NONE;
+  if ((control & MAXWELL_3D_CLIP_CLAMP_Z) == MAXWELL_3D_CLIP_CLAMP_Z) return true;
+  log_once(channel, LOG_CLIP, "draw skipped: clip mode", control);
+  return false;
+}
+
+/* The one color target; NULL if there is not exactly one, or its format is
+ * not implemented: logged. */
+static const uint32_t *draw_target(Gpu_Channel *channel) {
+  const uint32_t *registers = channel->registers[GPU_ENGINE_3D];
+  const uint32_t select = registers[MAXWELL_3D_TARGET_SELECT];
+  const uint32_t count = select & MAXWELL_3D_TARGET_SELECT_COUNT_MASK;
+  const uint32_t *found = NULL;
+  for (uint32_t output = 0; output < count && output < MAXWELL_3D_TARGET_COUNT; output++) {
+    const uint32_t index =
+        select >> (MAXWELL_3D_TARGET_SELECT_SHIFT + output * MAXWELL_3D_TARGET_SELECT_BITS) &
+        MAXWELL_3D_TARGET_SELECT_MASK;
+    const uint32_t *target = registers + index * MAXWELL_3D_TARGET_STRIDE;
+    if (target[MAXWELL_3D_TARGET_FORMAT] == MAXWELL_COLOR_DISABLED) continue;
+    if (output != 0) {
+      log_once(channel, LOG_TARGET, "draw skipped: other color targets than the first", select);
+      return NULL;
+    }
+    found = target;
+  }
+  if (!found) {
+    log_once(channel, LOG_TARGET, "draw skipped: no color target", select);
+  } else if (color_bytes(found[MAXWELL_3D_TARGET_FORMAT]) != DRAW_PIXEL_BYTES) {
+    log_once(channel, LOG_TARGET, "draw skipped: color target format",
+             found[MAXWELL_3D_TARGET_FORMAT]);
+    found = NULL;
+  }
+  return found;
+}
+
+static uint32_t color_mask(const uint32_t *registers) {
+  const uint32_t write = registers[MAXWELL_3D_COLOR_WRITE];
+  uint32_t mask = 0;
+  for (uint32_t i = 0; i < MAXWELL_3D_COLOR_WRITE_CHANNELS; i++) {
+    mask |= (write >> i * MAXWELL_3D_COLOR_WRITE_SHIFT & 1u) << i;
+  }
+  return mask;
+}
+
+static Span scissor_span(const uint32_t *registers, uint32_t vertical, uint32_t size) {
+  Span span = intersect((Span){0, size},
+                        first_and_size(registers[MAXWELL_3D_SURFACE_CLIP_HORIZONTAL + vertical]));
+  span = intersect(span, first_and_size(registers[MAXWELL_3D_VIEWPORT_CLIP_HORIZONTAL + vertical]));
+  if (registers[MAXWELL_3D_SCISSOR_ENABLE]) {
+    span = intersect(span, first_and_end(registers[MAXWELL_3D_SCISSOR_HORIZONTAL + vertical]));
+  }
+  return span;
+}
+
+/* The arrays behind the record, as they come together. */
+typedef struct Draw_Parts {
+  uint32_t range_count; /* in decoder->ranges */
+  bool overflow;        /* there was no room in them */
+  Gpu_Draw_Constant constants[GPU_DRAW_STAGE_COUNT * MAXWELL_3D_BIND_SLOT_COUNT];
+  Gpu_Draw_Stream streams[MAXWELL_3D_STREAM_COUNT];
+  Gpu_Draw_Attribute attributes[MAXWELL_3D_ATTRIBUTE_COUNT];
+  uint32_t constant_count, stream_count, attribute_count;
+} Draw_Parts;
+
+/* How many of `bytes` from gpu_va on are mapped without a gap. */
+static uint64_t mapped_bytes(const Gpu_Decoder *decoder, uint32_t space, uint64_t gpu_va,
+                             uint64_t bytes) {
+  uint64_t done = 0;
+  while (done < bytes) {
+    const Gmmu_Mapping *mapping = gmmu_find(&decoder->gmmu, space, gpu_va + done);
+    if (!mapping) return done;
+    done = mapping->gpu_va + mapping->size - gpu_va;
+  }
+  return bytes;
+}
+
+/* What a program reads at gpu_va: up to `bytes`, less if the mapping ends
+ * before. `out` is empty if nothing is there; false, and logged, if that is
+ * not because `bytes` is 0. */
+static bool add_memory(Gpu_Decoder *decoder, Gpu_Channel *channel, Draw_Parts *parts,
+                       uint64_t gpu_va, uint64_t bytes, Gpu_Memory *out) {
+  *out = (Gpu_Memory){.first_range = parts->range_count};
+  if (bytes == 0) return true;
+  const uint64_t size =
+      mapped_bytes(decoder, channel->space, gpu_va, bytes < UINT32_MAX ? bytes : UINT32_MAX);
+  const Result result =
+      size == 0 ? RESULT_MEMORY_FAULT
+                : gmmu_translate(&decoder->gmmu, decoder->vmm, channel->space, gpu_va, size,
+                                 VMM_PERM_R, decoder->ranges + parts->range_count,
+                                 GPU_DECODER_RECORD_RANGES - parts->range_count, &out->range_count)
+                      .code;
+  if (result != RESULT_OK) {
+    parts->overflow |= result == RESULT_NOT_CONTIGUOUS;
+    *out = (Gpu_Memory){.first_range = parts->range_count};
+    log_once(channel, LOG_BUFFER, "buffer of a draw outside mapped memory", (uint32_t)gpu_va);
+    return false;
+  }
+  out->size = (uint32_t)size;
+  parts->range_count += out->range_count;
+  return true;
+}
+
+static void add_constants(Gpu_Decoder *decoder, Gpu_Channel *channel, Draw_Parts *parts,
+                          uint32_t group, uint32_t stage) {
+  for (uint32_t slot = 0; slot < MAXWELL_3D_BIND_SLOT_COUNT; slot++) {
+    const Gpu_Constant_Binding *binding = &channel->constants[group][slot];
+    if (binding->size == 0) continue;
+    Gpu_Draw_Constant *constant = &parts->constants[parts->constant_count++];
+    *constant = (Gpu_Draw_Constant){.stage = stage, .slot = slot};
+    /* Without memory it reads as 0. The program may not even use it. */
+    (void)add_memory(decoder, channel, parts, binding->gpu_va, binding->size, &constant->memory);
+  }
+}
+
+/* The bytes from the address in one pair of registers to the last one, which
+ * another pair names. */
+static uint64_t bytes_to_limit(const uint32_t *registers, uint32_t address, uint32_t limit) {
+  const uint64_t first = address_at(registers, address);
+  const uint64_t last = address_at(registers, limit);
+  return last >= first ? last - first + 1u : 0u;
+}
+
+/* The attributes in use, and the streams they come from. False: skip. */
+static bool add_vertices(Gpu_Decoder *decoder, Gpu_Channel *channel, Draw_Parts *parts,
+                         bool indexed, uint64_t vertices) {
+  const uint32_t *registers = channel->registers[GPU_ENGINE_3D];
+  uint32_t reach[MAXWELL_3D_STREAM_COUNT] = {0}; /* into one vertex; 0: stream not used */
+  for (uint32_t i = 0; i < MAXWELL_3D_ATTRIBUTE_COUNT; i++) {
+    const uint32_t value = registers[MAXWELL_3D_ATTRIBUTE + i];
+    /* No format: nobody ever set it. */
+    const uint32_t size = value >> MAXWELL_ATTRIBUTE_SIZE_SHIFT & MAXWELL_ATTRIBUTE_SIZE_MASK;
+    if ((value & MAXWELL_ATTRIBUTE_INACTIVE) || size == 0) continue;
+    parts->attributes[parts->attribute_count++] = (Gpu_Draw_Attribute){i, value};
+    const uint32_t end = (value >> MAXWELL_ATTRIBUTE_OFFSET_SHIFT & MAXWELL_ATTRIBUTE_OFFSET_MASK) +
+                         ATTRIBUTE_MAX_BYTES;
+    uint32_t *stream_reach = &reach[value & MAXWELL_ATTRIBUTE_STREAM_MASK];
+    if (*stream_reach < end) *stream_reach = end;
+  }
+  for (uint32_t i = 0; i < MAXWELL_3D_STREAM_COUNT; i++) {
+    if (reach[i] == 0) continue;
+    const uint32_t stream = MAXWELL_3D_STREAM + i * MAXWELL_3D_STREAM_REGISTERS;
+    const uint32_t control = registers[stream];
+    Gpu_Draw_Stream *out = &parts->streams[parts->stream_count++];
+    *out = (Gpu_Draw_Stream){.index = i, .stride = control & MAXWELL_3D_STREAM_STRIDE_MASK};
+    if (!(control & MAXWELL_3D_STREAM_ENABLE)) continue;
+    if (registers[MAXWELL_3D_STREAM_PER_INSTANCE + i] & 1u) {
+      log_once(channel, LOG_STREAM_STEP, "draw skipped: vertex data per instance", i);
+      return false;
+    }
+    const uint32_t address = stream + MAXWELL_3D_STREAM_ADDRESS;
+    const uint32_t limit = MAXWELL_3D_STREAM_LIMIT + i * MAXWELL_3D_STREAM_LIMIT_REGISTERS;
+    uint64_t bytes = bytes_to_limit(registers, address, limit);
+    const uint64_t read = (vertices - 1u) * out->stride + reach[i];
+    if (!indexed && read < bytes) bytes = read;
+    /* Without memory it reads as 0. */
+    (void)add_memory(decoder, channel, parts, address_at(registers, address), bytes, &out->memory);
+  }
+  return true;
+}
+
+static bool add_indices(Gpu_Decoder *decoder, Gpu_Channel *channel, Draw_Parts *parts,
+                        Gpu_Command_Draw *draw) {
+  const uint32_t *registers = channel->registers[GPU_ENGINE_3D];
+  const uint32_t size_log2 = registers[MAXWELL_3D_INDEX_SIZE];
+  if (size_log2 > MAXWELL_3D_INDEX_SIZE_MAX) {
+    log_once(channel, LOG_SIZE, "draw skipped: index size", size_log2);
+    return false;
+  }
+  draw->index_bytes = 1u << size_log2;
+  const uint64_t before = (uint64_t)registers[MAXWELL_3D_INDEX_FIRST] * draw->index_bytes;
+  const uint64_t bytes = (uint64_t)draw->count * draw->index_bytes;
+  const uint64_t available =
+      bytes_to_limit(registers, MAXWELL_3D_INDEX_ADDRESS_HIGH, MAXWELL_3D_INDEX_LIMIT_HIGH);
+  if (before + bytes > available || bytes > UINT32_MAX) {
+    log_once(channel, LOG_SIZE, "draw skipped: indices past their buffer", draw->count);
+    return false;
+  }
+  const uint64_t gpu_va = address_at(registers, MAXWELL_3D_INDEX_ADDRESS_HIGH) + before;
+  if (!add_memory(decoder, channel, parts, gpu_va, bytes, &draw->indices)) return false;
+  if (draw->indices.size == bytes) return true;
+  log_once(channel, LOG_BUFFER, "draw skipped: indices past mapped memory", (uint32_t)gpu_va);
+  return false;
+}
+
+static bool add_program(Gpu_Decoder *decoder, Gpu_Channel *channel, Draw_Parts *parts,
+                        uint32_t index, Gpu_Memory *out) {
+  const uint32_t *registers = channel->registers[GPU_ENGINE_3D];
+  const uint64_t gpu_va = address_at(registers, MAXWELL_3D_PROGRAM_REGION_HIGH) +
+                          registers[MAXWELL_3D_PROGRAM + index * MAXWELL_3D_PROGRAM_REGISTERS +
+                                    MAXWELL_3D_PROGRAM_OFFSET];
+  return add_memory(decoder, channel, parts, gpu_va, SHADER_MAX_BYTES, out);
+}
+
+static void set_vertex_numbers(const uint32_t *registers, bool indexed, uint32_t count,
+                               Gpu_Command_Draw *draw) {
+  draw->count = count;
+  const uint32_t added = registers[MAXWELL_3D_VERTEX_NUMBER_OFFSET];
+  if (indexed) {
+    const uint32_t offset = registers[MAXWELL_3D_VERTEX_OFFSET];
+    draw->vertex_offset = (int32_t)offset;
+    draw->vertex_number_offset = (int32_t)(added - offset);
+    return;
+  }
+  draw->first = registers[MAXWELL_3D_VERTEX_FIRST];
+  const bool has_first =
+      (registers[MAXWELL_3D_VERTEX_NUMBER] & MAXWELL_3D_VERTEX_NUMBER_HAS_FIRST) != 0;
+  draw->vertex_number_offset = (int32_t)(has_first ? added : added - draw->first);
+}
+
+/* False if every triangle is culled. */
+static bool set_culling(const uint32_t *registers, Gpu_Command_Draw *draw) {
+  const bool flip = (registers[MAXWELL_3D_WINDOW_ORIGIN] & MAXWELL_3D_WINDOW_ORIGIN_FLIP) != 0;
+  const bool clockwise = registers[MAXWELL_3D_FRONT_FACE] == MAXWELL_3D_FRONT_FACE_CLOCKWISE;
+  draw->front_is_clockwise = clockwise == flip ? 1u : 0u;
+  draw->cull = GPU_DRAW_CULL_NONE;
+  if (!is_triangles(draw->topology) || !(registers[MAXWELL_3D_CULL_ENABLE] & 1u)) return true;
+  const uint32_t face = registers[MAXWELL_3D_CULL_FACE];
+  if (face == MAXWELL_3D_CULL_FACE_BOTH) return false;
+  draw->cull = face == MAXWELL_3D_CULL_FACE_FRONT ? GPU_DRAW_CULL_FRONT : GPU_DRAW_CULL_BACK;
+  return true;
+}
+
+static void *append(void *at, const void *items, size_t bytes) {
+  memcpy(at, items, bytes);
+  return (uint8_t *)at + bytes;
+}
+
+/* There is room for it. */
+static void write_draw(Gpu_Decoder *decoder, const Draw_Parts *parts, Gpu_Command_Draw *draw) {
+  draw->constant_count = parts->constant_count;
+  draw->stream_count = parts->stream_count;
+  draw->attribute_count = parts->attribute_count;
+  draw->range_count = parts->range_count;
+  const size_t range_bytes = parts->range_count * sizeof decoder->ranges[0];
+  const size_t constant_bytes = parts->constant_count * sizeof parts->constants[0];
+  const size_t stream_bytes = parts->stream_count * sizeof parts->streams[0];
+  const size_t attribute_bytes = parts->attribute_count * sizeof parts->attributes[0];
+  Gpu_Command_Draw *record = gpu_ring_reserve(
+      GPU_COMMAND_DRAW,
+      (uint32_t)(sizeof *record + range_bytes + constant_bytes + stream_bytes + attribute_bytes));
+  if (!record) return; /* as above */
+  draw->header = record->header;
+  *record = *draw;
+  void *at = append(record + 1, decoder->ranges, range_bytes);
+  at = append(at, parts->constants, constant_bytes);
+  at = append(at, parts->streams, stream_bytes);
+  (void)append(at, parts->attributes, attribute_bytes);
+  gpu_ring_commit();
+  decoder->unsettled = true;
+}
+
+static bool draw(Gpu_Decoder *decoder, Gpu_Channel *channel, bool indexed, uint32_t count) {
+  const uint32_t *registers = channel->registers[GPU_ENGINE_3D];
+  if (!room_for(1)) return false;
+  /* Nothing to see, whatever the rest of the state is. */
+  if (count == 0 || !(registers[MAXWELL_3D_RASTER_ENABLE] & 1u)) return true;
+
+  Gpu_Command_Draw draw = {.topology =
+                               registers[MAXWELL_3D_BEGIN] & MAXWELL_3D_BEGIN_TOPOLOGY_MASK,
+                           .color_mask = color_mask(registers),
+                           .instance = channel->instance,
+                           .flat_takes_last = registers[MAXWELL_3D_PROVOKING_VERTEX_LAST] & 1u};
+  if (draw.color_mask == 0 || !set_culling(registers, &draw)) return true;
+  if (!state_is_supported(channel, draw.topology, indexed) ||
+      !depth_clip(channel, &draw.depth_clip)) {
+    return true;
+  }
+  const uint32_t *target = draw_target(channel);
+  if (!target) return true;
+  const Target size = target_size(target, DRAW_PIXEL_BYTES);
+  const Span x = scissor_span(registers, 0, size.width);
+  const Span y = scissor_span(registers, 1, size.height);
+  if (x.first >= x.end || y.first >= y.end) return true;
+  if (size.width > TARGET_MAX_PIXELS || size.height > TARGET_MAX_PIXELS) {
+    log_once(channel, LOG_SIZE, "draw skipped: size of the color target", size.width);
+    return true;
+  }
+  draw.format = target[MAXWELL_3D_TARGET_FORMAT];
+  draw.width = size.width;
+  draw.height = size.height;
+  draw.scissor_x = x.first;
+  draw.scissor_y = y.first;
+  draw.scissor_width = x.end - x.first;
+  draw.scissor_height = y.end - y.first;
+  memcpy(draw.viewport_scale, registers + MAXWELL_3D_VIEWPORT_SCALE, sizeof draw.viewport_scale);
+  memcpy(draw.viewport_offset, registers + MAXWELL_3D_VIEWPORT_OFFSET, sizeof draw.viewport_offset);
+  set_vertex_numbers(registers, indexed, count, &draw);
+
+  Surface surface;
+  Placement place;
+  if (!target_surface(channel, target, DRAW_PIXEL_BYTES, 0, (Span){0, size.width},
+                      (Span){0, size.height}, &surface) ||
+      !resolve_surface(decoder, channel, &surface, VMM_PERM_RW, 0, &place)) {
+    return true;
+  }
+  draw.target = place.surface;
+  Draw_Parts parts = {.range_count = place.surface.range_count};
+  if ((indexed && !add_indices(decoder, channel, &parts, &draw)) ||
+      !add_program(decoder, channel, &parts, MAXWELL_3D_PROGRAM_VERTEX, &draw.programs[0]) ||
+      !add_program(decoder, channel, &parts, MAXWELL_3D_PROGRAM_FRAGMENT, &draw.programs[1]) ||
+      !add_vertices(decoder, channel, &parts, indexed, (uint64_t)draw.first + count)) {
+    return true;
+  }
+  add_constants(decoder, channel, &parts, VERTEX_GROUP, GPU_DRAW_STAGE_VERTEX);
+  add_constants(decoder, channel, &parts, FRAGMENT_GROUP, GPU_DRAW_STAGE_FRAGMENT);
+  if (parts.overflow) {
+    log_once(channel, LOG_SIZE, "draw skipped: memory in too many pieces", parts.range_count);
+    return true;
+  }
+  write_draw(decoder, &parts, &draw);
   return true;
 }
 
@@ -593,6 +1086,17 @@ static bool method_3d_effect(Gpu_Decoder *decoder, Gpu_Channel *channel, uint32_
     firmware_call(channel, method - MAXWELL_3D_FIRMWARE_CALL);
     return true;
   }
+  if (method - MAXWELL_3D_COMPACT_VERTEX_DRAW < MAXWELL_3D_COMPACT_VERTEX_DRAW_COUNT ||
+      method - MAXWELL_3D_COMPACT_INDEX_DRAW < MAXWELL_3D_COMPACT_INDEX_DRAW_COUNT) {
+    log_once(channel, LOG_DRAW, "draw in one method not implemented", method);
+    return true;
+  }
+  const uint32_t bind = method - MAXWELL_3D_BIND;
+  if (bind < MAXWELL_3D_BIND_GROUP_COUNT * MAXWELL_3D_BIND_REGISTERS &&
+      bind % MAXWELL_3D_BIND_REGISTERS == 0) {
+    bind_constants(channel, bind / MAXWELL_3D_BIND_REGISTERS, value);
+    return true;
+  }
   switch (method) {
     case MAXWELL_3D_MACRO_CODE_POINTER: channel->macro_memory.code_pointer = value; return true;
     case MAXWELL_3D_MACRO_CODE: macro_load_code(&channel->macro_memory, value); return true;
@@ -601,11 +1105,9 @@ static bool method_3d_effect(Gpu_Decoder *decoder, Gpu_Channel *channel, uint32_
     case MAXWELL_3D_SYNCPOINT:
       return increment_syncpoint(decoder, channel, value & MAXWELL_3D_SYNCPOINT_ID_MASK);
     case MAXWELL_3D_CLEAR: return clear(decoder, channel, value);
-    case MAXWELL_3D_BEGIN:
-    case MAXWELL_3D_DRAW_VERTEX_ARRAY:
-    case MAXWELL_3D_DRAW_INDEX_BUFFER:
-      log_once(channel, LOG_DRAW, "drawing not implemented", method);
-      return true;
+    case MAXWELL_3D_BEGIN: begin(channel, value); return true;
+    case MAXWELL_3D_DRAW_VERTEX_ARRAY: return draw(decoder, channel, false, value);
+    case MAXWELL_3D_DRAW_INDEX_BUFFER: return draw(decoder, channel, true, value);
     default: return shared_method(decoder, channel, GPU_ENGINE_3D, method, value);
   }
 }

@@ -4,129 +4,13 @@
 #include <string.h>
 
 #include "common/log.h"
-#include "gpu/block_linear.h"
 #include "gpu/completion.h"
 #include "gpu/maxwell.h"
+#include "gpu/surface.h"
 
-/* A GOB is 32 pieces of 16 bytes: the longest run of a row that is together
- * in memory. */
-#define PIECE_BYTES 16u
-/* Moved at a time. A multiple of every pixel size and of PIECE_BYTES. */
+/* Moved at a time. A multiple of every pixel size. */
 #define CHUNK_BYTES 1024u
 #define UNORM8_MAX 255u
-
-/* ------------------------------------------------------------------ */
-/* Surfaces.                                                            */
-/* ------------------------------------------------------------------ */
-
-/* A surface over checked ranges: every one is guest RAM. */
-typedef struct View {
-  const Gpu_Surface *surface;
-  const Gpu_Range *ranges;
-  uint64_t size; /* of all ranges */
-  /* The range used last, and where it starts in the surface's memory. */
-  uint32_t current;
-  uint64_t current_start;
-} View;
-
-static bool open_view(const Gpu_Surface *surface, const Gpu_Range *ranges,
-                      uint32_t record_ranges, View *out) {
-  if (surface->range_count == 0 || surface->range_count > GPU_COMMAND_MAX_RANGES ||
-      surface->first_range > record_ranges ||
-      surface->range_count > record_ranges - surface->first_range) {
-    return false;
-  }
-  *out = (View){.surface = surface, .ranges = ranges + surface->first_range};
-  for (uint32_t i = 0; i < surface->range_count; i++) {
-    uint8_t *host = NULL;
-    const Gpu_Range *range = &out->ranges[i];
-    if (range->size == 0 ||
-        vmm_layout_physical_to_host(range->guest_pa, range->size, &host).code != RESULT_OK) {
-      return false;
-    }
-    out->size += range->size;
-  }
-  return true;
-}
-
-/* Whether a rectangle, which is not empty, lies in the surface's memory. */
-static bool contains_rect(const View *view, const Gpu_Rect *rect) {
-  const Gpu_Surface *s = view->surface;
-  if (rect->width_bytes == 0 || rect->rows == 0) return false;
-  if (s->layout == GPU_SURFACE_PITCH) {
-    const int64_t first = (int64_t)s->row_zero + (int64_t)rect->y * s->pitch + rect->x_bytes;
-    const int64_t last = first + (int64_t)(rect->rows - 1u) * s->pitch;
-    const int64_t low = first < last ? first : last;
-    const int64_t high = first < last ? last : first;
-    return low >= 0 && high <= (int64_t)view->size &&
-           rect->width_bytes <= (uint64_t)((int64_t)view->size - high);
-  }
-  if (s->layout != GPU_SURFACE_BLOCK_LINEAR || s->pitch <= 0) return false;
-  const uint64_t needed = block_linear_size((uint32_t)s->pitch, s->rows, s->block_height_log2);
-  return needed != 0 && needed <= view->size &&
-         (uint64_t)rect->x_bytes + rect->width_bytes <= (uint32_t)s->pitch &&
-         (uint64_t)rect->y + rect->rows <= s->rows;
-}
-
-/* Rows that overlap would let a small record write without end. */
-static bool rows_are_apart(const View *view, const Gpu_Rect *rect) {
-  const int64_t pitch = view->surface->pitch;
-  return view->surface->layout == GPU_SURFACE_BLOCK_LINEAR || rect->rows == 1 ||
-         (pitch < 0 ? -pitch : pitch) >= (int64_t)rect->width_bytes;
-}
-
-/* The host memory at `offset` of the surface's memory, and in *out_size how
- * much of the `wanted` bytes is together there. */
-static uint8_t *memory_at(View *view, uint64_t offset, uint32_t wanted, uint32_t *out_size) {
-  while (offset < view->current_start) {
-    view->current--;
-    view->current_start -= view->ranges[view->current].size;
-  }
-  while (offset - view->current_start >= view->ranges[view->current].size) {
-    view->current_start += view->ranges[view->current].size;
-    view->current++;
-  }
-  const Gpu_Range *range = &view->ranges[view->current];
-  const uint64_t into = offset - view->current_start;
-  *out_size = range->size - into < wanted ? (uint32_t)(range->size - into) : wanted;
-  uint8_t *host = NULL;
-  (void)vmm_layout_physical_to_host(range->guest_pa + into, *out_size, &host);
-  return host;
-}
-
-/* Where byte `x` of row `y` is, and in *out_size how much of the row is
- * together from there. */
-static uint64_t offset_of(const Gpu_Surface *s, uint32_t x, uint32_t y, uint32_t wanted,
-                          uint32_t *out_size) {
-  if (s->layout == GPU_SURFACE_PITCH) {
-    *out_size = wanted;
-    return (uint64_t)((int64_t)s->row_zero + (int64_t)y * s->pitch + x);
-  }
-  const uint32_t in_piece = x % PIECE_BYTES;
-  *out_size = wanted < PIECE_BYTES - in_piece ? wanted : PIECE_BYTES - in_piece;
-  return block_linear_gob_offset((uint32_t)s->pitch, s->block_height_log2, x, y) +
-         block_linear_offset_in_gob(x % BLOCK_LINEAR_GOB_WIDTH_BYTES, y % BLOCK_LINEAR_GOB_ROWS);
-}
-
-typedef enum Direction { READ_SURFACE, WRITE_SURFACE } Direction;
-
-static void move_row(View *view, uint32_t x, uint32_t y, uint8_t *buffer, uint32_t bytes,
-                     Direction direction) {
-  while (bytes > 0) {
-    uint32_t run = 0;
-    const uint64_t offset = offset_of(view->surface, x, y, bytes, &run);
-    uint32_t size = 0;
-    uint8_t *memory = memory_at(view, offset, run, &size);
-    if (direction == WRITE_SURFACE) {
-      memcpy(memory, buffer, size);
-    } else {
-      memcpy(buffer, memory, size);
-    }
-    x += size;
-    buffer += size;
-    bytes -= size;
-  }
-}
 
 /* ------------------------------------------------------------------ */
 /* Clear values.                                                        */
@@ -302,17 +186,16 @@ static bool run_write(const Gpu_Command_Header *header) {
       data_bytes > bytes - range_bytes) {
     return false;
   }
-  View view;
-  if (!open_view(&record->destination, ranges, record->destination.range_count, &view) ||
-      !contains_rect(&view, &record->rect)) {
+  Gpu_Surface_View view;
+  if (!gpu_surface_open(&record->destination, ranges, record->destination.range_count, &view) ||
+      !gpu_surface_contains(&view, &record->rect)) {
     return false;
   }
   uint8_t data[GPU_COMMAND_MAX_INLINE_BYTES];
   memcpy(data, (const uint8_t *)ranges + range_bytes, data_bytes);
   for (uint32_t row = 0; row < record->rect.rows; row++) {
-    move_row(&view, record->rect.x_bytes, record->rect.y + row,
-             data + (size_t)row * record->rect.width_bytes, record->rect.width_bytes,
-             WRITE_SURFACE);
+    gpu_surface_write(&view, record->rect.x_bytes, record->rect.y + row,
+                      data + (size_t)row * record->rect.width_bytes, record->rect.width_bytes);
   }
   return true;
 }
@@ -325,11 +208,11 @@ static bool run_copy(const Gpu_Command_Header *header) {
   const uint32_t range_count = (uint32_t)(bytes / sizeof(Gpu_Range));
   const Gpu_Rect *to = &record->destination_rect;
   const Gpu_Rect from = {record->source_x_bytes, record->source_y, to->width_bytes, to->rows};
-  View source, destination;
-  if (!open_view(&record->source, ranges, range_count, &source) ||
-      !open_view(&record->destination, ranges, range_count, &destination) ||
-      !contains_rect(&source, &from) || !contains_rect(&destination, to) ||
-      !rows_are_apart(&destination, to)) {
+  Gpu_Surface_View source, destination;
+  if (!gpu_surface_open(&record->source, ranges, range_count, &source) ||
+      !gpu_surface_open(&record->destination, ranges, range_count, &destination) ||
+      !gpu_surface_contains(&source, &from) || !gpu_surface_contains(&destination, to) ||
+      !gpu_surface_rows_are_apart(&destination, to)) {
     return false;
   }
   uint8_t chunk[CHUNK_BYTES];
@@ -337,8 +220,8 @@ static bool run_copy(const Gpu_Command_Header *header) {
     for (uint32_t done = 0; done < to->width_bytes;) {
       const uint32_t left = to->width_bytes - done;
       const uint32_t size = left < sizeof chunk ? left : (uint32_t)sizeof chunk;
-      move_row(&source, from.x_bytes + done, from.y + row, chunk, size, READ_SURFACE);
-      move_row(&destination, to->x_bytes + done, to->y + row, chunk, size, WRITE_SURFACE);
+      gpu_surface_read(&source, from.x_bytes + done, from.y + row, chunk, size);
+      gpu_surface_write(&destination, to->x_bytes + done, to->y + row, chunk, size);
       done += size;
     }
   }
@@ -364,9 +247,9 @@ static bool run_clear(const Gpu_Command_Header *header) {
   const uint64_t width = (uint64_t)record->width * pixel.size;
   if (x > UINT32_MAX || width > UINT32_MAX) return false;
   const Gpu_Rect rect = {(uint32_t)x, record->y, (uint32_t)width, record->height};
-  View view;
-  if (!open_view(&record->target, ranges, (uint32_t)(bytes / sizeof(Gpu_Range)), &view) ||
-      !contains_rect(&view, &rect) || !rows_are_apart(&view, &rect)) {
+  Gpu_Surface_View view;
+  if (!gpu_surface_open(&record->target, ranges, (uint32_t)(bytes / sizeof(Gpu_Range)), &view) ||
+      !gpu_surface_contains(&view, &rect) || !gpu_surface_rows_are_apart(&view, &rect)) {
     return false;
   }
   uint8_t pattern[CHUNK_BYTES], mask[CHUNK_BYTES], chunk[CHUNK_BYTES];
@@ -380,16 +263,23 @@ static bool run_clear(const Gpu_Command_Header *header) {
       const uint32_t left = rect.width_bytes - done;
       const uint32_t size = left < CHUNK_BYTES ? left : CHUNK_BYTES;
       if (!full) {
-        move_row(&view, rect.x_bytes + done, rect.y + row, chunk, size, READ_SURFACE);
+        gpu_surface_read(&view, rect.x_bytes + done, rect.y + row, chunk, size);
         for (uint32_t i = 0; i < size; i++) {
           chunk[i] = (uint8_t)((chunk[i] & ~mask[i]) | pattern[i]);
         }
       }
-      move_row(&view, rect.x_bytes + done, rect.y + row, full ? pattern : chunk, size,
-               WRITE_SURFACE);
+      gpu_surface_write(&view, rect.x_bytes + done, rect.y + row, full ? pattern : chunk, size);
       done += size;
     }
   }
+  return true;
+}
+
+/* Nothing here draws. A program that does would repeat this without end. */
+static bool skip_draw(const Gpu_Command_Header *header) {
+  static bool logged = false;
+  if (!logged) log_warn("[gpu] draw of %u bytes skipped: no renderer; logged once", header->size);
+  logged = true;
   return true;
 }
 
@@ -413,6 +303,8 @@ uint32_t gpu_executor_run(uint32_t max_records) {
       case GPU_COMMAND_WRITE: valid = run_write(header); break;
       case GPU_COMMAND_COPY: valid = run_copy(header); break;
       case GPU_COMMAND_CLEAR_COLOR: valid = run_clear(header); break;
+      case GPU_COMMAND_DRAW: valid = skip_draw(header); break;
+      case GPU_COMMAND_BARRIER: valid = true; break; /* nothing is drawn */
       case GPU_COMMAND_PAD: /* gpu_ring_peek skips it */
       default: break;
     }
