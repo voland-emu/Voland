@@ -65,6 +65,7 @@ typedef enum Reason {
   REASON_DEPTH_TARGET,
   REASON_DEPTH_TEST,
   REASON_BLEND,
+  REASON_TEXTURE,
 } Reason;
 
 /* A program in guest memory, known by its bytes in the pool. */
@@ -73,7 +74,7 @@ typedef struct Program {
   uint32_t pool_offset, bytes;
   bool whole_window; /* `bytes` is all there was: no end was found */
   bool usable; /* false: it could not be translated, and was logged */
-  bool reads_vertex_index, reads_depth, has_color;
+  bool reads_vertex_index, reads_depth, has_color, samples;
   uint32_t inputs; /* bit per attribute */
   uint32_t constant_buffers;
   uint32_t constant_bytes[SHADER_CONSTANT_BUFFER_COUNT];
@@ -626,6 +627,7 @@ static bool refuse(Guest_Draw *g, Reason reason, const char *what, uint32_t deta
 static void describe_program(Program *program, const Shader_Program *translated) {
   program->reads_vertex_index = translated->reads_vertex_index;
   program->has_color = translated->color_outputs != 0;
+  program->samples = translated->texture_count != 0;
   program->constant_buffers = translated->constant_buffers;
   memcpy(program->constant_bytes, translated->constant_bytes, sizeof program->constant_bytes);
   memcpy(program->interpolation, translated->interpolation, sizeof program->interpolation);
@@ -917,6 +919,9 @@ static bool plan_viewport(Guest_Draw *g, const Gpu_Command_Draw *record, Plan *p
 
 static bool plan_programs(Guest_Draw *g, const Gpu_Command_Draw *record, const Plan *plan) {
   const Program *fragment = plan->programs[GPU_DRAW_STAGE_FRAGMENT];
+  for (uint32_t i = 0; i < STAGES; i++) {
+    if (plan->programs[i]->samples) return refuse(g, REASON_TEXTURE, "a program with textures", i);
+  }
   for (uint32_t i = 0; i < SHADER_GENERIC_COUNT; i++) {
     if (fragment->interpolation[i] == SHADER_INTERPOLATION_FLAT && record->flat_takes_last &&
         record->topology != MAXWELL_TOPOLOGY_POINTS) {

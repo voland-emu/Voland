@@ -112,6 +112,11 @@ static const Vector VECTORS[] = {
     {"ipa w", F, SA_IPA_PASS(1, SA_POSITION + 12), OPERATION(INTERPOLATE, 1, .offset = 0x7C)},
 };
 
+/* Sampling at registers (2, 3), or as the case says. */
+#define SAMPLE(d, high, mask, n, how, ...)                                               \
+  {.op = SHADER_OP_SAMPLE, .destination = (d), .destination_high = (high), .count = (n), \
+   .components = (mask), .detail = SHADER_DETAIL_##how, .sources = {__VA_ARGS__}}
+
 /* Attributes 0, 1, 2, 3, 31 of a fragment program: perspective, linear,
  * flat, x flat with the rest perspective, linear. */
 static void begin(Assembled *program, Shader_Stage stage) {
@@ -140,7 +145,8 @@ static bool same_operand(const Shader_Operand *a, const Shader_Operand *b) {
 static bool same_operation(const Shader_Operation *a, const Shader_Operation *b) {
   return a->op == b->op && a->destination == b->destination && a->saturate == b->saturate &&
          a->wrap == b->wrap && a->count == b->count && a->buffer == b->buffer &&
-         a->shift == b->shift && a->offset == b->offset &&
+         a->shift == b->shift && a->components == b->components &&
+         a->destination_high == b->destination_high && a->detail == b->detail && a->offset == b->offset &&
          same_operand(&a->sources[0], &b->sources[0]) &&
          same_operand(&a->sources[1], &b->sources[1]) &&
          same_operand(&a->sources[2], &b->sources[2]);
@@ -174,6 +180,103 @@ static void test_vectors(void) {
     sa_op(&program, SA_EXIT);
     CHECK_CODE(decompile(vector->stage, &program), RESULT_NOT_IMPLEMENTED);
   }
+}
+
+typedef struct Sample_Vector {
+  const char *name;
+  uint64_t word;
+  Shader_Operation expected;
+} Sample_Vector;
+#define NO_REG REG(255)
+
+static const Sample_Vector SAMPLES[] = {
+    {"tex", SA_TEX(4, 2, 9, 0, 15), SAMPLE(4, 6, 15, 4, AUTOMATIC, REG(2), REG(3))},
+    {"tex lz", SA_TEX(4, 2, 9, 0, 15) | SA_TEX_LZ, SAMPLE(4, 6, 15, 4, ZERO, REG(2), REG(3))},
+    {"tex lb", SA_TEX(4, 2, 9, 0, 15) | SA_TEX_LB, SAMPLE(4, 6, 15, 4, BIAS, REG(2), REG(3), REG(9))},
+    {"tex ll", SA_TEX(4, 2, 9, 0, 15) | SA_TEX_LL, SAMPLE(4, 6, 15, 4, LEVEL, REG(2), REG(3), REG(9))},
+    {"tex ll rz", SA_TEX(4, 2, 255, 0, 15) | SA_TEX_LL, SAMPLE(4, 6, 15, 4, LEVEL, REG(2), REG(3), NO_REG)},
+    {"tex nodep", SA_TEX(4, 2, 9, 0, 15) | SA_AT(1, 49), SAMPLE(4, 6, 15, 4, AUTOMATIC, REG(2), REG(3))},
+    {"tex rz", SA_TEX(4, 255, 9, 0, 15), SAMPLE(4, 6, 15, 4, AUTOMATIC, NO_REG, NO_REG)},
+    {"tex into itself", SA_TEX(2, 2, 3, 0, 15) | SA_TEX_LB, SAMPLE(2, 4, 15, 4, BIAS, REG(2), REG(3), REG(3))},
+    {"tex to r254", SA_TEX(251, 2, 9, 0, 15), SAMPLE(251, 253, 15, 4, AUTOMATIC, REG(2), REG(3))},
+    {"tex x to r254", SA_TEX(254, 2, 9, 0, 1), SAMPLE(254, 255, 1, 1, AUTOMATIC, REG(2), REG(3))},
+    {"texs", SA_TEXS(1, 7, 2, 9, 0, 1, 4), SAMPLE(1, 7, 15, 4, AUTOMATIC, REG(2), REG(9))},
+    {"texs lz", SA_TEXS(1, 7, 2, 9, 0, 2, 4), SAMPLE(1, 7, 15, 4, ZERO, REG(2), REG(9))},
+    {"texs ll", SA_TEXS(1, 7, 2, 9, 0, 3, 4), SAMPLE(1, 7, 15, 4, LEVEL, REG(2), REG(3), REG(9))},
+    {"texs nodep", SA_TEXS(1, 7, 2, 9, 0, 1, 4) | SA_AT(1, 49), SAMPLE(1, 7, 15, 4, AUTOMATIC, REG(2), REG(9))},
+    {"texs rgb", SA_TEXS(1, 254, 2, 9, 0, 1, 0), SAMPLE(1, 254, 7, 3, AUTOMATIC, REG(2), REG(9))},
+    {"texs rga", SA_TEXS(1, 7, 2, 9, 0, 1, 1), SAMPLE(1, 7, 11, 3, AUTOMATIC, REG(2), REG(9))},
+    {"texs rba", SA_TEXS(1, 7, 2, 9, 0, 1, 2), SAMPLE(1, 7, 13, 3, AUTOMATIC, REG(2), REG(9))},
+    {"texs gba", SA_TEXS(1, 7, 2, 9, 0, 1, 3), SAMPLE(1, 7, 14, 3, AUTOMATIC, REG(2), REG(9))},
+    {"texs high only", SA_TEXS(255, 7, 2, 9, 0, 1, 4), SAMPLE(255, 7, 15, 4, AUTOMATIC, REG(2), REG(9))},
+    {"texs r", SA_TEXS(254, 255, 2, 9, 0, 1, 0), SAMPLE(254, 255, 1, 1, AUTOMATIC, REG(2), REG(9))},
+    {"texs g", SA_TEXS(1, 255, 2, 9, 0, 1, 1), SAMPLE(1, 255, 2, 1, AUTOMATIC, REG(2), REG(9))},
+    {"texs b", SA_TEXS(1, 255, 2, 9, 0, 1, 2), SAMPLE(1, 255, 4, 1, AUTOMATIC, REG(2), REG(9))},
+    {"texs a", SA_TEXS(1, 255, 2, 9, 0, 1, 3), SAMPLE(1, 255, 8, 1, AUTOMATIC, REG(2), REG(9))},
+    {"texs rg", SA_TEXS(1, 255, 2, 9, 0, 1, 4), SAMPLE(1, 255, 3, 2, AUTOMATIC, REG(2), REG(9))},
+    {"texs ra", SA_TEXS(1, 255, 2, 9, 0, 1, 5), SAMPLE(1, 255, 9, 2, AUTOMATIC, REG(2), REG(9))},
+    {"texs ga", SA_TEXS(1, 255, 2, 9, 0, 1, 6), SAMPLE(1, 255, 10, 2, AUTOMATIC, REG(2), REG(9))},
+    {"texs ba", SA_TEXS(1, 255, 2, 9, 0, 1, 7), SAMPLE(1, 255, 12, 2, AUTOMATIC, REG(2), REG(9))},
+};
+
+static void check_sample(const char *name, Shader_Stage stage, uint64_t word,
+                         const Shader_Operation *expected) {
+  Assembled program;
+  begin(&program, stage);
+  sa_op(&program, word);
+  sa_op(&program, SA_EXIT);
+  const Error error = decompile(stage, &program);
+  const uint32_t operations = expected ? 2 : 1;
+  if (!error_is_ok(error) || g_program.operation_count != operations ||
+      (expected && !same_operation(&g_program.operations[0], expected))) {
+    fprintf(stderr, "sample \"%s\": %s\n", name, error.message ? error.message : "differs");
+    CHECK(false);
+  }
+  CHECK(g_program.texture_count == operations - 1);
+}
+
+static void test_samples(void) {
+  Assembled program;
+  for (size_t i = 0; i < sizeof SAMPLES / sizeof SAMPLES[0]; i++) {
+    check_sample(SAMPLES[i].name, F, SAMPLES[i].word, &SAMPLES[i].expected);
+    check_sample(SAMPLES[i].name, V, SAMPLES[i].word, &SAMPLES[i].expected);
+    check_sample("never", F, SAMPLES[i].word | SA_NEVER, NULL);
+    begin(&program, F);
+    sa_op(&program, SAMPLES[i].word & ~SA_AT(1, 16));
+    sa_op(&program, SA_EXIT);
+    CHECK_CODE(decompile(F, &program), RESULT_NOT_IMPLEMENTED);
+  }
+  for (uint32_t mask = 0; mask < 16; mask++) {
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < 4; i++) count += mask >> i & 1u;
+    const Shader_Operation expected = {
+        .op = SHADER_OP_SAMPLE, .destination = 20, .destination_high = count > 2 ? 22 : 255,
+        .count = (uint8_t)count, .components = (uint8_t)mask, .sources = {REG(2), REG(3)}};
+    check_sample("mask", F, SA_TEX(20, 2, 9, 0, mask), mask ? &expected : NULL);
+    check_sample("dropped", F, SA_TEX(255, 2, 9, 0, mask), NULL);
+  }
+  check_sample("dropped", F, SA_TEXS(255, 255, 2, 9, 0, 1, 4), NULL);
+
+  /* Handles: each once, in order, from either instruction; at most 16. */
+  begin(&program, F);
+  sa_op(&program, SA_TEX(4, 2, 9, 0x1FFF, 15));
+  sa_op(&program, SA_TEXS(4, 6, 2, 9, 3, 1, 4));
+  sa_op(&program, SA_TEX(4, 2, 9, 3, 15));
+  sa_op(&program, SA_TEX(4, 2, 9, 0x1FFF, 1));
+  for (uint32_t i = 0; i < 14; i++) sa_op(&program, SA_TEX(4, 2, 9, 100 + i, 15));
+  Assembled more = program;
+  sa_op(&program, SA_EXIT);
+  CHECK_OK(decompile(F, &program));
+  CHECK(g_program.texture_count == 16 && g_program.textures[0] == 0x7FFC &&
+        g_program.textures[1] == 12 && g_program.textures[2] == 400 &&
+        g_program.textures[15] == 452);
+  static const uint8_t k_numbers[] = {0, 1, 1, 0, 2, 3};
+  for (uint32_t i = 0; i < 6; i++) CHECK(g_program.operations[i].buffer == k_numbers[i]);
+  CHECK(g_program.constant_buffers == 0); /* which buffer it is, the channel says */
+  sa_op(&more, SA_TEX(4, 2, 9, 99, 15));
+  sa_op(&more, SA_EXIT);
+  CHECK_CODE(decompile(F, &more), RESULT_NOT_IMPLEMENTED);
+  CHECK(g_program.failed_word == SA_TEX(4, 2, 9, 99, 15));
 }
 
 typedef struct Refused {
@@ -246,7 +349,34 @@ static const Refused REFUSED[] = {
     {"exit if rgt", F, SA_EXIT | 0x10},
     {"kil", F, SA_OP(0xE330, 15)},
     {"bra", V, SA_OP(0xE240, 15)},
-    {"tex", F, SA_OP(0xC038, 0)},
+    {"tex 1d", F, SA_OP(0xC038, 0)},
+    {"tex 3d", F, SA_TEX(1, 2, 3, 0, 15) ^ SA_AT(3, 29)},
+    {"tex cube", F, SA_TEX(1, 2, 3, 0, 15) | SA_AT(2, 29)},
+    {"tex array", F, SA_TEX(1, 2, 3, 0, 15) | SA_AT(1, 28)},
+    {"tex ndv", F, SA_TEX(1, 2, 3, 0, 15) | SA_AT(1, 35)},
+    {"tex dc", F, SA_TEX(1, 2, 3, 0, 15) | SA_AT(1, 50)},
+    {"tex aoffi", F, SA_TEX(1, 2, 3, 0, 15) | SA_AT(1, 54)},
+    {"tex lod 4", F, SA_TEX(1, 2, 3, 0, 15) | SA_AT(4, 55)},
+    {"tex lod 5", F, SA_TEX(1, 2, 3, 0, 15) | SA_AT(5, 55)},
+    {"tex lba", F, SA_TEX(1, 2, 3, 0, 15) | SA_AT(6, 55)},
+    {"tex lla", F, SA_TEX(1, 2, 3, 0, 15) | SA_AT(7, 55)},
+    {"tex past r254", F, SA_TEX(252, 2, 3, 0, 15)},
+    {"tex past r254, two", F, SA_TEX(254, 2, 3, 0, 5)},
+    {"tex from past r254", F, SA_TEX(1, 254, 3, 0, 15)},
+    {"texs f16", F, SA_TEXS(1, 3, 2, 5, 0, 1, 4) ^ SA_AT(1, 59)},
+    {"texs 1d", F, SA_TEXS(1, 3, 2, 5, 0, 0, 4)},
+    {"texs 2d dc", F, SA_TEXS(1, 3, 2, 5, 0, 4, 4)},
+    {"texs 2d array", F, SA_TEXS(1, 3, 2, 5, 0, 7, 4)},
+    {"texs 3d", F, SA_TEXS(1, 3, 2, 5, 0, 10, 4)},
+    {"texs cube", F, SA_TEXS(1, 3, 2, 5, 0, 12, 4)},
+    {"texs components 5", F, SA_TEXS(1, 3, 2, 5, 0, 1, 5)},
+    {"texs components 6", F, SA_TEXS(1, 3, 2, 5, 0, 1, 6)},
+    {"texs components 7", F, SA_TEXS(1, 3, 2, 5, 0, 1, 7)},
+    {"texs past r254", F, SA_TEXS(254, 3, 2, 5, 0, 1, 4)},
+    {"texs past r254, high", F, SA_TEXS(1, 254, 2, 5, 0, 1, 4)},
+    {"texs ll from past r254", F, SA_TEXS(1, 3, 254, 5, 0, 3, 4)},
+    {"tex b", F, SA_TEX(1, 2, 3, 0, 15) ^ SA_AT(0x1E80, 48)}, /* a handle from a register */
+    {"tlds", F, SA_TEXS(1, 3, 2, 5, 0, 1, 4) ^ SA_AT(1, 57)}, /* a texel fetch */
     {"zero", V, 0},
     {"ones", V, UINT64_MAX},
 };
@@ -442,6 +572,81 @@ static void test_text(void) {
   CHECK_CODE(wgsl_write(&g_program, &most, g_text, 1, NULL), RESULT_INVALID_ARGUMENT);
 }
 
+/* The lines that sampling makes, and the declarations. */
+static void expect_sample(Shader_Stage stage, const Wgsl_Interface *shape, uint64_t word,
+                          const char *lines) {
+  Assembled program;
+  uint32_t bytes = 0;
+  begin(&program, stage);
+  sa_op(&program, word);
+  sa_op(&program, SA_EXIT);
+  CHECK_OK(decompile(stage, &program));
+  CHECK_OK(wgsl_write(&g_program, shape, g_text, sizeof g_text, &bytes));
+  if (!strstr(g_text, lines)) fprintf(stderr, "no:\n%swrote:\n%s\n", lines, g_text);
+  CHECK(strstr(g_text, lines) != NULL);
+  CHECK(strstr(g_text, stage == V ? "@group(3) @binding(0) var t0: texture_2d<f32>;\n"
+                                    "@group(3) @binding(1) var s0: sampler;\n"
+                                  : "@group(3) @binding(32) var t0: texture_2d<f32>;\n"
+                                    "@group(3) @binding(33) var s0: sampler;\n"));
+}
+
+static void test_sample_text(void) {
+#define RGBA {TEXTURE_SWIZZLE_RED, TEXTURE_SWIZZLE_GREEN, TEXTURE_SWIZZLE_BLUE, TEXTURE_SWIZZLE_ALPHA}
+#define AT(u, v) "vec2<f32>(bitcast<f32>(" u "), bitcast<f32>(" v "))"
+  const Wgsl_Interface plain = {.textures = {{.swizzle = RGBA}}};
+  const Wgsl_Interface biased = {.textures = {{.swizzle = RGBA, .lod_bias = -384}}};
+  const Wgsl_Interface swizzled = {
+      .textures = {{.swizzle = {TEXTURE_SWIZZLE_ALPHA, TEXTURE_SWIZZLE_ZERO, TEXTURE_SWIZZLE_ONE,
+                                TEXTURE_SWIZZLE_RED}}}};
+  expect_sample(F, &plain, SA_TEX(2, 2, 3, 5, 15),
+                "  texel = textureSample(t0, s0, " AT("r2", "r3") ");\n"
+                "  r2 = bitcast<u32>(texel.x);\n  r3 = bitcast<u32>(texel.y);\n"
+                "  r4 = bitcast<u32>(texel.z);\n  r5 = bitcast<u32>(texel.w);\n");
+  expect_sample(F, &swizzled, SA_TEXS(1, 7, 2, 9, 0, 1, 4),
+                "  texel = textureSample(t0, s0, " AT("r2", "r9") ");\n"
+                "  r1 = bitcast<u32>(texel.w);\n  r2 = 0u;\n"
+                "  r7 = 0x3f800000u;\n  r8 = bitcast<u32>(texel.x);\n");
+  expect_sample(F, &plain, SA_TEXS(255, 7, 2, 9, 0, 2, 3),
+                "  texel = textureSampleLevel(t0, s0, " AT("r2", "r9") ", 0.00000000);\n"
+                "  r7 = bitcast<u32>(texel.w);\n");
+  expect_sample(F, &biased, SA_TEX(1, 2, 9, 0, 1),
+                "  texel = textureSampleBias(t0, s0, " AT("r2", "r3")
+                ", clamp(-1.50000000, -16.0, 15.99));\n  r1 =");
+  expect_sample(F, &plain, SA_TEX(1, 2, 9, 0, 1) | SA_TEX_LB,
+                "  texel = textureSampleBias(t0, s0, " AT("r2", "r3")
+                ", clamp(bitcast<f32>(r9), -16.0, 15.99));\n");
+  expect_sample(F, &biased, SA_TEX(1, 2, 9, 0, 1) | SA_TEX_LB,
+                "  texel = textureSampleBias(t0, s0, " AT("r2", "r3")
+                ", clamp(bitcast<f32>(r9) + -1.50000000, -16.0, 15.99));\n");
+  expect_sample(F, &biased, SA_TEX(1, 2, 9, 0, 1) | SA_TEX_LL,
+                "  texel = textureSampleLevel(t0, s0, " AT("r2", "r3")
+                ", bitcast<f32>(r9) + -1.50000000);\n");
+  expect_sample(F, &biased, SA_TEX(1, 255, 9, 0, 1) | SA_TEX_LZ,
+                "  texel = textureSampleLevel(t0, s0, " AT("rz", "rz") ", -1.50000000);\n");
+  /* No neighbors, no automatic level. */
+  expect_sample(V, &plain, SA_TEX(1, 2, 9, 0, 1),
+                "  texel = textureSampleLevel(t0, s0, " AT("r2", "r3") ", 0.00000000);\n");
+  expect_sample(V, &plain, SA_TEX(1, 2, 9, 0, 1) | SA_TEX_LB,
+                "  texel = textureSampleLevel(t0, s0, " AT("r2", "r3") ", bitcast<f32>(r9));\n");
+
+  /* Bindings: every one of both stages has its own. */
+  uint64_t taken = 0;
+  for (uint32_t i = 0; i < 2 * SHADER_TEXTURE_COUNT; i++) {
+    const uint32_t stage = i / SHADER_TEXTURE_COUNT, n = i % SHADER_TEXTURE_COUNT;
+    CHECK((taken >> WGSL_TEXTURE_BINDING(stage, n) & 1u) == 0);
+    taken |= 1ull << WGSL_TEXTURE_BINDING(stage, n);
+    CHECK((taken >> WGSL_SAMPLER_BINDING(stage, n) & 1u) == 0);
+    taken |= 1ull << WGSL_SAMPLER_BINDING(stage, n);
+  }
+  const Wgsl_Interface bad[] = {{.textures = {[15] = {.swizzle = {0, 0, 0, 6}}}},
+                                {.textures = {{.lod_bias = 32 * 256 + 1}}},
+                                {.textures = {{.lod_bias = -32 * 256 - 1}}}};
+  uint32_t bytes;
+  for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+    CHECK_CODE(wgsl_write(&g_program, &bad[i], g_text, sizeof g_text, &bytes), RESULT_INVALID_ARGUMENT);
+  }
+}
+
 /* The longest program there can be still fits WGSL_MAX_BYTES. */
 static void test_longest(void) {
   static uint8_t bytes[SHADER_MAX_BYTES];
@@ -495,12 +700,14 @@ static void test_random(void) {
 
 int main(void) {
   test_vectors();
+  test_samples();
   test_refused();
   test_usage();
   test_headers();
   test_longest();
   test_random();
   test_text();
+  test_sample_text();
   printf("[" CHECK_NAME "] ok\n");
   return 0;
 }

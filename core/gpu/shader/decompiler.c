@@ -47,6 +47,8 @@
 #define IMMEDIATE_FLOAT_SHIFT 12u
 #define LONG_IMMEDIATE_BITS 32u
 #define CONDITION_ALWAYS 0xFu
+#define TEXTURE_BIT 36u /* where its handle is, in words */
+#define TEXTURE_BITS 13u
 
 #define FLOAT_SIGN 0x80000000u
 #define BIT(n) (1ull << (n))
@@ -414,6 +416,131 @@ static bool decode_interpolate(Decoder *decoder) {
   return true;
 }
 
+/* The texture whose handle is at a word of the handles' buffer, by its number
+ * in `textures`. False if there are too many. */
+static bool texture_number(Shader_Program *program, uint32_t word, uint8_t *out) {
+  const uint32_t offset = word * (uint32_t)sizeof(uint32_t);
+  uint32_t i = 0;
+  while (i < program->texture_count && program->textures[i] != offset) i++;
+  if (i == SHADER_TEXTURE_COUNT) return false;
+  if (i == program->texture_count) program->textures[program->texture_count++] = offset;
+  *out = (uint8_t)i;
+  return true;
+}
+
+/* What a sampling instruction says, however it is encoded. */
+typedef struct Sample {
+  uint32_t components; /* bit per component */
+  uint32_t destination, destination_high;
+  Shader_Operand u, v, amount; /* `amount`: the bias or the level */
+  Shader_Detail detail;
+} Sample;
+
+static uint32_t count_bits(uint32_t value) {
+  uint32_t count = 0;
+  for (; value != 0; value &= value - 1) count++;
+  return count;
+}
+
+static bool append_sample(Decoder *decoder, const Sample *sample) {
+  const uint32_t count = count_bits(sample->components);
+  const uint32_t low = count < 2 ? count : 2;
+  /* A register and the one after it: 255 is alone only as a whole pair. */
+  if (!registers_exist(sample->destination, low) ||
+      (count > low && !registers_exist(sample->destination_high, count - low))) {
+    return false;
+  }
+  const bool dropped = (low == 0 || sample->destination == SHADER_REGISTER_ZERO) &&
+                       (count == low || sample->destination_high == SHADER_REGISTER_ZERO);
+  if (dropped) return true;
+  uint8_t number;
+  if (!texture_number(decoder->program,
+                      field(decoder->word, TEXTURE_BIT, TEXTURE_BITS), &number)) {
+    return false;
+  }
+  Shader_Operation *operation = append(decoder, SHADER_OP_SAMPLE);
+  operation->count = (uint8_t)count;
+  operation->components = (uint8_t)sample->components;
+  operation->destination = (uint8_t)sample->destination;
+  operation->destination_high =
+      count > low ? (uint8_t)sample->destination_high : (uint8_t)SHADER_REGISTER_ZERO;
+  operation->buffer = number;
+  operation->detail = (uint8_t)sample->detail;
+  operation->sources[0] = sample->u;
+  operation->sources[1] = sample->v;
+  if (sample->detail == SHADER_DETAIL_BIAS || sample->detail == SHADER_DETAIL_LEVEL) {
+    operation->sources[2] = sample->amount;
+  }
+  return true;
+}
+
+/* The coordinates' second register, behind the first. False: there is none. */
+static bool next_register(const Shader_Operand *first, Shader_Operand *out) {
+  *out = *first;
+  if (first->value != SHADER_REGISTER_ZERO) out->value++;
+  return registers_exist(first->value, 2);
+}
+
+/* Every form, with fields for all there is. */
+static bool decode_sample(Decoder *decoder) {
+  enum { DIMENSION_2D = 1 };
+  static const Shader_Detail k_details[] = {SHADER_DETAIL_AUTOMATIC, SHADER_DETAIL_ZERO,
+                                            SHADER_DETAIL_BIAS, SHADER_DETAIL_LEVEL};
+  const uint32_t detail = field(decoder->word, 55, 3);
+  if (detail >= sizeof(k_details) / sizeof(k_details[0]) ||
+      field(decoder->word, 29, 2) != DIMENSION_2D) {
+    return false;
+  }
+  Sample sample = {.components = field(decoder->word, 31, COMPONENTS),
+                   .destination = field(decoder->word, DESTINATION_BIT, REGISTER_BITS),
+                   .u = register_operand(decoder, SOURCE_A_BIT),
+                   .amount = register_operand(decoder, SOURCE_B_BIT),
+                   .detail = k_details[detail]};
+  if (!next_register(&sample.u, &sample.v)) return false;
+  /* All results behind one another. */
+  if (!registers_exist(sample.destination, count_bits(sample.components))) return false;
+  sample.destination_high = sample.destination == SHADER_REGISTER_ZERO ? SHADER_REGISTER_ZERO
+                                                                       : sample.destination + 2;
+  return append_sample(decoder, &sample);
+}
+
+/* The short form: common cases, and results in two pairs of registers. */
+static bool decode_sample_short(Decoder *decoder) {
+  enum { KIND_2D = 1, KIND_2D_ZERO = 2, KIND_2D_LEVEL = 3 };
+  /* By a field of three bits: with one pair of results, and with two. */
+  static const uint8_t k_one_pair[] = {0x1, 0x2, 0x4, 0x8, 0x3, 0x9, 0xA, 0xC};
+  static const uint8_t k_two_pairs[] = {0x7, 0xB, 0xD, 0xE, 0xF};
+  if (!has(decoder, 59)) return false; /* 16-bit results */
+  Sample sample = {.destination = field(decoder->word, DESTINATION_BIT, REGISTER_BITS),
+                   .destination_high = field(decoder->word, 28, REGISTER_BITS),
+                   .u = register_operand(decoder, SOURCE_A_BIT)};
+  const uint32_t components = field(decoder->word, 50, 3);
+  if (sample.destination_high == SHADER_REGISTER_ZERO) {
+    sample.components = k_one_pair[components];
+  } else if (components < sizeof(k_two_pairs)) {
+    sample.components = k_two_pairs[components];
+  } else {
+    return false;
+  }
+  switch (field(decoder->word, 53, 4)) {
+    case KIND_2D:
+      sample.detail = SHADER_DETAIL_AUTOMATIC;
+      sample.v = register_operand(decoder, SOURCE_B_BIT);
+      break;
+    case KIND_2D_ZERO:
+      sample.detail = SHADER_DETAIL_ZERO;
+      sample.v = register_operand(decoder, SOURCE_B_BIT);
+      break;
+    case KIND_2D_LEVEL:
+      sample.detail = SHADER_DETAIL_LEVEL;
+      if (!next_register(&sample.u, &sample.v)) return false;
+      sample.amount = register_operand(decoder, SOURCE_B_BIT);
+      break;
+    default: return false;
+  }
+  return append_sample(decoder, &sample);
+}
+
 static bool decode_nothing(Decoder *decoder) {
   (void)decoder;
   return true;
@@ -442,6 +569,8 @@ typedef struct Instruction {
 #define SHIFT_LEFT_REFUSED (BIT(43) | BIT(47))
 #define SHIFT_RIGHT_REFUSED (BIT(40) | BIT(44) | BIT(47))
 #define ATTRIBUTE_REFUSED (BIT(31) | BIT(32)) /* per patch; an output read back */
+/* An array, derivatives of a whole quad, a depth to compare with, offsets. */
+#define SAMPLE_REFUSED (BIT(28) | BIT(35) | BIT(50) | BIT(54))
 
 #define THREE_FORMS(opcode, refused, immediate, decode)                             \
   {0x5C00000000000000u | (opcode), 0xFFF8000000000000u, refused, FORM_REGISTER, decode}, \
@@ -472,6 +601,8 @@ static const Instruction INSTRUCTIONS[] = {
     {0xEFD8000000000000u, 0xFFF8000000000000u, ATTRIBUTE_REFUSED, FORM_REGISTER, decode_load_attribute},
     {0xEFF0000000000000u, 0xFFF8000000000000u, BIT(31), FORM_REGISTER, decode_store_attribute},
     {0xE00000000000FF00u, 0xFF0000400000FF00u, 0, FORM_REGISTER, decode_interpolate},
+    {0xC038000000000000u, 0xFC38000000000000u, SAMPLE_REFUSED, FORM_REGISTER, decode_sample},
+    {0xD000000000000000u, 0xF600000000000000u, 0, FORM_REGISTER, decode_sample_short},
     /* No operation, and waiting for earlier results. */
     {0x50B0000000000000u, 0xFFF8000000000000u, 0, FORM_REGISTER, decode_nothing},
     {0xF0F0000000000000u, 0xFFF8000000000000u, 0, FORM_REGISTER, decode_nothing},

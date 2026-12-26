@@ -8,10 +8,17 @@
  * do not matter here. The header says what the program reads and writes.
  *
  * So far: vertex and fragment programs that run from top to bottom. That is
- * enough for vertices from a buffer or a constant table, a matrix, and
- * interpolated colors. Predicates, branches, textures, discard and
- * everything not in Shader_Op are RESULT_NOT_IMPLEMENTED: the draw is then skipped, never
- * drawn wrongly.
+ * enough for vertices from a buffer or a constant table, a matrix,
+ * interpolated colors, and two-dimensional textures. Predicates, branches,
+ * discard and everything not in Shader_Op are RESULT_NOT_IMPLEMENTED: the draw
+ * is then skipped, never drawn wrongly.
+ *
+ * Textures. TEX and TEXS name a texture by where its handle is: a word of a
+ * constant buffer, which one the channel says, not the program. Only the word's
+ * offset is known here, so `textures` lists offsets. Not taken: other
+ * dimensions, layers, depth comparison, offsets in texels, a handle from a
+ * register, 16-bit results, texel fetches, gathers, size queries and
+ * derivatives of the program's own.
  *
  * Encodings are from envytools (envydis/gm107.c, MIT) and NVIDIA's
  * open-gpu-doc (cla097sph.h, MIT). Pure: bytes in, structs out, no guest
@@ -26,7 +33,7 @@
 #include "common/result.h"
 
 /* Part of any cache's key: bumped when the output can change. */
-#define SHADER_DECOMPILER_VERSION 1u
+#define SHADER_DECOMPILER_VERSION 2u
 
 #define SHADER_HEADER_BYTES 80u
 /* The most of a program that is looked at, header included. */
@@ -42,6 +49,7 @@
 #define SHADER_ATTRIBUTE_INSTANCE_INDEX 0x2F8u
 #define SHADER_ATTRIBUTE_VERTEX_INDEX 0x2FCu
 #define SHADER_CONSTANT_BUFFER_MAX_BYTES (64u * 1024u)
+#define SHADER_TEXTURE_COUNT 16u /* per program; what every WebGPU device has */
 
 typedef enum Shader_Stage {
   SHADER_STAGE_VERTEX = 0,
@@ -65,6 +73,7 @@ typedef enum Shader_Op {
   SHADER_OP_LOAD_ATTRIBUTE,      /* `count` words, from byte `offset` of the inputs */
   SHADER_OP_STORE_ATTRIBUTE,     /* `count` words from register `destination` on */
   SHADER_OP_INTERPOLATE,         /* d = input at `offset`; times a for perspective */
+  SHADER_OP_SAMPLE, /* texture number `buffer` at (a, b); c as `detail` says */
   SHADER_OP_EXIT,
 } Shader_Op;
 
@@ -83,6 +92,14 @@ typedef struct Shader_Operand {
   uint32_t value; /* register number, bits, or byte offset */
 } Shader_Operand;
 
+/* Which mip level SHADER_OP_SAMPLE takes. */
+typedef enum Shader_Detail {
+  SHADER_DETAIL_AUTOMATIC = 0, /* from the neighboring pixels; level 0 in a vertex program */
+  SHADER_DETAIL_BIAS,          /* automatic, plus c */
+  SHADER_DETAIL_LEVEL,         /* c */
+  SHADER_DETAIL_ZERO,          /* level 0 */
+} Shader_Detail;
+
 typedef struct Shader_Operation {
   uint8_t op; /* Shader_Op */
   uint8_t destination;
@@ -91,6 +108,13 @@ typedef struct Shader_Operation {
   uint8_t count; /* registers, 1 to 4 */
   uint8_t buffer;
   uint8_t shift;
+  /* SAMPLE. The `count` components in the mask go, in order, to `destination`,
+   * the one after it, `destination_high`, and the one after that. Either pair
+   * can be SHADER_REGISTER_ZERO: then its components are dropped. No source
+   * changes before all are read. */
+  uint8_t components; /* bit 0 is red */
+  uint8_t destination_high;
+  uint8_t detail; /* Shader_Detail */
   uint32_t offset;
   Shader_Operand sources[3];
 } Shader_Operation;
@@ -119,6 +143,10 @@ typedef struct Shader_Program {
   /* Bytes needed of each: up to the last one read, or all that is bound
    * (SHADER_CONSTANT_BUFFER_MAX_BYTES) if a register picks the offset. */
   uint32_t constant_bytes[SHADER_CONSTANT_BUFFER_COUNT];
+  /* Byte offsets of the handles, each once, in the order the program first
+   * samples them. */
+  uint32_t texture_count;
+  uint32_t textures[SHADER_TEXTURE_COUNT];
 
   /* After RESULT_NOT_IMPLEMENTED, for the log. */
   uint32_t failed_offset;
@@ -128,7 +156,8 @@ typedef struct Shader_Program {
 /* Decodes the program at the start of `bytes`, which is a multiple of 8 and
  * may run on past the program's end. `out` is large: not for the stack.
  *   RESULT_INVALID_ARGUMENT  not a header of `stage`, or no end in `size`
- *   RESULT_NOT_IMPLEMENTED   it uses what is not supported: failed_*
+ *   RESULT_NOT_IMPLEMENTED   it uses what is not supported, or more than
+ *                            SHADER_TEXTURE_COUNT textures: failed_*
  *   RESULT_OUT_OF_MEMORY     more than SHADER_MAX_OPERATIONS */
 Error shader_decompile(Shader_Stage stage, const uint8_t *bytes, uint32_t size,
                        Shader_Program *out);

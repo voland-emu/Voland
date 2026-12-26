@@ -1706,7 +1706,7 @@ Command records reference guest memory (vertex/index/uniform data, textures) by 
 
 *As landed (v3.74), draw records.* The CPU side turns a draw into one record. The renderer carries it out (v3.75, below). Where none runs, the executor logs the first one and skips them all.
 - **One self-contained record** (version 2 of the stream, [GPU_COMMAND_STREAM.md](GPU_COMMAND_STREAM.md)): target, viewport, scissor, culling, attributes, and the memory of its programs, constants, vertices and indices. The consumer keeps no state from one record to the next.
-- **Right or skipped.** A draw that needs something the record cannot say is skipped as a whole, and logged with the reason: some blending (v3.78, below), stencil tests with a depth target, some depth tests (v3.77, below), several targets or samples, other shader stages, per-instance streams, primitive restart, fans and quads, wide lines and points, and rarer state (the table in `decoder.c`).
+- **Right or skipped.** A draw that needs something the record cannot say is skipped as a whole, and logged with the reason: textures (v3.79, below), some blending (v3.78, below), stencil tests with a depth target, some depth tests (v3.77, below), several targets or samples, other shader stages, per-instance streams, primitive restart, fans and quads, wide lines and points, and rarer state (the table in `decoder.c`).
 - **Drawn pixels reach guest memory at the next fence,** or before another record touches them. BARRIER is for what no fence follows. Unloading a program records one if needed and waits for it.
 - **`core/gpu/surface.{h,c}`**: reading and writing surfaces, taken out of the executor for the renderer to share.
 - **Deterministic mode** (§17): while another consumer of the ring has records left, idle time passes one round at a time.
@@ -1777,7 +1777,7 @@ Terminology fix carried through the codebase: games contain **Maxwell SASS / NVN
 
 *As landed (v3.73), the translator, for programs that run from top to bottom.* The draws call it (v3.75, under the renderer below).
 
-- **`shader/decompiler.{h,c}`**: microcode to a flat list of operations, plus what the program reads and writes. It knows moves, float and integer arithmetic, shifts, constant buffers, attributes and interpolation. Predicates, branches, textures, discard and everything else are refused with the instruction's offset and word, so that a draw is skipped rather than drawn wrongly. Encodings are from envytools and NVIDIA's `cla097sph.h`.
+- **`shader/decompiler.{h,c}`**: microcode to a flat list of operations, plus what the program reads and writes. It knows moves, float and integer arithmetic, shifts, constant buffers, attributes and interpolation. Predicates, branches, discard and everything else but texture sampling (v3.79, below) are refused with the instruction's offset and word, so that a draw is skipped rather than drawn wrongly. Encodings are from envytools and NVIDIA's `cla097sph.h`.
 - **`shader/backends/wgsl.{h,c}`**: that list as WGSL. Registers are `u32` variables. The guest's viewport is applied in the vertex shader. Attributes and varyings get counted locations, because WebGPU promises 16 and Maxwell has 32.
 - **Differences from the hardware:** NaN payloads, denormals, and the last bit of a reciprocal or a fused multiply-add are the host GPU's. A flat varying takes the first vertex's value, WebGPU's only choice; the draws must refuse the other convention.
 - **Checked** against instructions assembled by hand from the published encodings, and by drawing with the result on a real adapter. No shader from a real compiler has been tried.
@@ -1893,6 +1893,16 @@ Three gates before renderer C is written (Phase 3 spike; clean fallback = the TS
 - **One register starts as 1:** "blend alpha on its own", per target. deko3d sets a target's alpha functions but never this register. *That it starts as 1 is a conclusion from this, not something documented.*
 - **Skipped, and logged once per reason:** a second source color, "advanced" equations, and a color function that takes both the constant's color and its alpha, since WebGPU has one constant for both.
 - **Accuracy:** the test compares every pair of factors with a simple reference, on random pixels. An Apple GPU stays within one step of 255; the test allows three, because software adapters round every product to 8 bits. The last bits can differ from the Tegra X1's.
+
+*As landed (v3.79), textures: decoding and sampling.* Pieces that no draw uses yet: a draw whose program has textures is still skipped.
+
+- **`core/gpu/texture/decode.{h,c}`**: what the guest says about a texture (its header and its sampler, 32 bytes each), and where each mip level lies. Two-dimensional textures of one layer and one sample, up to 8192 pixels, pitch or block-linear, in 22 formats: 8-bit, 10-bit, 16-bit float and packed float ones, and BC1 to BC7. WebGPU has all of them, so no texel is converted. Field positions are from NVIDIA's `clb197tex.h`; format numbers and the shrinking of blocks in small levels were read from deko3d.
+- **Refused by name and number,** so that the draw is skipped: ASTC, integer, 16-bit normalized and depth formats, arrays, cubes, 3D, multisampled and sparse textures, coordinates in pixels, borders, and the "mirror once" and "clamp" wraps. Comparison samplers are read as plain ones, since only programs that compare are refused.
+- **Sampling instructions** in the translator: TEX, and TEXS with 32-bit results, on a 2D texture, with the level automatic, zero, biased or given. The handle is a word of the constant buffer the guest names for handles; a program can have 16 of them. TEXS's short 16-bit form, gathers, fetches and handles from registers are refused.
+- **In WGSL,** textures and samplers are in group 3. The text also rearranges components and adds the bias of texture and sampler, because WebGPU's views and samplers cannot. A program used with other swizzles or biases is therefore compiled again.
+- **Vertex programs** have no automatic level, so they use level 0. Biases are cut to WebGPU's range, -16 to 15.99.
+- **`texture_hash`** is Voland's own and not cryptographic. It is for noticing that a texture's memory has changed.
+- **Checked** against sizes and hashes from a separate script, and by sampling a small texture on a real adapter, from both stages. No header, sampler or program made by a real program has been tried.
 
 WebGPU-in-worker (transferred OffscreenCanvas, `getContext("webgpu")`, adapter/device, render pass inside a DedicatedWorker) is verified working on current Chromium, Firefox, and Safari 26; the Playwright matrix is meant to assert it per engine as a regression guard (since v3.56 `e2e/framebuffer.spec.ts` draws a frame wherever the engine offers an adapter, which in CI is Chromium with its software adapter; §16 browser table), since worker-context capabilities have shifted across Safari point releases before.
 
@@ -2921,7 +2931,7 @@ Build-verified: both the `native-noop` and `web` presets configure, compile, and
 ### Phase 4 — First Boot
 
 - [x] **GPU command ring** (§13): versioned records, CPU-side decode, GPU-side drain. *v3.69 to v3.72. Draws are recorded since v3.74.*
-- [x] Minimal shader path (stall-on-compile, no cache yet). *v3.73 to v3.75: translator, draw records, renderer (§13, as landed). Programs with branches or textures are still refused, and so is some blending. Depth: v3.77. Blending: v3.78.*
+- [x] Minimal shader path (stall-on-compile, no cache yet). *v3.73 to v3.75: translator, draw records, renderer (§13, as landed). Programs with branches are still refused, draws with textures skipped, and so is some blending. Depth: v3.77. Blending: v3.78. Texture decoding and sampling instructions: v3.79.*
 - [ ] Black output from the NVDEC/VIC stub: read the command buffers far enough to find the output surface (§13; zeroed NV12 shows as green)
 - [x] **vi: + buffer queue (nvnflinger)** — the present contract; without it Phase 4 has no screen. *v3.64: §12 item 7 and §13, as landed. Frames are copied by the CPU; composition of several layers is not done.*
 - [x] fsp-srv (RomFS on decrypted input), hid: **shared-memory writer (N independent npads + style bits — enables same-console multiplayer, §20)**, applet, time (virtual-time-backed). *v3.65: applet and time have landed, with the `set:sys` and `apm` commands and the shared memory SVCs libnx needs (§12 items 8 and 11, as landed). v3.66: fsp-srv and hid complete the box (§12 item 5 and "hid: is a shared-memory service"). Motion, an SD card and saves are not in it.*
@@ -3057,9 +3067,13 @@ The format of this register is "what could go wrong," not "what will go wrong." 
 
 ---
 
-*Document version: 3.78.0*
+*Document version: 3.79.0*
 *Last updated: December 2026*
 *Maintained by: proxy-alt and Null6598*
+
+### Changelog v3.78 → v3.79 (summary)
+
+- **§13: texture headers, samplers, mip levels and sampling instructions.** Not used by draws yet.
 
 ### Changelog v3.77 → v3.78 (summary)
 

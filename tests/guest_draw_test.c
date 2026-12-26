@@ -1466,6 +1466,23 @@ static void test_large_target(void) {
 }
 
 /* A piece of every skip, and that it leaves the target alone. */
+/* Translated, but a record cannot say yet which texture. */
+static void test_textured_programs(void) {
+  Assembled program;
+  restart();
+  put_rectangle(0, 0, 0, 64, 64, 0, 0, 0);
+  const Draw draw = vertex_draw(6);
+  CHECK(draw_alone(&draw));
+  sa_begin_fragment(&program);
+  sa_op(&program, SA_TEX(0, 255, 255, 8, 15));
+  sa_op(&program, SA_EXIT);
+  put_program(FRAGMENT_PROGRAM, &program);
+  CHECK(!draw_alone(&draw));
+  put_plain_programs();
+  CHECK(draw_alone(&draw));
+  CHECK(g_gpu.errors == 0);
+}
+
 static void test_skips(void) {
   restart();
   put_rectangle(0, 0, 0, 64, 64, 1, 1, 1);
@@ -2030,6 +2047,7 @@ int main(void) {
   test_targets();
   test_overlaps();
   test_large_target();
+  test_textured_programs();
   test_skips();
   test_large();
   test_caches();
