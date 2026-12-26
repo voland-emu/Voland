@@ -68,7 +68,7 @@ static inline void gd_second_commands(GP_Words *w) {
   GP_METHODS(w, 0, 0x300, FRAME_PROGRAM_WIDTH << 16, FRAME_PROGRAM_HEIGHT << 16);
   GP_METHODS(w, 0, 0x280, gp_float(32), gp_float(-16), gp_float(1), gp_float(32), gp_float(16), 0);
   gd_scissor(w, 0, 0xFFFF, 0, 0xFFFF);
-  GP_METHODS(w, 0, 0x4EB, 0x10);
+  GP_METHODS(w, 0, 0x4EB, 0);
   GP_METHODS(w, 0, 0x64B, 1);
   GP_METHODS(w, 0, 0x64F, 0x181D);
   GP_METHODS(w, 0, 0x35F, 1);
