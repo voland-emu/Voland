@@ -266,6 +266,7 @@ voland/
       command_stream.{h,c}   # versioned command records for the GPU ring, and the ring (§13)
       decoder.{h,c}          # channels' queues: pushbuffers → command records (§13)
       executor.{h,c}         # carries out the records that only touch memory (§13)
+      surface.{h,c}          # rows of a pitch or block-linear surface in guest memory
       maxwell.h              # class, method and field numbers
       push_buffer.{h,c}      # GPFIFO entries and method headers
       macro.{h,c}            # the 3D engine's macro processor
@@ -1687,7 +1688,15 @@ Command records reference guest memory (vertex/index/uniform data, textures) by 
 - **`core/gpu/decoder.{h,c}`**: each channel has a queue of 4096 items (segments, input fences, output fences), which `nvhost-gpu` fills and the scheduler's round handler works through, 2^18 words or macro instructions a round, channels in turn. A full queue is Busy, which libnx retries. Method writes keep the engines' registers, and those that do something become records: channel and engine semaphores, syncpoint increments, inline uploads, constant buffer updates, copy engine transfers and color clears. A wait stops its channel, and only that one. While decoding is left, idle time passes a round at a time instead of being skipped. When the ring is full, the method is offered again later.
 - **Output fences.** A submission's fence is normally reached by its own commands. If they do not get there, because a segment is not mapped or a method is not known, the decoder issues the rest, so that no program waits forever for work that was skipped. A closed channel's fences are reached too.
 - **`core/gpu/executor.{h,c}`**: carries out the records that only touch memory, in plain C. Since v3.72 it runs inside the renderer on web ("the renderer drains the ring" below); native builds, and a page without a renderer, still run it on the CPU side, right after decoding. Clears support the 8-bit RGBA and BGRA formats, with and without alpha and sRGB, and RGB565. As WebAssembly on an Apple M-series machine, a 1280x720 clear or copy takes about 1.2 ms, and a clear of some channels only about 6 ms.
-- **Not there yet**, each logged once per channel and skipped: draws, compute, 2D blits, depth and stencil clears, copies that rearrange components, semaphore arithmetic, and blocks that are not one GOB wide and deep. Counters read 0. The one firmware call deko3d makes (writing a chip register) reports success and does nothing.
+- **Not there yet**, each logged once per channel and skipped: draws (recorded since v3.74, below), compute, 2D blits, depth and stencil clears, copies that rearrange components, semaphore arithmetic, and blocks that are not one GOB wide and deep. Counters read 0. The one firmware call deko3d makes (writing a chip register) reports success and does nothing.
+
+*As landed (v3.74), draw records.* The CPU side turns a draw into one record. Nothing carries it out yet: without a renderer that draws, the executor logs the first one and skips them all.
+- **One self-contained record** (version 2 of the stream, [GPU_COMMAND_STREAM.md](GPU_COMMAND_STREAM.md)): target, viewport, scissor, culling, attributes, and the memory of its programs, constants, vertices and indices. The consumer keeps no state from one record to the next.
+- **Right or skipped.** A draw that needs something the record cannot say is skipped as a whole, and logged with the reason: blending, depth or stencil tests with a depth target, several targets or samples, other shader stages, per-instance streams, primitive restart, fans and quads, wide lines and points, and rarer state (the table in `decoder.c`).
+- **Drawn pixels reach guest memory at the next fence,** or before another record touches them. BARRIER is for what no fence follows. Unloading a program records one if needed and waits for it.
+- **`core/gpu/surface.{h,c}`**: reading and writing surfaces, taken out of the executor for the renderer to share.
+- **Deterministic mode** (§17): while another consumer of the ring has records left, idle time passes one round at a time.
+- **Winding** is judged as the picture looks with row 0 at the top, unless the register that turns it round is set. deko3d sets that bit only for programs that store their pictures upside down. Voxelcraft, a real deko3d program, showed that the first version had it backwards.
 
 **The reverse path: completions and syncpoints.** The command ring is CPU→GPU; fences need GPU→CPU. Games synchronise on **syncpoints** — u32 counters incremented on GPU work completion, waited on through nvhost-ctrl events. A small **GPU completion ring** (same SPSC discipline, opposite direction, in the §4 layout) carries `(syncpoint_id, value)` records from the GPU Worker back; the CPU Worker drains it at scheduler-tick cadence and signals the corresponding kernel wait objects. Each push also bumps the CPU Worker's wake word, so an idle CPU Worker wakes at once (§6). The vsync event games wait on is the same mechanism driven by the frame pacer.
 
@@ -2867,7 +2876,7 @@ Build-verified: both the `native-noop` and `web` presets configure, compile, and
 
 ### Phase 4 — First Boot
 
-- [x] **GPU command ring** (§13): versioned records, CPU-side decode, GPU-side drain. *v3.69 to v3.72. Draws are not among the records yet.*
+- [x] **GPU command ring** (§13): versioned records, CPU-side decode, GPU-side drain. *v3.69 to v3.72. Draws are recorded since v3.74.*
 - [ ] Minimal shader path (stall-on-compile, no cache yet)
 - [ ] Black output from the NVDEC/VIC stub: read the command buffers far enough to find the output surface (§13; zeroed NV12 shows as green)
 - [x] **vi: + buffer queue (nvnflinger)** — the present contract; without it Phase 4 has no screen. *v3.64: §12 item 7 and §13, as landed. Frames are copied by the CPU; composition of several layers is not done.*
@@ -3004,9 +3013,13 @@ The format of this register is "what could go wrong," not "what will go wrong." 
 
 ---
 
-*Document version: 3.73.0*
+*Document version: 3.74.0*
 *Last updated: December 2026*
 *Maintained by: proxy-alt and Null6598*
+
+### Changelog v3.73 → v3.74 (summary)
+
+- **§13: draws are recorded.** Version 2 of the command stream adds DRAW and BARRIER, and the decoder fills them in. Nothing draws yet, so §25's shader box stays open.
 
 ### Changelog v3.72 → v3.73 (summary)
 

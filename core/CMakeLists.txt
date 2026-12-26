@@ -18,6 +18,7 @@ set(SWITCH_CORE_SOURCES
   gpu/command_stream.c
   gpu/decoder.c
   gpu/executor.c
+  gpu/surface.c
   gpu/macro.c
   gpu/memory/gmmu.c
   gpu/push_buffer.c
@@ -115,6 +116,7 @@ set(SWITCH_CORE_PUBLIC_HEADERS
   gpu/command_stream.h
   gpu/decoder.h
   gpu/executor.h
+  gpu/surface.h
   gpu/macro.h
   gpu/maxwell.h
   gpu/memory/gmmu.h

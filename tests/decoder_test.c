@@ -13,6 +13,7 @@
 #include "common/layout.h"
 #include "gpu/decoder.h"
 
+#include <stddef.h>
 #include <string.h>
 
 /* Guest memory: 1 MiB of it at GVA, physically together at PA, seen by the
@@ -810,6 +811,550 @@ static void test_endless_macro(void) {
   CHECK(!gpu_decoder_has_work(&g_decoder));
 }
 
+/* ------------------------------------------------------------------ */
+/* Draws.                                                               */
+/* ------------------------------------------------------------------ */
+
+#define F(value) float_bits(value)
+static uint32_t float_bits(float value) {
+  uint32_t bits;
+  memcpy(&bits, &value, 4);
+  return bits;
+}
+
+#define FRAME 0x10000u /* 64x32 RGBA, blocks of two GOBs: 0x2000 bytes */
+#define VERTICES 0x1000u
+#define INDICES 0x2000u
+#define PROGRAMS 0xE0000u
+
+/* The state of deko3d's triangle example, more or less. */
+static void draw_state(void) {
+  target(0, VA + FRAME, 64, 32, 0xD5, 1u << 4, 0x8000, 0);
+  METHODS(S3D, 0x3FD, span(0, 64), span(0, 32));
+  METHODS(S3D, 0x300, span(0, 64), span(0, 32));
+  METHODS(S3D, 0x380, 1, 0xFFFF0000, 0xFFFF0000);
+  METHODS(S3D, 0x280, F(32), F(-16), F(1), F(32), F(16), F(0));
+  method(S3D, 0x487, 1 | 076543210u << 4);
+  method(S3D, 0x680, 0x1111);
+  method(S3D, 0xDF, 1);
+  METHODS(S3D, 0x646, 1, 0x901, 0x405);
+  method(S3D, 0x4EB, 0);
+  method(S3D, 0x64B, 1);
+  method(S3D, 0x64F, 0x181D);
+  method(S3D, 0x35F, 1);
+  method(S3D, 0x5A1, 1);
+  method(S3D, 0x593, 1u << 12);
+  METHODS(S3D, 0x36B, 0x1B02, 0x1B02);
+  method(S3D, 0x4EC, F(1));
+  method(S3D, 0x546, F(1));
+  METHODS(S3D, 0x582, HI(VA), LO(VA + PROGRAMS));
+  METHODS(S3D, 0x810, 0x11, 0x100);
+  METHODS(S3D, 0x850, 0x51, 0x8000);
+  METHODS(S3D, 0x458, 0x02u << 21 | 7u << 27, 12u << 7 | 0x02u << 21 | 7u << 27,
+          1u << 6 | 0x12u << 21 | 7u << 27);
+  METHODS(S3D, 0x700, 24 | 1u << 12, HI(VA), LO(VA + VERTICES));
+  METHODS(S3D, 0x7C0, HI(VA), LO(VA + VERTICES + 2399));
+  METHODS(S3D, 0x5F2, HI(VA), LO(VA + INDICES), HI(VA), LO(VA + INDICES + 0xFFF), 1, 0);
+  method(S3D, 0x35D, 0);
+  /* What the cases below change, apart from these. */
+  static const uint32_t k_zero[] = {0x4D8, 0x4BB, 0x671, 0x574, 0x54F, 0x653, 0x556, 0x652,
+                                    0x286, 0x591, 0x5A3, 0x44F, 0x59B, 0x54E, 0x4B3, 0x4E0,
+                                    0x800, 0x820, 0x830, 0x840, 0x620, 0x446, 0x50D, 0x214};
+  for (uint32_t i = 0; i < sizeof k_zero / 4; i++) method(S3D, k_zero[i], 0);
+}
+
+static void draw_arrays(uint32_t begin, uint32_t count) {
+  method(S3D, 0x586, begin);
+  method(S3D, 0x35E, count);
+  method(S3D, 0x585, 0);
+}
+
+static const Gpu_Range *draw_ranges(const Gpu_Command_Draw *d, const Gpu_Memory *m) {
+  CHECK(m->first_range + m->range_count <= d->range_count);
+  return ranges_of(d, 192) + m->first_range;
+}
+static const Gpu_Draw_Constant *draw_constant(const Gpu_Command_Draw *d, uint32_t i) {
+  CHECK(i < d->constant_count);
+  return (const Gpu_Draw_Constant *)(ranges_of(d, 192) + d->range_count) + i;
+}
+static const Gpu_Draw_Stream *draw_stream(const Gpu_Command_Draw *d, uint32_t i) {
+  CHECK(i < d->stream_count);
+  return (const Gpu_Draw_Stream *)((const Gpu_Draw_Constant *)(ranges_of(d, 192) + d->range_count) +
+                                   d->constant_count) + i;
+}
+static const Gpu_Draw_Attribute *draw_attribute(const Gpu_Command_Draw *d, uint32_t i) {
+  CHECK(i < d->attribute_count);
+  return (const Gpu_Draw_Attribute *)(draw_stream(d, 0) + d->stream_count) + i;
+}
+/* In one piece, `bytes` from `offset` of the object. */
+static void check_memory(const Gpu_Command_Draw *d, const Gpu_Memory *m, uint64_t offset,
+                         uint32_t bytes) {
+  const Gpu_Range *r = draw_ranges(d, m);
+  if (m->range_count != 1 || m->size != bytes || r->guest_pa != PA + offset) {
+    fprintf(stderr, "memory: %u ranges, %u bytes, at 0x%llx\n", m->range_count, m->size,
+            (unsigned long long)(r->guest_pa - PA));
+  }
+  CHECK(m->range_count == 1 && m->size == bytes && r->size == bytes && r->guest_pa == PA + offset);
+}
+
+static void constants_at(uint64_t va, uint32_t size, uint32_t group, uint32_t value) {
+  METHODS(S3D, 0x8E0, size, HI(va), LO(va));
+  method(S3D, 0x904 + group * 8, value);
+}
+
+static void build_draw(void) {
+  bind_engines();
+  draw_state();
+  constants_at(VA + 0x4000, 0x10000, 0, 1 | 1u << 4);
+  constants_at(SPLIT_VA + 0x800, 0x1000, 0, 1 | 17u << 4); /* two pieces */
+  constants_at(VA + 0x5000, 0x100, 4, 1 | 2u << 4);
+  constants_at(VA + 0x5100, 0x100, 4, 1 | 3u << 4);
+  constants_at(VA + 0x5100, 0x100, 4, 0 | 3u << 4);  /* unbound again */
+  constants_at(VA + 0x5200, 0x100, 4, 1 | 18u << 4); /* no such slot */
+  constants_at(VA + SIZE, 0x100, 4, 1 | 5u << 4);    /* nothing there */
+  constants_at(VA + SIZE - 0x80, 0x100, 4, 1 | 6u << 4); /* half of it is */
+  constants_at(VA + 0x5300, 0x100, 1, 1 | 0u << 4);  /* another stage's */
+  constants_at(VA + 0x5400, 0x100, 5, 1 | 0u << 4);  /* no such stage */
+  draw_arrays(4, 3);
+  /* The same with indices: 16 bits, from the fifth on. */
+  method(S3D, 0x5F7, 5);
+  method(S3D, 0x50D, (uint32_t)-7);
+  method(S3D, 0x446, (uint32_t)-7);
+  method(S3D, 0x586, 5);
+  method(S3D, 0x5F8, 100);
+  submit(0);
+}
+
+static void test_draw(void) {
+  run(build_draw);
+  CHECK(g_reference.count == 2);
+  const Gpu_Command_Draw *d = record(0, 6);
+  CHECK(d->target.layout == 1 && d->target.pitch == 256 && d->target.rows == 32 &&
+        d->target.block_height_log2 == 1 && d->target.first_range == 0 &&
+        d->target.range_count == 1);
+  CHECK(ranges_of(d, 192)->guest_pa == PA + FRAME && ranges_of(d, 192)->size == 0x2000);
+  CHECK(d->format == 0xD5 && d->width == 64 && d->height == 32 && d->color_mask == 15);
+  CHECK(d->viewport_scale[0] == 32 && d->viewport_scale[1] == -16 && d->viewport_scale[2] == 1);
+  CHECK(d->viewport_offset[0] == 32 && d->viewport_offset[1] == 16 && d->viewport_offset[2] == 0);
+  CHECK(d->scissor_x == 0 && d->scissor_y == 0 && d->scissor_width == 64 && d->scissor_height == 32);
+  CHECK(d->depth_clip == 1 && d->topology == 4 && d->cull == 2 && d->front_is_clockwise == 0 &&
+        d->flat_takes_last == 1);
+  CHECK(d->first == 0 && d->count == 3 && d->instance == 0 && d->vertex_offset == 0 &&
+        d->vertex_number_offset == 0);
+  CHECK(d->index_bytes == 0 && d->indices.range_count == 0 && d->indices.size == 0);
+  check_memory(d, &d->programs[0], PROGRAMS + 0x100, 0x10000);
+  check_memory(d, &d->programs[1], PROGRAMS + 0x8000, 0x10000);
+
+  CHECK(d->attribute_count == 2 && draw_attribute(d, 0)->index == 0 &&
+        draw_attribute(d, 1)->index == 1);
+  CHECK(draw_attribute(d, 0)->value == (0x02u << 21 | 7u << 27) &&
+        draw_attribute(d, 1)->value == (12u << 7 | 0x02u << 21 | 7u << 27));
+  CHECK(d->stream_count == 1 && draw_stream(d, 0)->index == 0 && draw_stream(d, 0)->stride == 24);
+  /* Two whole vertices, and as far as an attribute at 12 can reach. */
+  check_memory(d, &draw_stream(d, 0)->memory, VERTICES, 2 * 24 + 12 + 16);
+
+  CHECK(d->constant_count == 5);
+  static const uint32_t k_stages[] = {0, 0, 1, 1, 1}, k_slots[] = {1, 17, 2, 5, 6};
+  for (uint32_t i = 0; i < 5; i++) {
+    CHECK(draw_constant(d, i)->stage == k_stages[i] && draw_constant(d, i)->slot == k_slots[i]);
+  }
+  check_memory(d, &draw_constant(d, 0)->memory, 0x4000, 0x10000);
+  const Gpu_Memory *split = &draw_constant(d, 1)->memory;
+  const Gpu_Range *r = draw_ranges(d, split);
+  CHECK(split->range_count == 2 && split->size == 0x1000 && r[0].guest_pa == PA + 0x40800 &&
+        r[0].size == 0x800 && r[1].guest_pa == PA + 0x3E000 && r[1].size == 0x800);
+  check_memory(d, &draw_constant(d, 2)->memory, 0x5000, 0x100);
+  CHECK(draw_constant(d, 3)->memory.range_count == 0 && draw_constant(d, 3)->memory.size == 0);
+  check_memory(d, &draw_constant(d, 4)->memory, SIZE - 0x80, 0x80);
+  CHECK(d->header.size == 192 + d->range_count * 16 + 5 * 20 + 20 + 2 * 8);
+  CHECK(d->range_count == 1 + 2 + 1 + 1 + 2 + 1 + 1);
+
+  d = record(1, 6);
+  CHECK(d->topology == 5 && d->first == 0 && d->count == 100 && d->index_bytes == 2 &&
+        d->vertex_offset == -7 && d->vertex_number_offset == 0);
+  check_memory(d, &d->indices, INDICES + 10, 200);
+  check_memory(d, &draw_stream(d, 0)->memory, VERTICES, 2400); /* any vertex can be meant */
+}
+
+typedef struct Setting {
+  uint32_t method, value;
+} Setting;
+
+/* What a register does to the record's field at `offset`. */
+typedef struct Field_Case {
+  Setting set[3];
+  uint32_t begin;
+  bool indexed;
+  uint32_t offset, expected;
+} Field_Case;
+#define FIELD(name) (uint32_t) offsetof(Gpu_Command_Draw, name)
+
+static const Field_Case k_fields[] = {
+    {{{0x204, 0xCF}}, 4, false, FIELD(format), 0xCF},
+    {{{0x204, 0xFA}}, 4, false, FIELD(format), 0xFA},
+    {{{0x680, 0x1011}}, 4, false, FIELD(color_mask), 1 | 2 | 8},
+    {{{0x680, 0x0100}}, 4, false, FIELD(color_mask), 4},
+    /* One limit after another; each cuts what is left. */
+    {{{0x300, 10u | 20u << 16}}, 4, false, FIELD(scissor_x), 10},
+    {{{0x300, 10u | 20u << 16}}, 4, false, FIELD(scissor_width), 20},
+    {{{0x301, 5u | 90u << 16}}, 4, false, FIELD(scissor_y), 5},
+    {{{0x301, 5u | 90u << 16}}, 4, false, FIELD(scissor_height), 27},
+    {{{0x3FD, 11u | 20u << 16}}, 4, false, FIELD(scissor_x), 11},
+    {{{0x3FE, 0u | 20u << 16}}, 4, false, FIELD(scissor_height), 20},
+    {{{0x381, 12u | 20u << 16}}, 4, false, FIELD(scissor_width), 8},
+    {{{0x382, 12u | 20u << 16}, {0x301, 14u | 90u << 16}}, 4, false, FIELD(scissor_height), 6},
+    {{{0x381, 12u | 20u << 16}, {0x380, 0}}, 4, false, FIELD(scissor_width), 64},
+    /* The clip mode: z range, none, z only. */
+    {{{0x35F, 0}}, 4, false, FIELD(depth_clip), 2},
+    {{{0x64F, 0x101A}}, 4, false, FIELD(depth_clip), 0},
+    {{{0x64F, 5u << 11}}, 4, false, FIELD(depth_clip), 1},
+    {{{0x586, 0}}, 0, false, FIELD(topology), 0},
+    {{{0x586, 0}}, 1, false, FIELD(topology), 1},
+    {{{0x586, 0}}, 3, false, FIELD(topology), 3},
+    {{{0x586, 0}}, 5, false, FIELD(topology), 5},
+    {{{0x648, 0x404}}, 4, false, FIELD(cull), 1},
+    {{{0x646, 0}}, 4, false, FIELD(cull), 0},
+    {{{0x586, 0}}, 1, false, FIELD(cull), 0}, /* only triangles have faces */
+    {{{0x648, 0x408}}, 1, false, FIELD(cull), 0},
+    {{{0x647, 0x900}}, 4, false, FIELD(front_is_clockwise), 1},
+    {{{0x4EB, 0x10}}, 4, false, FIELD(front_is_clockwise), 1},
+    {{{0x647, 0x900}, {0x4EB, 0x10}}, 4, false, FIELD(front_is_clockwise), 0},
+    {{{0x5A1, 0}}, 4, false, FIELD(flat_takes_last), 0},
+    {{{0x35D, 9}}, 4, false, FIELD(first), 9},
+    {{{0x35D, 9}}, 4, false, FIELD(vertex_number_offset), 0},
+    {{{0x35D, 9}, {0x593, 0}}, 4, false, FIELD(vertex_number_offset), (uint32_t)-9},
+    {{{0x446, 4}}, 4, false, FIELD(vertex_number_offset), 4},
+    {{{0x50D, 9}}, 4, false, FIELD(vertex_offset), 0},
+    {{{0x35D, 9}}, 4, true, FIELD(first), 0},
+    {{{0x50D, 9}}, 4, true, FIELD(vertex_offset), 9},
+    {{{0x50D, 9}}, 4, true, FIELD(vertex_number_offset), (uint32_t)-9},
+    {{{0x50D, 9}, {0x446, 9}}, 4, true, FIELD(vertex_number_offset), 0},
+    {{{0x5F6, 0}}, 4, true, FIELD(index_bytes), 1},
+    {{{0x5F6, 2}}, 4, true, FIELD(index_bytes), 4},
+    {{{0x5F6, 2}}, 4, true, FIELD(indices.size), 12},
+    {{{0x5F7, 0x7FD}}, 4, true, FIELD(indices.size), 6}, /* the last three there are */
+    {{{0x202, 0x3FFFC}, {0x203, 1}, {0x205, 1u << 12}}, 4, false, FIELD(width), 0xFFFF},
+    {{{0x202, 4}, {0x203, 0xFFFF}, {0x205, 1u << 12}}, 4, false, FIELD(height), 0xFFFF},
+    /* State that does not matter for this draw. */
+    {{{0x4B3, 1}, {0x4E0, 1}}, 4, false, FIELD(count), 3}, /* depth test without a target */
+    {{{0x54E, 1}}, 4, false, FIELD(count), 3},             /* and the other way around */
+    {{{0x591, 1}}, 4, false, FIELD(count), 3},             /* restart without indices */
+    {{{0x59B, 1}, {0x4EC, 0x40000000}, {0x546, 0x40000000}}, 4, false, FIELD(count), 3},
+    {{{0x5A3, 1}, {0x36B, 0x1B01}, {0x44F, 1}}, 1, false, FIELD(count), 3},
+    {{{0x286, 0x6420}}, 4, false, FIELD(count), 3},
+    {{{0x556, 1}}, 4, false, FIELD(count), 3},
+    {{{0x36B, 0}, {0x36C, 0}}, 4, false, FIELD(count), 3}, /* never set */
+    /* Eight targets, seven of them off; and the first one elsewhere. */
+    {{{0x487, 8 | 076543210u << 4}}, 4, false, FIELD(count), 3},
+    {{{0x487, 1 | 1u << 4}, {0x214, 0xCF}, {0x212, 16}}, 4, false, FIELD(format), 0xCF},
+};
+#define FIELD_COUNT ((uint32_t)(sizeof k_fields / sizeof k_fields[0]))
+
+static void other_target(void) { target(1, VA + 0x18000, 16, 32, 0, 1u << 12, 0x8000, 0); }
+
+static void build_fields(void) {
+  bind_engines();
+  other_target();
+  for (uint32_t i = 0; i < FIELD_COUNT; i++) {
+    draw_state();
+    method(S3D, 0x212, 64 * 4);
+    method(S3D, 0x586, k_fields[i].begin);
+    for (uint32_t s = 0; s < 3 && k_fields[i].set[s].method; s++) {
+      if (k_fields[i].set[s].method == 0x586) continue;
+      method(S3D, k_fields[i].set[s].method, k_fields[i].set[s].value);
+    }
+    if (k_fields[i].set[0].method == 0x487 && k_fields[i].set[1].method) method(S3D, 0x212, 256);
+    method(S3D, k_fields[i].indexed ? 0x5F8 : 0x35E, 3);
+  }
+  submit(0);
+}
+
+static void test_draw_fields(void) {
+  run(build_fields);
+  CHECK(g_reference.count == FIELD_COUNT);
+  for (uint32_t i = 0; i < FIELD_COUNT; i++) {
+    const uint8_t *d = record(i, 6);
+    uint32_t value;
+    memcpy(&value, d + k_fields[i].offset, 4);
+    if (value != k_fields[i].expected) {
+      fprintf(stderr, "field case %u (method 0x%x): 0x%x\n", i, k_fields[i].set[0].method, value);
+    }
+    CHECK(value == k_fields[i].expected);
+  }
+  CHECK(g_decoder.channels[0].logged == 0);
+}
+
+/* Draws that leave no record. `logged`: because of something missing, and not
+ * because there is nothing to see. */
+typedef struct Skip_Case {
+  const char *name;
+  Setting set[3];
+  uint32_t begin;
+  bool indexed;
+  bool logged;
+} Skip_Case;
+
+static const Skip_Case k_skips[] = {
+    {"blending", {{0x4D8, 1}}, 4, false, true},
+    {"alpha test", {{0x4BB, 1}}, 4, false, true},
+    {"logic operation", {{0x671, 1}}, 4, false, true},
+    {"samples", {{0x574, 2}}, 4, false, true},
+    {"alpha to coverage", {{0x54F, 1}}, 4, false, true},
+    {"window clip", {{0x653, 1}}, 4, false, true},
+    {"condition", {{0x556, 2}}, 4, false, true},
+    {"condition: equal", {{0x556, 4}}, 4, false, true},
+    {"separate topology", {{0x652, 1}}, 4, false, true},
+    {"lower left", {{0x4EB, 0x01}}, 4, false, true},
+    {"swizzle", {{0x286, 0x6421}}, 4, false, true},
+    {"restart", {{0x591, 1}}, 4, true, true},
+    {"lines for polygons", {{0x36B, 0x1B01}}, 4, false, true},
+    {"points for back faces", {{0x36C, 0x1B00}}, 5, false, true},
+    {"polygon stipple", {{0x5A3, 1}}, 4, false, true},
+    {"rectangles", {{0x44F, 2}}, 4, false, true},
+    {"line stipple", {{0x59B, 1}}, 1, false, true},
+    {"wide lines", {{0x4EC, 0x40000000}}, 3, false, true},
+    {"large points", {{0x546, 0x40000000}}, 0, false, true},
+    {"line loop", {{0}}, 2, false, true},
+    {"fan", {{0}}, 6, false, true},
+    {"quads", {{0}}, 7, false, true},
+    {"patches", {{0}}, 14, true, true},
+    {"no transform", {{0x64B, 0}}, 4, false, true},
+    {"depth test", {{0x54E, 1}, {0x4B3, 1}}, 4, false, true},
+    {"stencil test", {{0x54E, 1}, {0x4E0, 1}}, 4, false, true},
+    {"first vertex program", {{0x800, 1}}, 4, false, true},
+    {"tessellation", {{0x820, 1}}, 4, false, true},
+    {"tessellation evaluation", {{0x830, 1}}, 4, false, true},
+    {"geometry", {{0x840, 1}}, 4, false, true},
+    {"no vertex program", {{0x810, 0x10}}, 4, false, true},
+    {"no fragment program", {{0x850, 0x50}}, 4, false, true},
+    {"clip mode", {{0x64F, 0}}, 4, false, true},
+    {"clip mode, one side", {{0x64F, 1u << 3}}, 4, false, true},
+    {"no target", {{0x487, 0}}, 4, false, true},
+    {"target off", {{0x204, 0}}, 4, false, true},
+    {"two targets", {{0x487, 2 | 076543210u << 4}, {0x214, 0xD5}}, 4, false, true},
+    {"second output only", {{0x487, 2 | 1u << 7}, {0x204, 0}, {0x214, 0xD5}}, 4, false, true},
+    {"565", {{0x204, 0xE8}}, 4, false, true},
+    {"unknown format", {{0x204, 0xCA}}, 4, false, true},
+    {"wide target", {{0x202, 0x40000}, {0x203, 1}, {0x205, 1u << 12}}, 4, false, true},
+    {"high target", {{0x202, 4}, {0x203, 0x10000}, {0x205, 1u << 12}}, 4, false, true},
+    {"target not mapped", {{0x201, LO(VA + SIZE - 0x1000)}}, 4, false, true},
+    {"deep blocks", {{0x205, 1u << 8}}, 4, false, true},
+    {"vertex program not mapped", {{0x811, SIZE}}, 4, false, true},
+    {"fragment program not mapped", {{0x851, SIZE}}, 4, false, true},
+    {"per instance", {{0x620, 1}}, 4, false, true},
+    {"per instance, stream 1", {{0x621, 1}, {0x704, 1u << 12}, {0x45A, 1 | 0x12u << 21}}, 4, false,
+     true},
+    {"index size", {{0x5F6, 3}}, 4, true, true},
+    {"past the indices", {{0x5F7, 0x7FE}}, 4, true, true},
+    {"no indices", {{0x5F5, LO(VA + INDICES - 1)}}, 4, true, true},
+    {"indices not mapped", {{0x5F3, LO(VA + SIZE)}, {0x5F5, LO(VA + SIZE + 0xFFF)}}, 4, true, true},
+    {"indices half mapped", {{0x5F3, LO(VA + SIZE - 4)}, {0x5F5, LO(VA + SIZE + 0xFFF)}}, 4, true,
+     true},
+    {"raster off", {{0xDF, 0}, {0x4D8, 1}}, 4, false, false},
+    {"no channels", {{0x680, 0}, {0x4D8, 1}}, 4, false, false},
+    {"all culled", {{0x648, 0x408}}, 4, false, false},
+    {"viewport empty", {{0x300, 64}}, 4, false, false},
+    {"clip empty", {{0x3FE, 0}}, 4, false, false},
+    {"scissor empty", {{0x381, 20u | 20u << 16}}, 4, false, false},
+    {"scissor outside", {{0x382, 32u | 40u << 16}}, 4, false, false},
+};
+#define SKIP_COUNT ((uint32_t)(sizeof k_skips / sizeof k_skips[0]))
+static const Skip_Case *g_skip;
+
+static void build_skip(void) {
+  bind_engines();
+  other_target();
+  draw_state();
+  for (uint32_t s = 0; s < 3 && g_skip->set[s].method; s++) {
+    method(S3D, g_skip->set[s].method, g_skip->set[s].value);
+  }
+  method(S3D, 0x586, g_skip->begin);
+  method(S3D, g_skip->indexed ? 0x5F8 : 0x35E, 3);
+  submit(0);
+}
+
+static void test_draw_skips(void) {
+  uint64_t reasons = 0;
+  for (uint32_t i = 0; i < SKIP_COUNT; i++) {
+    g_skip = &k_skips[i];
+    run(build_skip);
+    const uint64_t logged = g_decoder.channels[0].logged;
+    if (g_reference.count != 0 || (logged != 0) != g_skip->logged || (logged & (logged - 1)) != 0) {
+      fprintf(stderr, "%s: %u records, logged 0x%llx\n", g_skip->name, g_reference.count,
+              (unsigned long long)logged);
+    }
+    CHECK(g_reference.count == 0 && (logged != 0) == g_skip->logged);
+    CHECK((logged & (logged - 1)) == 0); /* one reason */
+    CHECK(!g_decoder.unsettled);
+    reasons |= logged;
+  }
+  /* One bit for each register that is looked at, nine for all the rest. */
+  uint32_t reason_count = 0;
+  for (; reasons; reasons &= reasons - 1) reason_count++;
+  CHECK(reason_count == 18 + 9);
+}
+
+static void build_odd_draws(void) {
+  bind_engines();
+  draw_state();
+  draw_arrays(4, 0); /* nothing */
+  method(S3D, 0x485, 0x40030000); /* draws in one method */
+  method(S3D, 0x5FE, 0x40030000);
+  /* A stream that is off, one that is empty as deko3d binds it, one not
+   * mapped, one cut by its limit, and stream 31. */
+  METHODS(S3D, 0x458, 1 | 0x12u << 21 | 7u << 27, 2 | 0x12u << 21 | 7u << 27,
+          3 | 0x12u << 21 | 7u << 27, 0 | 0x12u << 21 | 7u << 27);
+  method(S3D, 0x477, 31 | 0x3FFFu << 7 | 0x0Au << 21 | 2u << 27 | 1u << 31);
+  METHODS(S3D, 0x704, 16, HI(VA), LO(VA), 0);
+  METHODS(S3D, 0x708, 16 | 1u << 12, 0, 0x1000, 0);
+  METHODS(S3D, 0x70C, 16 | 1u << 12, HI(VA), LO(VA + SIZE), 0);
+  METHODS(S3D, 0x77C, 0xFFF | 1u << 12, HI(VA), LO(VA + 0x100), 0);
+  METHODS(S3D, 0x7C2, HI(VA), LO(VA + 0xFFF), 0, 0xFFF, HI(VA), LO(VA + SIZE + 0xFFF));
+  METHODS(S3D, 0x7FE, 0xFF, 0xFFFFFFFF);
+  METHODS(S3D, 0x7C0, HI(VA), LO(VA + VERTICES + 40));
+  draw_arrays(4, 3);
+  /* A pitch target, its layer, and vertices from the third on. */
+  target(0, VA + 0x20000, 512, 32, 0xD6, 1u << 12, 0x4000, 2);
+  method(S3D, 0x35D, 2);
+  METHODS(S3D, 0x7C0, HI(VA), LO(VA + SIZE));
+  draw_arrays(4, 1);
+  method(S3D, 0x586, 4);
+  method(S3D, 0x5F8, 3); /* all up to the limit, as far as it is mapped */
+  submit(0);
+}
+
+static void test_odd_draws(void) {
+  run(build_odd_draws);
+  CHECK(g_reference.count == 3);
+  const Gpu_Command_Draw *d = record(0, 6);
+  CHECK(d->attribute_count == 5 && d->stream_count == 5);
+  CHECK(draw_attribute(d, 4)->index == 31 && draw_attribute(d, 4)->value >> 31 == 1);
+  for (uint32_t i = 0; i < 5; i++) CHECK(draw_stream(d, i)->index == (i < 4 ? i : 31));
+  check_memory(d, &draw_stream(d, 0)->memory, VERTICES, 41);
+  for (uint32_t i = 1; i < 4; i++) {
+    CHECK(draw_stream(d, i)->memory.range_count == 0 && draw_stream(d, i)->memory.size == 0);
+  }
+  CHECK(draw_stream(d, 4)->stride == 0xFFF);
+  check_memory(d, &draw_stream(d, 4)->memory, 0x100, 2 * 0xFFF + 0x3FFF + 16);
+  d = record(1, 6);
+  CHECK(d->target.layout == 0 && d->target.pitch == 512 && d->width == 128 && d->height == 32 &&
+        d->format == 0xD6);
+  CHECK(ranges_of(d, 192)->guest_pa == PA + 0x28000 && ranges_of(d, 192)->size == 32 * 512);
+  CHECK(d->scissor_width == 64 && d->first == 2 && d->count == 1);
+  check_memory(d, &draw_stream(d, 0)->memory, VERTICES, 2 * 24 + 16);
+  d = record(2, 6);
+  check_memory(d, &draw_stream(d, 0)->memory, VERTICES, SIZE - VERTICES);
+  check_memory(d, &draw_stream(d, 4)->memory, 0x100, SIZE - 0x100);
+}
+
+/* Buffers whose pages are all apart: a draw that needs more pieces than a
+ * record can hold is not recorded with a part missing. */
+#define PIECES 3000u
+#define PIECES_VA ((uint64_t)0x1400000000)
+static void test_draw_in_pieces(void) {
+  for (uint32_t streams = 2; streams <= 3; streams++) {
+    restart();
+    for (uint32_t i = 0; i < PIECES; i++) {
+      CHECK_OK(gmmu_map(&g_decoder.gmmu, SPACE, PIECES_VA + i * 0x1000u, 0x1000,
+                        GVA + 0x40000 + i % 2 * 0x2000u, 0));
+    }
+    bind_engines();
+    draw_state();
+    for (uint32_t i = 0; i < 3; i++) {
+      method(S3D, 0x458 + i, i < streams ? i | 0x12u << 21 | 7u << 27 : 1u << 6);
+      METHODS(S3D, 0x700 + i * 4, 16 | 1u << 12, HI(PIECES_VA), LO(PIECES_VA));
+      METHODS(S3D, 0x7C0 + i * 2, HI(PIECES_VA), LO(PIECES_VA + PIECES * 0x1000u - 1));
+    }
+    method(S3D, 0x586, 4);
+    method(S3D, 0x5F8, 3);
+    submit(0);
+    CHECK(update(UINT32_MAX));
+    memset(&g_reference, 0, sizeof g_reference);
+    take_records(&g_reference);
+    CHECK(g_reference.count == (streams == 2 ? 1u : 0u));
+    CHECK(!gpu_decoder_has_work(&g_decoder)); /* skipped, not offered again */
+    if (streams == 3) continue;
+    const Gpu_Command_Draw *d = record(0, 6);
+    CHECK(draw_stream(d, 1)->memory.range_count == PIECES && d->range_count == 2 * PIECES + 4);
+    CHECK(draw_ranges(d, &draw_stream(d, 1)->memory)[PIECES - 1].guest_pa == PA + 0x42000);
+  }
+}
+
+/* deko3d's macro for dkCmdBufDraw (deko3d, draw.mme): one BEGIN and END for
+ * each instance. Parameters: topology, vertices, instances, first vertex,
+ * first instance. */
+static void build_draw_macro(void) {
+  bind_engines();
+  draw_state();
+#define TO(r) (0x10u | (uint32_t)(r) << 8)
+#define EXIT 0x80u
+  static const uint32_t k_draw[] = {
+      NEXT_PARAMETER(6),
+      TO(2) | 1u << 14 | 1u,                        /* r2 = 1 */
+      NEXT_PARAMETER(7),
+      0x61u | 0x35Du << 14,                         /* address, and send a parameter there */
+      EXIT | 0x17u | 7u << 11 | 2u << 14,           /* without instances: the end */
+      0x51u | 5u << 8 | 0x50Eu << 14,               /* address, and a parameter into r5 */
+      0x07u | 5u << 11 | 2u << 14,
+      SEND_REGISTER(5),
+      SEND_TO(0x586), SEND_REGISTER(1),             /* the loop */
+      SEND_TO(0x35E), SEND_REGISTER(6),
+      0x71u | 0x585u << 14,                         /* address, and send 0 there */
+      TO(7) | 7u << 11 | 0x3FFFFu << 14 | 1u,       /* r7 -= 1 */
+      EXIT | 0x17u | 7u << 11 | 0x3FFFAu << 14,
+      TO(1) | 1u << 11 | 2u << 14 | 2u << 22 | 26u << 27 | 0x2u, /* the next instance */
+  };
+#undef TO
+#undef EXIT
+  load_macro(3, 0x20, sizeof k_draw / 4, k_draw);
+  call(3, 5, (const uint32_t[]){4, 6, 3, 30, 0});
+  call(3, 5, (const uint32_t[]){5, 4, 0, 10, 0}); /* no instance */
+  call(3, 5, (const uint32_t[]){5, 4, 1, 10, 9});
+  draw_arrays(5 | 2u << 26, 4); /* the same instance once more */
+  draw_arrays(5 | 1u << 26, 4);
+  draw_arrays(5 | 2u << 26, 4);
+  submit(0);
+}
+
+static void test_draw_macro(void) {
+  run(build_draw_macro);
+  CHECK(g_reference.count == 7);
+  static const uint32_t k_expected[7][4] = {/* topology, first, count, instance */
+                                            {4, 30, 6, 0}, {4, 30, 6, 1}, {4, 30, 6, 2},
+                                            {5, 10, 4, 0}, {5, 10, 4, 0}, {5, 10, 4, 1},
+                                            {5, 10, 4, 1}};
+  for (uint32_t i = 0; i < 7; i++) {
+    const Gpu_Command_Draw *d = record(i, 6);
+    CHECK(d->topology == k_expected[i][0] && d->first == k_expected[i][1] &&
+          d->count == k_expected[i][2] && d->instance == k_expected[i][3]);
+  }
+}
+
+/* A barrier, only if something drawn has no fence or semaphore behind it. */
+static void test_settle(void) {
+  for (uint32_t how = 0; how < 3; how++) {
+    restart();
+    CHECK(gpu_decoder_settle(&g_decoder) && gpu_ring_is_empty());
+    bind_engines();
+    draw_state();
+    draw_arrays(4, 3);
+    if (how == 1) method(S3D, 0xB2, 5);
+    if (how == 2) METHODS(S3D, 0x6C0, HI(VA), LO(VA), 13, 0);
+    if (how == 0) METHODS(S3D, 0x674, 0x3C); /* no fence */
+    submit(0);
+    CHECK(update(UINT32_MAX));
+    fill_ring();
+    CHECK(gpu_decoder_settle(&g_decoder) == (how != 0));
+    gpu_ring_reset();
+    CHECK(gpu_decoder_settle(&g_decoder));
+    memset(&g_reference, 0, sizeof g_reference);
+    take_records(&g_reference);
+    CHECK(g_reference.count == (how == 0 ? 1u : 0u));
+    if (how == 0) CHECK(((const Gpu_Command_Header *)record(0, 7))->size == 8);
+    CHECK(gpu_decoder_settle(&g_decoder) && gpu_ring_is_empty());
+  }
+}
+
 static void build_headers(void) {
   /* Methods split over segments, headers that mean nothing, a segment that
    * ends early, and engines: none bound, unknown, drawing, dispatching. */
@@ -847,17 +1392,20 @@ static void test_headers(void) {
  * names only the guest memory that is mapped. */
 static void test_noise(void) {
   uint32_t random = 7;
+  uint32_t draws = 0;
   for (uint32_t pass = 0; pass < 300; pass++) {
     restart();
     bind_engines();
+    draw_state();
     METHODS(S3D, 0x3FD, span(0, 0xFFFF), span(0, 0xFFFF));
     for (uint32_t i = 0; i < 400; i++) {
       random = random * 1664525u + 1013904223u;
       static const uint32_t k_starts[] = {0x04, 0x1C, 0x46, 0x60, 0x6C, 0x90, 0xB2, 0xC0, 0x100,
-                                          0x1C3, 0x200, 0x360, 0x43E, 0x674, 0x6C0, 0x8E0, 0xE00};
+                                          0x1C3, 0x200, 0x360, 0x43E, 0x674, 0x6C0, 0x8E0, 0xE00,
+                                          0x35D, 0x35E, 0x458, 0x5F2, 0x5F8, 0x700, 0x7C0, 0x904};
       const uint32_t count = 1 + (random >> 9) % 9;
       word(0x20000000u | count << 16 | ((random >> 13) % 5) << 13 |
-           (k_starts[(random >> 16) % 17] + (random >> 21) % 4));
+           (k_starts[(random >> 16) % 25] + (random >> 21) % 4));
       for (uint32_t w = 0; w < count; w++) {
         random = random * 1664525u + 1013904223u;
         static const uint32_t k_small[] = {0, 1, 0x12, 0x13, 64, 0xD5, 0xE8, 0x3C, 0x1000};
@@ -865,6 +1413,13 @@ static void test_noise(void) {
              : (random >> 5) % 4 == 1 ? LO(VA) + (random >> 8) % SIZE
                                       : k_small[(random >> 8) % 9]);
       }
+    }
+    if (pass % 2 == 0) { /* what the noise did to the state, half repaired */
+      METHODS(S3D, 0x582, HI(VA), LO(VA + PROGRAMS));
+      METHODS(S3D, 0x200, HI(VA), LO(VA + FRAME), 64, 32, 0xD5);
+      METHODS(S3D, 0x5F2, HI(VA), LO(VA + INDICES), HI(VA), LO(VA + SIZE), 1);
+      draw_arrays(4, 3);
+      method(S3D, 0x5F8, 3);
     }
     submit(0);
     for (uint32_t i = 0; update(1u << 18); i++) {
@@ -875,9 +1430,15 @@ static void test_noise(void) {
                                   : type == 4 ? &((const Gpu_Command_Copy *)h)->destination
                                   : type == 5 ? &((const Gpu_Command_Clear_Color *)h)->target
                                               : NULL;
-        if (last) {
-          const Gpu_Range *r = ranges_of(h, type == 3 ? 56 : type == 4 ? 96 : 80);
-          for (uint32_t n = 0; n < last->first_range + last->range_count; n++) {
+        if (last || type == 6) {
+          const Gpu_Range *r = ranges_of(h, type == 3   ? 56
+                                            : type == 4 ? 96
+                                            : type == 5 ? 80
+                                                        : 192);
+          const uint32_t ranges = type == 6 ? ((const Gpu_Command_Draw *)h)->range_count
+                                            : last->first_range + last->range_count;
+          if (type == 6) draws++;
+          for (uint32_t n = 0; n < ranges; n++) {
             CHECK(r[n].guest_pa >= PA && r[n].size > 0 && r[n].size <= SIZE &&
                   r[n].guest_pa + r[n].size <= PA + SIZE);
           }
@@ -886,6 +1447,8 @@ static void test_noise(void) {
       }
     }
   }
+  if (draws <= 100) fprintf(stderr, "%u draws\n", draws);
+  CHECK(draws > 100);
 }
 
 int main(void) {
@@ -905,6 +1468,13 @@ int main(void) {
   test_clears();
   test_macros();
   test_endless_macro();
+  test_draw();
+  test_draw_fields();
+  test_draw_skips();
+  test_odd_draws();
+  test_draw_in_pieces();
+  test_draw_macro();
+  test_settle();
   test_headers();
   test_noise();
   vmm_destroy(g_vmm);

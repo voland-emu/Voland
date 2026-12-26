@@ -9,6 +9,7 @@
 #include "common/layout.h"
 #include "gpu/completion.h"
 #include "gpu/executor.h"
+#include "gpu/surface.h"
 
 #include <math.h>
 #include <string.h>
@@ -424,7 +425,7 @@ static void test_bad_records(void) {
       }
     }
   }
-  for (uint32_t type = 1; type <= 5; type++) {
+  for (uint32_t type = 1; type <= 7; type++) {
     CHECK(gpu_ring_reserve((Gpu_Command_Type)type, 8));
     gpu_ring_commit();
   }
@@ -481,6 +482,68 @@ static void test_ranges(void) {
   CHECK_CODE(vmm_layout_physical_to_host(0, 4, NULL), RESULT_INVALID_ARGUMENT);
 }
 
+/* Reading ranges as one piece of memory, and whether two lists touch. */
+static void test_range_lists(void) {
+  fill_window();
+  const Gpu_Range ranges[] = {{0x1000, 16}, {0x100, 1}, {0x2000, 100}};
+  uint8_t expected[117], out[130];
+  memcpy(expected, ram() + 0x1000, 16);
+  memcpy(expected + 16, ram() + 0x100, 1);
+  memcpy(expected + 17, ram() + 0x2000, 100);
+  for (uint32_t offset = 0; offset <= 118; offset++) {
+    for (uint32_t bytes = 0; bytes <= 118; bytes += 1 + bytes / 9) {
+      memset(out, 0xEE, sizeof out);
+      CHECK(gpu_ranges_read(ranges, 3, offset, out, bytes) ==
+            (bytes == 0 || offset + bytes <= 117));
+      for (uint32_t i = 0; i < bytes; i++) {
+        CHECK(out[i] == (offset + i < 117 ? expected[offset + i] : 0));
+      }
+      CHECK(out[bytes] == 0xEE);
+    }
+  }
+  /* Not guest RAM: zeros, and what is behind it still comes. */
+  const uint64_t end = layout_get()->guest_ram_size;
+  const Gpu_Range bad[] = {{end - 7, 8}, {0x1000, 8}, {UINT64_MAX - 3, 8}};
+  static const uint8_t k_zeros[8];
+  CHECK(!gpu_ranges_read(bad, 3, 0, out, 24));
+  CHECK(memcmp(out, k_zeros, 8) == 0 && memcmp(out + 8, expected, 8) == 0 &&
+        memcmp(out + 16, k_zeros, 8) == 0);
+  CHECK(gpu_ranges_read(bad, 3, 8, out, 8) && !gpu_ranges_read(bad, 3, 7, out, 2));
+  CHECK(!gpu_ranges_read(NULL, 0, 0, out, 1) && gpu_ranges_read(NULL, 0, 0, out, 0));
+
+#define OVERLAP(expected_, a0, a1, b0, b1)                                          \
+  CHECK(gpu_ranges_overlap(&(Gpu_Range){a0, a1}, 1, &(Gpu_Range){b0, b1}, 1) == (expected_) && \
+        gpu_ranges_overlap(&(Gpu_Range){b0, b1}, 1, &(Gpu_Range){a0, a1}, 1) == (expected_))
+  OVERLAP(true, 0x100, 16, 0x100, 16);
+  OVERLAP(true, 0x100, 16, 0x10F, 1);
+  OVERLAP(false, 0x100, 16, 0x110, 16);
+  OVERLAP(true, 0x100, 16, 0x0, 0x101);
+  OVERLAP(false, 0x100, 16, 0x0, 0x100);
+  OVERLAP(true, 0x100, 16, 0x104, 2);
+  OVERLAP(false, 0x100, 0, 0x100, 16);
+  OVERLAP(false, 0x108, 0, 0x100, 16);
+  OVERLAP(true, UINT64_MAX - 4, 100, UINT64_MAX - 1, 1);
+#undef OVERLAP
+  CHECK(gpu_ranges_overlap(ranges, 3, &(Gpu_Range){0x2063, 9}, 1));
+  CHECK(!gpu_ranges_overlap(ranges, 3, &(Gpu_Range){0x2064, 9}, 1));
+  CHECK(gpu_ranges_overlap(&(Gpu_Range){0x100, 1}, 1, ranges, 3));
+  CHECK(!gpu_ranges_overlap(ranges, 0, ranges, 3) && !gpu_ranges_overlap(ranges, 3, ranges, 0));
+}
+
+/* Without a GPU a draw does nothing, but it does not hold up what follows. */
+static void test_draws(void) {
+  fill_window();
+  for (uint32_t i = 0; i < 2; i++) {
+    CHECK(gpu_ring_reserve(GPU_COMMAND_DRAW, sizeof(Gpu_Command_Draw)));
+    gpu_ring_commit();
+    CHECK(gpu_ring_reserve(GPU_COMMAND_BARRIER, sizeof(Gpu_Command_Header)));
+    gpu_ring_commit();
+  }
+  push_semaphore(0x300, 0x02020202, 0);
+  memset(g_expected + 0x300, 2, 4);
+  run_and_compare("draws", 0);
+}
+
 int main(void) {
   CHECK_OK(layout_create());
   CHECK_OK(layout_guest_ram_commit(0, WINDOW));
@@ -489,6 +552,8 @@ int main(void) {
   gpu_ring_reset();
   CHECK(gpu_executor_run(UINT32_MAX) == 0);
   test_ranges();
+  test_range_lists();
+  test_draws();
   test_pixels();
   test_semaphores_and_order();
   test_copies();

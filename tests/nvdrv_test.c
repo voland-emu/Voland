@@ -1941,6 +1941,31 @@ static void test_external_consumer(void) {
   CHECK(gpu_executor_run(UINT32_MAX) == 1 && emulator_is_gpu_idle(&emu));
   CHECK(syncpoint(p.c.ctrl, SYNCPT_READ, p.c.syncpoint) == 3);
 
+  /* Something drawn with no fence behind it: a barrier first, and only one. */
+  emu.nvdrv->gpu.unsettled = true;
+  emulator_unload_program(&emu);
+  CHECK(emu.program_loaded && !emulator_is_gpu_idle(&emu));
+  const Gpu_Command_Header *barrier = gpu_ring_peek();
+  CHECK(barrier && barrier->type == 7 && barrier->size == 8);
+  CHECK(gpu_executor_run(UINT32_MAX) == 1 && emulator_is_gpu_idle(&emu));
+
+  /* Virtual time does not run away from the GPU if there is no host clock to
+   * keep them together. */
+  CHECK(nvdrv_next_deadline(emu.nvdrv, 1000) == UINT64_MAX);
+  emu.nvdrv->gpu.unsettled = true;
+  CHECK(!emulator_is_gpu_idle(&emu));
+  const bool deterministic = emu.scheduler.config.deterministic;
+  emu.scheduler.config.deterministic = false;
+  CHECK(nvdrv_next_deadline(emu.nvdrv, 1000) == UINT64_MAX);
+  emu.scheduler.config.deterministic = true;
+  CHECK(nvdrv_next_deadline(emu.nvdrv, 1000) == 1000 + VT_QUANTUM_CYCLES);
+  emu.nvdrv->ring_consumer_is_external = false; /* done within the round */
+  CHECK(nvdrv_next_deadline(emu.nvdrv, 1000) == UINT64_MAX);
+  emu.nvdrv->ring_consumer_is_external = true;
+  emu.scheduler.config.deterministic = deterministic;
+  CHECK(gpu_executor_run(UINT32_MAX) == 1);
+  CHECK(nvdrv_next_deadline(emu.nvdrv, 1000) == UINT64_MAX);
+
   /* The next program: still external, and the ring's indices go on, since the
    * consumer has its own idea of them. */
   emulator_unload_program(&emu);

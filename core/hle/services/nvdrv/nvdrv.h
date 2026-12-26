@@ -109,7 +109,9 @@ void nvdrv_set_external_ring_consumer(Nvdrv_Context *nvdrv, bool external);
 
 /* Whether the command ring's consumer is done with every record, so nothing
  * touches guest memory behind the core's back. Applies the completion ring as
- * nvdrv_update does: a consumer that finds it full waits for that. */
+ * nvdrv_update does: a consumer that finds it full waits for that. Something
+ * drawn but not fenced is brought to guest memory first (gpu_decoder_settle),
+ * so this can say no once more after the ring ran empty. */
 bool nvdrv_is_gpu_idle(Nvdrv_Context *nvdrv);
 
 /* Everything back to its state after nvdrv_init, and both GPU rings empty.
@@ -132,7 +134,9 @@ Error nvdrv_register(Nvdrv_Context *nvdrv, SM_Context *sm);
 void nvdrv_update(Nvdrv_Context *nvdrv, uint64_t now);
 /* One scheduler round after `now` if a channel has decoding left to do,
  * UINT64_MAX if not. For the scheduler's deadline handler: idle time passes
- * while the GPU works, a round's share at a time. */
+ * while the GPU works, a round's share at a time. In deterministic mode the
+ * same goes while an external consumer has records left: a guest that waits
+ * for a fence must not sleep past its timeout before the GPU had a turn. */
 uint64_t nvdrv_next_deadline(const Nvdrv_Context *nvdrv, uint64_t now);
 
 /* The instance behind `file` if it is open on `device`. For ioctls that
