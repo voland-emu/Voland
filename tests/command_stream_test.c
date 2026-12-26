@@ -49,7 +49,7 @@ static bool pop(uint32_t bytes, uint32_t value) {
 }
 
 static void test_format(void) {
-  CHECK(GPU_COMMAND_STREAM_VERSION == 3);
+  CHECK(GPU_COMMAND_STREAM_VERSION == 4);
   CHECK(offsetof(Gpu_Command_Syncpoint, value) == 12);
   CHECK(offsetof(Gpu_Command_Semaphore, timestamp) == 16);
   CHECK(offsetof(Gpu_Command_Semaphore, with_timestamp) == 28);
@@ -64,7 +64,9 @@ static void test_format(void) {
         offsetof(Gpu_Command_Draw, first) == 116 && offsetof(Gpu_Command_Draw, indices) == 140 &&
         offsetof(Gpu_Command_Draw, programs) == 152 &&
         offsetof(Gpu_Command_Draw, constant_count) == 176 && offsetof(Gpu_Command_Draw, depth) == 192 &&
-        offsetof(Gpu_Draw_Depth, format) == 32 && sizeof(Gpu_Command_Draw) == 240);
+        offsetof(Gpu_Draw_Depth, format) == 32 && offsetof(Gpu_Command_Draw, blend) == 240 &&
+        offsetof(Gpu_Draw_Blend, alpha) == 12 && offsetof(Gpu_Draw_Blend, constant) == 24 &&
+        sizeof(Gpu_Command_Draw) == 280);
   CHECK(offsetof(Gpu_Memory, size) == 8 && offsetof(Gpu_Draw_Constant, memory) == 8 &&
         offsetof(Gpu_Draw_Stream, memory) == 8 && offsetof(Gpu_Draw_Attribute, value) == 4);
   CHECK(offsetof(Gpu_Surface, pitch) == 12 && offsetof(Gpu_Surface, block_height_log2) == 24);
@@ -72,7 +74,7 @@ static void test_format(void) {
 
 static void test_layout_and_order(void) {
   gpu_ring_reset();
-  CHECK(*word_at(0) == 0 && *word_at(4) == 0 && *word_at(8) == 3 && !gpu_ring_peek());
+  CHECK(*word_at(0) == 0 && *word_at(4) == 0 && *word_at(8) == 4 && !gpu_ring_peek());
   gpu_ring_consume(); /* nothing there */
   CHECK(*word_at(4) == 0);
 

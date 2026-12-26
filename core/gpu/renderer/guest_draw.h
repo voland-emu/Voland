@@ -32,6 +32,12 @@
  * draws it in one go. Presenting without the way through guest memory, and
  * keeping several targets, come later.
  *
+ * Blending is WebGPU's, done in linear light for sRGB targets as on the Tegra
+ * X1; the last bit of a blended color can differ. WebGPU has one blend
+ * constant, color and alpha together. So a color function that takes the
+ * constant's alpha gets it in all four components, and a draw that needs the
+ * constant's color as well is skipped.
+ *
  * A draw that cannot be carried out is logged, once per reason, and skipped.
  * State that has not changed since the last draw is not set again (section
  * 13, gate 2). A shader the caches do not have is compiled on the spot.

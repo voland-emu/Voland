@@ -84,6 +84,8 @@ test("draws read and write guest memory on both sides of 2 GiB", async ({ page, 
             isIndexed ? 0 : 1, isIndexed ? 1 : 0, isIndexed ? 2 : 0, memories.length,
             // The depth target: linear, D32_FLOAT, less, written.
             0, memories.length - 1, 1, PITCH, 0, HEIGHT, 0, 0, 0x0a, 2, 1, 0,
+            // Blending: the table's color, a fifth of its red, and nothing of what was there.
+            ...(isIndexed ? new Array(10).fill(0) : [1, 12, 1, 1, 2, 1, ...[0.2, 1, 1, 1].map(float)]),
             ...memories.flatMap(([address, size]) => [address - guestRam, 0, size, 0]),
             ...(isIndexed
               ? [0, 24, ...part(3), 0, (0x02 << 21 | 7 << 27) >>> 0, 1, (12 << 7 | 0x02 << 21 | 7 << 27) >>> 0]
@@ -142,7 +144,7 @@ test("draws read and write guest memory on both sides of 2 GiB", async ({ page, 
               const isTable = x >= 50 && x < 62 && y >= 4 && y < 28;
               const isHidden = y < NEAR_ROWS;
               const isDrawn = (isStrip || isTable) && !isHidden;
-              const expected = !isDrawn ? 0x55555555 : isStrip ? 0xff66ff00 : 0xff0000ff;
+              const expected = !isDrawn ? 0x55555555 : isStrip ? 0xff66ff00 : 0xff000033;
               const shown = view.getUint32(at.target + y * PITCH + x * 4, true);
               if (shown !== expected && wrong.length < 10) {
                 wrong.push(place + ": " + x + ", " + y + " is " + shown.toString(16));

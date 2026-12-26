@@ -326,6 +326,51 @@
 #define MAXWELL_3D_COLOR_WRITE_SHIFT 4u /* from one to the next */
 #define MAXWELL_3D_COLOR_WRITE_CHANNELS 4u
 
+/* 3D: blending, by color output. Either all outputs share one set of
+ * functions, or each has its own; nothing else differs. */
+#define MAXWELL_3D_BLEND 0x4D8u /* on or off, one register per output */
+#define MAXWELL_3D_BLEND_PER_TARGET 0x4B9u /* which set counts */
+#define MAXWELL_3D_BLEND_SEPARATE_ALPHA 0x4CFu /* 0: alpha is blended as color is */
+#define MAXWELL_3D_BLEND_COLOR_OPERATION 0x4D0u
+#define MAXWELL_3D_BLEND_COLOR_SOURCE 0x4D1u
+#define MAXWELL_3D_BLEND_COLOR_DESTINATION 0x4D2u
+#define MAXWELL_3D_BLEND_ALPHA_OPERATION 0x4D3u
+#define MAXWELL_3D_BLEND_ALPHA_SOURCE 0x4D4u
+#define MAXWELL_3D_BLEND_ALPHA_DESTINATION 0x4D6u /* not 0x4D5 */
+#define MAXWELL_3D_BLEND_TARGET 0x780u /* 8 registers per output, in this order: */
+#define MAXWELL_3D_BLEND_TARGET_REGISTERS 8u
+/* deko3d sets the alpha functions but never this one, so it has to be 1 when
+ * a channel is opened. The only register that does not start as 0 here. */
+#define MAXWELL_3D_BLEND_TARGET_SEPARATE_ALPHA 0u
+#define MAXWELL_3D_BLEND_TARGET_COLOR_OPERATION 1u
+#define MAXWELL_3D_BLEND_TARGET_COLOR_SOURCE 2u
+#define MAXWELL_3D_BLEND_TARGET_COLOR_DESTINATION 3u
+#define MAXWELL_3D_BLEND_TARGET_ALPHA_OPERATION 4u
+#define MAXWELL_3D_BLEND_TARGET_ALPHA_SOURCE 5u
+#define MAXWELL_3D_BLEND_TARGET_ALPHA_DESTINATION 6u
+#define MAXWELL_3D_BLEND_CONSTANT 0x4C7u /* 4 floats: red to alpha */
+
+/* The registers take Direct3D's numbers and OpenGL's. Operations: 1 add, 2
+ * subtract, 3 reverse subtract, 4 minimum, 5 maximum; or: */
+#define MAXWELL_BLEND_GL_ADD 0x8006u
+#define MAXWELL_BLEND_GL_MINIMUM 0x8007u
+#define MAXWELL_BLEND_GL_MAXIMUM 0x8008u
+#define MAXWELL_BLEND_GL_SUBTRACT 0x800Au
+#define MAXWELL_BLEND_GL_REVERSE_SUBTRACT 0x800Bu
+/* Factors: 1 to 11 are Gpu_Draw_Blend_Factor's (command_stream.h), then: */
+#define MAXWELL_BLEND_CONSTANT_COLOR 0x0Eu
+#define MAXWELL_BLEND_INVERSE_CONSTANT_COLOR 0x0Fu
+/* OpenGL's, with a bit added: 0x4000 zero, 0x4001 one, from 0x4300 on the
+ * source color to source alpha saturated; and the constants. */
+#define MAXWELL_BLEND_GL_ZERO 0x4000u
+#define MAXWELL_BLEND_GL_ONE 0x4001u
+#define MAXWELL_BLEND_GL_SOURCE_COLOR 0x4300u
+#define MAXWELL_BLEND_GL_SATURATE 0x4308u
+#define MAXWELL_BLEND_GL_CONSTANT_COLOR 0xC001u
+#define MAXWELL_BLEND_GL_INVERSE_CONSTANT_COLOR 0xC002u
+#define MAXWELL_BLEND_GL_CONSTANT_ALPHA 0xC003u
+#define MAXWELL_BLEND_GL_INVERSE_CONSTANT_ALPHA 0xC004u
+
 /* 3D: the depth test. Off, nothing is written either. */
 #define MAXWELL_3D_DEPTH_TEST 0x4B3u
 #define MAXWELL_3D_DEPTH_WRITE 0x4BAu
@@ -343,7 +388,7 @@
 /* 3D: what a draw is skipped for while it is on. */
 #define MAXWELL_3D_STENCIL_TEST 0x4E0u
 #define MAXWELL_3D_ALPHA_TEST 0x4BBu
-#define MAXWELL_3D_BLEND 0x4D8u /* one register per target */
+#define MAXWELL_3D_ADVANCED_BLEND 0x374u /* only while blending is on */
 #define MAXWELL_3D_LOGIC_OPERATION 0x671u
 #define MAXWELL_3D_SAMPLES 0x574u
 #define MAXWELL_3D_SAMPLES_MASK 0xFu

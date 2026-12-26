@@ -921,6 +921,7 @@ static uint32_t float_bits(float value) {
 }
 
 #define FRAME 0x10000u /* 64x32 RGBA, blocks of two GOBs: 0x2000 bytes */
+#define DRAW_BYTES 280u /* of the record before its lists */
 #define DEPTH 0x12000u /* 80x40, blocks of two GOBs: 0x6000 bytes */
 #define VERTICES 0x1000u
 #define INDICES 0x2000u
@@ -962,7 +963,8 @@ static void draw_state(void) {
   static const uint32_t k_zero[] = {0x4D8, 0x4BB, 0x671, 0x574, 0x54F, 0x653, 0x556, 0x652,
                                     0x286, 0x591, 0x5A3, 0x44F, 0x59B, 0x54E, 0x4B3, 0x4E0,
                                     0x800, 0x820, 0x830, 0x840, 0x620, 0x446, 0x50D, 0x214,
-                                    0x4BA, 0x66F, 0x370, 0x371, 0x372};
+                                    0x4BA, 0x66F, 0x370, 0x371, 0x372, 0x4B9,
+                                    0x374, 0x4CF};
   for (uint32_t i = 0; i < sizeof k_zero / 4; i++) method(S3D, k_zero[i], 0);
 }
 
@@ -974,15 +976,15 @@ static void draw_arrays(uint32_t begin, uint32_t count) {
 
 static const Gpu_Range *draw_ranges(const Gpu_Command_Draw *d, const Gpu_Memory *m) {
   CHECK(m->first_range + m->range_count <= d->range_count);
-  return ranges_of(d, 240) + m->first_range;
+  return ranges_of(d, DRAW_BYTES) + m->first_range;
 }
 static const Gpu_Draw_Constant *draw_constant(const Gpu_Command_Draw *d, uint32_t i) {
   CHECK(i < d->constant_count);
-  return (const Gpu_Draw_Constant *)(ranges_of(d, 240) + d->range_count) + i;
+  return (const Gpu_Draw_Constant *)(ranges_of(d, DRAW_BYTES) + d->range_count) + i;
 }
 static const Gpu_Draw_Stream *draw_stream(const Gpu_Command_Draw *d, uint32_t i) {
   CHECK(i < d->stream_count);
-  return (const Gpu_Draw_Stream *)((const Gpu_Draw_Constant *)(ranges_of(d, 240) + d->range_count) +
+  return (const Gpu_Draw_Stream *)((const Gpu_Draw_Constant *)(ranges_of(d, DRAW_BYTES) + d->range_count) +
                                    d->constant_count) + i;
 }
 static const Gpu_Draw_Attribute *draw_attribute(const Gpu_Command_Draw *d, uint32_t i) {
@@ -1035,7 +1037,7 @@ static void test_draw(void) {
   CHECK(d->target.layout == 1 && d->target.pitch == 256 && d->target.rows == 32 &&
         d->target.block_height_log2 == 1 && d->target.first_range == 0 &&
         d->target.range_count == 1);
-  CHECK(ranges_of(d, 240)->guest_pa == PA + FRAME && ranges_of(d, 240)->size == 0x2000);
+  CHECK(ranges_of(d, DRAW_BYTES)->guest_pa == PA + FRAME && ranges_of(d, DRAW_BYTES)->size == 0x2000);
   CHECK(d->format == 0xD5 && d->width == 64 && d->height == 32 && d->color_mask == 15);
   CHECK(d->viewport_scale[0] == 32 && d->viewport_scale[1] == -16 && d->viewport_scale[2] == 1);
   CHECK(d->viewport_offset[0] == 32 && d->viewport_offset[1] == 16 && d->viewport_offset[2] == 0);
@@ -1069,7 +1071,7 @@ static void test_draw(void) {
   check_memory(d, &draw_constant(d, 2)->memory, 0x5000, 0x100);
   CHECK(draw_constant(d, 3)->memory.range_count == 0 && draw_constant(d, 3)->memory.size == 0);
   check_memory(d, &draw_constant(d, 4)->memory, SIZE - 0x80, 0x80);
-  CHECK(d->header.size == 240 + d->range_count * 16 + 5 * 20 + 20 + 2 * 8);
+  CHECK(d->header.size == DRAW_BYTES + d->range_count * 16 + 5 * 20 + 20 + 2 * 8);
   CHECK(d->range_count == 1 + 2 + 1 + 1 + 2 + 1 + 1);
 
   d = record(1, 6);
@@ -1251,8 +1253,23 @@ typedef struct Skip_Case {
   bool logged;
 } Skip_Case;
 
+#define BLENDS(operation, source, destination) \
+  {0x4D8, 1}, {0x4D0, operation}, {0x4D1, source}, {0x4D2, destination}
 static const Skip_Case k_skips[] = {
-    {"blending", {{0x4D8, 1}}, 4, false, true},
+    {"blending, nothing set", {{0x4D8, 1}}, 4, false, true},
+    {"blend: operation 6", {BLENDS(6, 2, 2)}, 4, false, true},
+    {"blend: operation 0x8009", {BLENDS(0x8009, 2, 2)}, 4, false, true},
+    {"blend: factor 0", {BLENDS(1, 0, 2)}, 4, false, true},
+    {"blend: two sources", {BLENDS(1, 2, 0x10)}, 4, false, true},
+    {"blend: two sources, OpenGL's", {BLENDS(1, 0xC900, 2)}, 4, false, true},
+    {"blend: factor 12", {BLENDS(1, 12, 2)}, 4, false, true},
+    {"blend: factor 13", {BLENDS(1, 2, 13)}, 4, false, true},
+    {"blend: factor 0x42FF", {BLENDS(1, 0x42FF, 2)}, 4, false, true},
+    {"blend: factor 0x4309", {BLENDS(1, 2, 0x4309)}, 4, false, true},
+    {"blend: factor 0xC005", {BLENDS(1, 0xC005, 2)}, 4, false, true},
+    {"blend: alpha operation", {BLENDS(1, 2, 2), {0x4CF, 1}, {0x4D3, 9}}, 4, false, true},
+    {"blend: alpha factor", {BLENDS(1, 2, 2), {0x4CF, 1}, {0x4D3, 1}}, 4, false, true},
+    {"blend: advanced", {BLENDS(1, 2, 2), {0x374, 1}}, 4, false, true},
     {"alpha test", {{0x4BB, 1}}, 4, false, true},
     {"logic operation", {{0x671, 1}}, 4, false, true},
     {"samples", {{0x574, 2}}, 4, false, true},
@@ -1371,10 +1388,121 @@ static void test_draw_skips(void) {
     CHECK(!g_decoder.unsettled);
     reasons |= logged;
   }
-  /* One bit for each register that is looked at, ten for all the rest. */
+  /* One bit for each register that is looked at, eleven for all the rest. */
   uint32_t reason_count = 0;
   for (; reasons; reasons &= reasons - 1) reason_count++;
-  CHECK(reason_count == 18 + 10);
+  CHECK(reason_count == 17 + 11);
+}
+
+/* Every number that a blend register takes, and what it is in the record. */
+static const Setting k_operations[] = {
+    {1, 1},      {2, 2},      {3, 3},      {4, 4},      {5, 5},
+    {0x8006, 1}, {0x800A, 2}, {0x800B, 3}, {0x8007, 4}, {0x8008, 5},
+};
+static const Setting k_factors[] = {
+    {1, 1},       {2, 2},       {3, 3},       {4, 4},       {5, 5},       {6, 6},
+    {7, 7},       {8, 8},       {9, 9},       {10, 10},     {11, 11},     {14, 12},
+    {15, 13},     {0x4000, 1},  {0x4001, 2},  {0x4300, 3},  {0x4301, 4},  {0x4302, 5},
+    {0x4303, 6},  {0x4304, 7},  {0x4305, 8},  {0x4306, 9},  {0x4307, 10}, {0x4308, 11},
+    {0xC001, 12}, {0xC002, 13}, {0xC003, 14}, {0xC004, 15},
+};
+#define OPERATIONS ((uint32_t)(sizeof k_operations / sizeof k_operations[0]))
+#define FACTORS ((uint32_t)(sizeof k_factors / sizeof k_factors[0]))
+/* The one `by` places after `i` in the table of factors. */
+#define FACTOR(i, by) k_factors[((i) + (by)) % FACTORS]
+
+static void build_blends(void) {
+  bind_engines();
+  draw_state();
+  draw_arrays(4, 3); /* off */
+  METHODS(S3D, 0x4C7, F(0.25f), F(0.5f), F(0.75f), F(1));
+  method(S3D, 0x4D8, 1);
+  /* Shared functions: each operation, then each factor in each place. */
+  method(S3D, 0x4CF, 1);
+  METHODS(S3D, 0x4D0, 1, 1, 1, 1, 1);
+  method(S3D, 0x4D6, 1);
+  for (uint32_t i = 0; i < OPERATIONS; i++) {
+    method(S3D, 0x4D0, k_operations[i].method);
+    method(S3D, 0x4D3, k_operations[(i + 1) % OPERATIONS].method);
+    draw_arrays(4, 3);
+  }
+  method(S3D, 0x4D0, 1);
+  method(S3D, 0x4D3, 1);
+  for (uint32_t i = 0; i < FACTORS; i++) {
+    method(S3D, 0x4D1, FACTOR(i, 0).method);
+    method(S3D, 0x4D2, FACTOR(i, 1).method);
+    method(S3D, 0x4D4, FACTOR(i, 2).method);
+    method(S3D, 0x4D6, FACTOR(i, 3).method);
+    draw_arrays(4, 3);
+  }
+  /* As deko3d has it: a function per target, and nothing said about alpha. */
+  METHODS(S3D, 0x4D0, 2, 3, 4, 3, 7);
+  method(S3D, 0x4D6, 8);
+  method(S3D, 0x4B9, 1);
+  METHODS(S3D, 0x781, 0x8006, 0x4302, 0x4303, 0x800A, 0x4001, 0x4000);
+  METHODS(S3D, 0x788, 0, 9, 9, 9, 9, 9, 9); /* another target's */
+  draw_arrays(4, 3);
+  method(S3D, 0x780, 0);
+  draw_arrays(4, 3);
+  method(S3D, 0x4B9, 0);
+  draw_arrays(4, 3);
+  method(S3D, 0x4CF, 0); /* what alpha has then does not matter */
+  METHODS(S3D, 0x4D3, 77, 77);
+  draw_arrays(4, 3);
+  METHODS(S3D, 0x4D0, 4, 77, 0); /* nor what the factors of a minimum are */
+  draw_arrays(4, 3);
+  method(S3D, 0x4D9, 1); /* another target's switch */
+  method(S3D, 0x4D8, 0);
+  method(S3D, 0x374, 1);
+  draw_arrays(4, 3);
+  method(S3D, 0x4D8, 1); /* no color is written, only depth */
+  method(S3D, 0x680, 0);
+  method(S3D, 0x54E, 1);
+  METHODS(S3D, 0x4B3, 1);
+  METHODS(S3D, 0x4BA, 1);
+  draw_arrays(4, 3);
+  submit(0);
+}
+
+static bool is_function(const Gpu_Draw_Blend_Function *f, uint32_t operation, uint32_t source,
+                        uint32_t destination) {
+  return f->operation == operation && f->source == source && f->destination == destination;
+}
+
+static void test_blends(void) {
+  static const Gpu_Draw_Blend k_none;
+  run(build_blends);
+  CHECK(g_reference.count == 1 + OPERATIONS + FACTORS + 7 && g_decoder.channels[0].logged == 0);
+#define BLEND(i) (&((const Gpu_Command_Draw *)record(i, 6))->blend)
+  CHECK(memcmp(BLEND(0), &k_none, sizeof k_none) == 0);
+  for (uint32_t i = 0; i < OPERATIONS; i++) {
+    const uint32_t color = k_operations[i].value, alpha = k_operations[(i + 1) % OPERATIONS].value;
+    const Gpu_Draw_Blend *b = BLEND(1 + i);
+    CHECK(is_function(&b->color, color, color > 3 ? 2 : 1, color > 3 ? 2 : 1));
+    CHECK(is_function(&b->alpha, alpha, alpha > 3 ? 2 : 1, alpha > 3 ? 2 : 1));
+    CHECK(memcmp(b->constant, k_none.constant, sizeof b->constant) == 0);
+  }
+  static const float k_constant[4] = {0.25f, 0.5f, 0.75f, 1.0f};
+  for (uint32_t i = 0; i < FACTORS; i++) {
+    const Gpu_Draw_Blend *b = BLEND(1 + OPERATIONS + i);
+    CHECK(is_function(&b->color, 1, FACTOR(i, 0).value, FACTOR(i, 1).value));
+    CHECK(is_function(&b->alpha, 1, FACTOR(i, 2).value, FACTOR(i, 3).value));
+    bool uses = false;
+    for (uint32_t k = 0; k < 4; k++) uses |= FACTOR(i, k).value >= 12;
+    CHECK(memcmp(b->constant, uses ? k_constant : k_none.constant, sizeof k_constant) == 0);
+  }
+  const uint32_t next = 1 + OPERATIONS + FACTORS;
+  CHECK(is_function(&BLEND(next)->color, 1, 5, 6) && is_function(&BLEND(next)->alpha, 2, 2, 1));
+  CHECK(is_function(&BLEND(next + 1)->color, 1, 5, 6) &&
+        is_function(&BLEND(next + 1)->alpha, 1, 5, 6));
+  CHECK(is_function(&BLEND(next + 2)->color, 2, 3, 4) &&
+        is_function(&BLEND(next + 2)->alpha, 3, 7, 8));
+  CHECK(is_function(&BLEND(next + 3)->color, 2, 3, 4) &&
+        is_function(&BLEND(next + 3)->alpha, 2, 3, 4));
+  CHECK(is_function(&BLEND(next + 4)->color, 4, 2, 2) &&
+        is_function(&BLEND(next + 4)->alpha, 4, 2, 2));
+  for (uint32_t i = 5; i < 7; i++) CHECK(memcmp(BLEND(next + i), &k_none, sizeof k_none) == 0);
+#undef BLEND
 }
 
 static void build_odd_draws(void) {
@@ -1422,7 +1550,7 @@ static void test_odd_draws(void) {
   d = record(1, 6);
   CHECK(d->target.layout == 0 && d->target.pitch == 512 && d->width == 128 && d->height == 32 &&
         d->format == 0xD6);
-  CHECK(ranges_of(d, 240)->guest_pa == PA + 0x28000 && ranges_of(d, 240)->size == 32 * 512);
+  CHECK(ranges_of(d, DRAW_BYTES)->guest_pa == PA + 0x28000 && ranges_of(d, DRAW_BYTES)->size == 32 * 512);
   CHECK(d->scissor_width == 64 && d->first == 2 && d->count == 1);
   check_memory(d, &draw_stream(d, 0)->memory, VERTICES, 2 * 24 + 16);
   d = record(2, 6);
@@ -1586,10 +1714,11 @@ static void test_noise(void) {
       static const uint32_t k_starts[] = {0x04, 0x1C, 0x46, 0x60, 0x6C, 0x90, 0xB2, 0xC0, 0x100,
                                           0x1C3, 0x200, 0x360, 0x43E, 0x674, 0x6C0, 0x8E0, 0xE00,
                                           0x35D, 0x35E, 0x458, 0x5F2, 0x5F8, 0x700, 0x7C0, 0x904,
-                                          0x3F8, 0x48A, 0x4B3, 0x4C3, 0x54E};
+                                          0x3F8, 0x48A, 0x4B3, 0x4C3, 0x54E, 0x4D0,
+                                          0x781};
       const uint32_t count = 1 + (random >> 9) % 9;
       word(0x20000000u | count << 16 | ((random >> 13) % 5) << 13 |
-           (k_starts[(random >> 16) % 30] + (random >> 21) % 4));
+           (k_starts[(random >> 16) % 32] + (random >> 21) % 4));
       for (uint32_t w = 0; w < count; w++) {
         random = random * 1664525u + 1013904223u;
         static const uint32_t k_small[] = {0, 1, 0x0A, 0x13, 64, 0xD5, 0xE8, 0x3C, 0x1000};
@@ -1624,7 +1753,7 @@ static void test_noise(void) {
                                             : type == 4 ? 96
                                             : type == 5 ? 80
                                             : type == 8 ? 64
-                                                        : 240);
+                                                        : DRAW_BYTES);
           const uint32_t ranges = type == 6 ? ((const Gpu_Command_Draw *)h)->range_count
                                             : last->first_range + last->range_count;
           if (type == 6) draws++;
@@ -1662,6 +1791,7 @@ int main(void) {
   test_draw();
   test_draw_fields();
   test_draw_skips();
+  test_blends();
   test_odd_draws();
   test_draw_in_pieces();
   test_draw_macro();

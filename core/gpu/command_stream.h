@@ -37,7 +37,7 @@
 #include "common/layout.h"
 #include "gpu/memory/gmmu.h"
 
-#define GPU_COMMAND_STREAM_VERSION 3u
+#define GPU_COMMAND_STREAM_VERSION 4u
 
 /* Region offsets, in bytes from Memory_Layout.gpu_ring_base. */
 #define GPU_RING_WRITE_INDEX_OFFSET 0u /* u32; the producer's */
@@ -225,6 +225,47 @@ typedef struct Gpu_Draw_Depth {
   uint32_t reserved;
 } Gpu_Draw_Depth;
 
+typedef enum Gpu_Draw_Blend_Operation {
+  GPU_DRAW_BLEND_NONE = 0, /* no blending: the new color replaces the old */
+  GPU_DRAW_BLEND_ADD = 1,
+  GPU_DRAW_BLEND_SUBTRACT = 2,         /* new - old */
+  GPU_DRAW_BLEND_REVERSE_SUBTRACT = 3, /* old - new */
+  GPU_DRAW_BLEND_MINIMUM = 4,          /* of the two colors: factors do not count */
+  GPU_DRAW_BLEND_MAXIMUM = 5,
+} Gpu_Draw_Blend_Operation;
+
+/* "Source" is what the program puts out, "destination" what the target has.
+ * A target without alpha (the X8 formats) reads as alpha 1. */
+typedef enum Gpu_Draw_Blend_Factor {
+  GPU_DRAW_FACTOR_NONE = 0, /* no blending */
+  GPU_DRAW_FACTOR_ZERO = 1,
+  GPU_DRAW_FACTOR_ONE = 2,
+  GPU_DRAW_FACTOR_SOURCE_COLOR = 3,
+  GPU_DRAW_FACTOR_INVERSE_SOURCE_COLOR = 4,
+  GPU_DRAW_FACTOR_SOURCE_ALPHA = 5,
+  GPU_DRAW_FACTOR_INVERSE_SOURCE_ALPHA = 6,
+  GPU_DRAW_FACTOR_DESTINATION_ALPHA = 7,
+  GPU_DRAW_FACTOR_INVERSE_DESTINATION_ALPHA = 8,
+  GPU_DRAW_FACTOR_DESTINATION_COLOR = 9,
+  GPU_DRAW_FACTOR_INVERSE_DESTINATION_COLOR = 10,
+  GPU_DRAW_FACTOR_SOURCE_ALPHA_SATURATED = 11,
+  GPU_DRAW_FACTOR_CONSTANT_COLOR = 12,
+  GPU_DRAW_FACTOR_INVERSE_CONSTANT_COLOR = 13,
+  GPU_DRAW_FACTOR_CONSTANT_ALPHA = 14,
+  GPU_DRAW_FACTOR_INVERSE_CONSTANT_ALPHA = 15,
+} Gpu_Draw_Blend_Factor;
+
+typedef struct Gpu_Draw_Blend_Function {
+  uint32_t operation; /* Gpu_Draw_Blend_Operation */
+  uint32_t source, destination; /* Gpu_Draw_Blend_Factor */
+} Gpu_Draw_Blend_Function;
+
+/* All 0 if the draw does not blend; otherwise both functions are set. */
+typedef struct Gpu_Draw_Blend {
+  Gpu_Draw_Blend_Function color, alpha;
+  float constant[4]; /* red to alpha; 0 if no factor uses it */
+} Gpu_Draw_Blend;
+
 /* One draw of one instance to one color target, with all the state it needs:
  * nothing carries over from an earlier record. Then:
  *   Gpu_Range[range_count]
@@ -259,13 +300,15 @@ typedef struct Gpu_Command_Draw {
   Gpu_Memory programs[GPU_DRAW_STAGE_COUNT]; /* a window that holds each */
   uint32_t constant_count, stream_count, attribute_count, range_count;
   Gpu_Draw_Depth depth;
+  Gpu_Draw_Blend blend;
 } Gpu_Command_Draw;
 
 _Static_assert(sizeof(Gpu_Command_Header) == 8 && sizeof(Gpu_Command_Syncpoint) == 16 &&
                    sizeof(Gpu_Command_Semaphore) == 32 && sizeof(Gpu_Surface) == 32 &&
                    sizeof(Gpu_Command_Write) == 56 && sizeof(Gpu_Command_Copy) == 96 &&
-                   sizeof(Gpu_Command_Clear_Color) == 80 && sizeof(Gpu_Command_Draw) == 240 &&
+                   sizeof(Gpu_Command_Clear_Color) == 80 && sizeof(Gpu_Command_Draw) == 280 &&
                    sizeof(Gpu_Command_Clear_Depth) == 64 && sizeof(Gpu_Draw_Depth) == 48 &&
+                   sizeof(Gpu_Draw_Blend) == 40 &&
                    sizeof(Gpu_Draw_Constant) == 20 && sizeof(Gpu_Draw_Stream) == 20 &&
                    sizeof(Gpu_Draw_Attribute) == 8 && sizeof(Gpu_Range) == 16,
                "record layouts are shared with the GPU worker's module");
