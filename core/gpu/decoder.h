@@ -19,24 +19,28 @@
  * What is carried out:
  *   channel   SET_OBJECT, semaphores, syncpoint increment and wait
  *   3D        macros, inline uploads, constant buffer updates and bindings,
- *             color clears, draws, semaphores, syncpoint increment
+ *             color and depth clears, draws, semaphores, syncpoint increment
  *   compute   inline uploads, semaphores
  *   inline    inline uploads
  *   copy      pitch and block-linear copies, semaphores
  * Everything else only sets registers. What a program would miss is logged,
- * once per kind and channel: dispatches, 2D blits, depth and stencil
- * clears, counter reports, semaphore arithmetic, copies that rearrange
- * components, block depths above one GOB, other clear formats. Counter
- * reports write 0 with a timestamp, so no one waits for them forever.
+ * once per kind and channel: dispatches, 2D blits, stencil clears, depth
+ * clears of a format other than D32_FLOAT, counter reports, semaphore
+ * arithmetic, copies that rearrange components, block depths above one GOB,
+ * other clear formats. Counter reports write 0 with a timestamp, so no one
+ * waits for them forever.
  *
  * Draws. A draw becomes one record with all its state, so the consumer keeps
  * none. Taken so far: triangles, strips, lines, line strips and points, with
- * or without indices, a vertex and a fragment program, one color target. A
- * draw that needs more is skipped as a whole, and logged with what it was:
- * blending, depth or stencil tests with a depth target, alpha test, logic
- * operations, several targets or samples, other shader stages, streams that
- * advance per instance, primitive restart, the topologies WebGPU lacks, wide
- * lines and points, stippling, and rarer state named in maxwell.h.
+ * or without indices, a vertex and a fragment program, one color target, and
+ * with it a D32_FLOAT depth target of at least that size. A draw that needs
+ * more is skipped as a whole, and logged with what it was: blending, a depth
+ * test on any other depth target or with depth bias, depth bounds or depth
+ * clamping, stencil tests with a depth target, writing depth without a color
+ * target, alpha test, logic operations, several targets or samples, other
+ * shader stages, streams that advance per instance, primitive restart, the
+ * topologies WebGPU lacks, wide lines and points, stippling, and rarer state
+ * named in maxwell.h.
  *
  * Fences. An increment in the commands becomes a SYNCPOINT record behind the
  * work before it. When a submission ends, the syncpoint is also brought up

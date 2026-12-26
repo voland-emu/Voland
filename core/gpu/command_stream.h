@@ -17,7 +17,8 @@
  * are visible before the next record's. So a semaphore or syncpoint record
  * needs no "wait for idle": being behind the work is enough. DRAW is the
  * exception: its pixels are in guest memory once a later SYNCPOINT, SEMAPHORE
- * or BARRIER is carried out, or a record that touches the same target.
+ * or BARRIER is carried out, or a record that touches the same target. Its
+ * depths are pixels like its colors.
  *
  * Records name guest memory by guest physical range, never by pointer or
  * GPU address, and hold no host state. A consumer checks every range and
@@ -36,7 +37,7 @@
 #include "common/layout.h"
 #include "gpu/memory/gmmu.h"
 
-#define GPU_COMMAND_STREAM_VERSION 2u
+#define GPU_COMMAND_STREAM_VERSION 3u
 
 /* Region offsets, in bytes from Memory_Layout.gpu_ring_base. */
 #define GPU_RING_WRITE_INDEX_OFFSET 0u /* u32; the producer's */
@@ -60,6 +61,7 @@ typedef enum Gpu_Command_Type {
   GPU_COMMAND_CLEAR_COLOR = 5,
   GPU_COMMAND_DRAW = 6,
   GPU_COMMAND_BARRIER = 7, /* only a header: what was drawn is in guest memory */
+  GPU_COMMAND_CLEAR_DEPTH = 8,
 } Gpu_Command_Type;
 
 typedef struct Gpu_Command_Header {
@@ -148,6 +150,15 @@ typedef struct Gpu_Command_Clear_Color {
   uint32_t x, y, width, height; /* pixels; inside the target */
 } Gpu_Command_Clear_Color;
 
+/* One layer of the depth target. Then: Gpu_Range[target.range_count]. */
+typedef struct Gpu_Command_Clear_Depth {
+  Gpu_Command_Header header;
+  Gpu_Surface target;
+  uint32_t format; /* the 3D engine's depth format number */
+  float value;     /* as the register has it: the consumer clamps it to [0, 1], NaN to 0 */
+  uint32_t x, y, width, height; /* pixels; inside the target */
+} Gpu_Command_Clear_Depth;
+
 /* Some of the ranges behind a draw: `size` bytes, from the first one on. */
 typedef struct Gpu_Memory {
   uint32_t first_range;
@@ -191,13 +202,36 @@ typedef enum Gpu_Draw_Clip {
   GPU_DRAW_CLIP_MINUS_ONE_TO_ONE = 2, /* z in [-w, w] */
 } Gpu_Draw_Clip;
 
+typedef enum Gpu_Draw_Compare {
+  GPU_DRAW_COMPARE_NONE = 0, /* no depth test */
+  GPU_DRAW_COMPARE_NEVER = 1,
+  GPU_DRAW_COMPARE_LESS = 2, /* passes if the new depth is less than the old */
+  GPU_DRAW_COMPARE_EQUAL = 3,
+  GPU_DRAW_COMPARE_LESS_EQUAL = 4,
+  GPU_DRAW_COMPARE_GREATER = 5,
+  GPU_DRAW_COMPARE_NOT_EQUAL = 6,
+  GPU_DRAW_COMPARE_GREATER_EQUAL = 7,
+  GPU_DRAW_COMPARE_ALWAYS = 8,
+} Gpu_Draw_Compare;
+
+/* A draw's depth target; all 0 if there is none. One that the draw does not
+ * test is named too, if the record can say it: draws around it do test, and
+ * the consumer then need not start a new pass for this one. */
+typedef struct Gpu_Draw_Depth {
+  Gpu_Surface surface; /* at least as wide and high as the color target */
+  uint32_t format;     /* the 3D engine's depth format number; 0: no depth target */
+  uint32_t compare;    /* Gpu_Draw_Compare */
+  uint32_t write;      /* 0 or 1; 0 without a test */
+  uint32_t reserved;
+} Gpu_Draw_Depth;
+
 /* One draw of one instance to one color target, with all the state it needs:
  * nothing carries over from an earlier record. Then:
  *   Gpu_Range[range_count]
  *   Gpu_Draw_Constant[constant_count]
  *   Gpu_Draw_Stream[stream_count]
  *   Gpu_Draw_Attribute[attribute_count]
- * The target and every Gpu_Memory count their ranges from the first of
+ * Both targets and every Gpu_Memory count their ranges from the first of
  * those. Shaders are read from guest memory too: the consumer knows by their
  * bytes whether it has compiled them before. */
 typedef struct Gpu_Command_Draw {
@@ -205,8 +239,8 @@ typedef struct Gpu_Command_Draw {
   Gpu_Surface target;
   uint32_t format; /* the 3D engine's color target format number */
   uint32_t width, height;       /* pixels */
-  uint32_t color_mask;          /* GPU_CLEAR_* */
-  float viewport_scale[3];      /* clip space to pixels, as the registers have it */
+  uint32_t color_mask;          /* GPU_CLEAR_*; 0 only if it writes depth */
+  float viewport_scale[3];      /* clip space to pixels and depth, as the registers have it */
   float viewport_offset[3];
   uint32_t scissor_x, scissor_y; /* pixels; inside the target, not empty */
   uint32_t scissor_width, scissor_height;
@@ -224,12 +258,14 @@ typedef struct Gpu_Command_Draw {
   Gpu_Memory indices;    /* only those drawn */
   Gpu_Memory programs[GPU_DRAW_STAGE_COUNT]; /* a window that holds each */
   uint32_t constant_count, stream_count, attribute_count, range_count;
+  Gpu_Draw_Depth depth;
 } Gpu_Command_Draw;
 
 _Static_assert(sizeof(Gpu_Command_Header) == 8 && sizeof(Gpu_Command_Syncpoint) == 16 &&
                    sizeof(Gpu_Command_Semaphore) == 32 && sizeof(Gpu_Surface) == 32 &&
                    sizeof(Gpu_Command_Write) == 56 && sizeof(Gpu_Command_Copy) == 96 &&
-                   sizeof(Gpu_Command_Clear_Color) == 80 && sizeof(Gpu_Command_Draw) == 192 &&
+                   sizeof(Gpu_Command_Clear_Color) == 80 && sizeof(Gpu_Command_Draw) == 240 &&
+                   sizeof(Gpu_Command_Clear_Depth) == 64 && sizeof(Gpu_Draw_Depth) == 48 &&
                    sizeof(Gpu_Draw_Constant) == 20 && sizeof(Gpu_Draw_Stream) == 20 &&
                    sizeof(Gpu_Draw_Attribute) == 8 && sizeof(Gpu_Range) == 16,
                "record layouts are shared with the GPU worker's module");
