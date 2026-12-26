@@ -28,7 +28,8 @@ typedef struct Gpu {
   WGPUAdapter adapter;
   WGPUDevice device;
   WGPUQueue queue;
-  WGPUBindGroupLayout groups[3];
+  WGPUBindGroupLayout groups[4];
+  WGPUBindGroup textures;
   WGPUPipelineLayout layout;
   bool done;
   uint32_t errors;
@@ -69,6 +70,65 @@ static void wait_done(Gpu *gpu) {
   gpu->done = false;
 }
 
+/* Group 3: a texture and a sampler for each stage. The texture has 2x2 pixels
+ * and, one level down, one. Both samplers take the nearest. */
+static const uint8_t TEXELS[5][4] = {
+    {51, 102, 153, 204}, {0, 255, 0, 51}, {255, 0, 0, 102}, {102, 0, 255, 153}, {204, 153, 102, 51}};
+
+static void create_textures(Gpu *gpu) {
+  const WGPUBindGroupLayoutEntry layout_entry_init = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+  const WGPUBindGroupEntry entry_init = WGPU_BIND_GROUP_ENTRY_INIT;
+  WGPUTextureDescriptor texture_descriptor = WGPU_TEXTURE_DESCRIPTOR_INIT;
+  texture_descriptor.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
+  texture_descriptor.size = (WGPUExtent3D){2, 2, 1};
+  texture_descriptor.format = WGPUTextureFormat_RGBA8Unorm;
+  texture_descriptor.mipLevelCount = 2;
+  WGPUTexture texture = wgpuDeviceCreateTexture(gpu->device, &texture_descriptor);
+  for (uint32_t level = 0; level < 2; level++) {
+    const uint32_t size = 2u >> level;
+    WGPUTexelCopyTextureInfo to = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+    to.texture = texture;
+    to.mipLevel = level;
+    WGPUTexelCopyBufferLayout layout = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
+    layout.bytesPerRow = size * 4;
+    const WGPUExtent3D extent = {size, size, 1};
+    wgpuQueueWriteTexture(gpu->queue, &to, TEXELS[level * 4], (size_t)size * size * 4, &layout, &extent);
+  }
+  WGPUTextureView view = wgpuTextureCreateView(texture, NULL);
+  WGPUSampler sampler = wgpuDeviceCreateSampler(gpu->device, NULL);
+  WGPUBindGroupLayoutEntry layout_entries[4];
+  WGPUBindGroupEntry entries[4];
+  for (uint32_t i = 0; i < 4; i++) {
+    const uint32_t stage = i / 2;
+    layout_entries[i] = layout_entry_init;
+    entries[i] = entry_init;
+    layout_entries[i].visibility = stage == 0 ? WGPUShaderStage_Vertex : WGPUShaderStage_Fragment;
+    if (i % 2 == 0) {
+      layout_entries[i].binding = WGSL_TEXTURE_BINDING(stage, 0);
+      layout_entries[i].texture.sampleType = WGPUTextureSampleType_Float;
+      layout_entries[i].texture.viewDimension = WGPUTextureViewDimension_2D;
+      entries[i].textureView = view;
+    } else {
+      layout_entries[i].binding = WGSL_SAMPLER_BINDING(stage, 0);
+      layout_entries[i].sampler.type = WGPUSamplerBindingType_Filtering;
+      entries[i].sampler = sampler;
+    }
+    entries[i].binding = layout_entries[i].binding;
+  }
+  WGPUBindGroupLayoutDescriptor layout_descriptor = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+  layout_descriptor.entryCount = 4;
+  layout_descriptor.entries = layout_entries;
+  gpu->groups[3] = wgpuDeviceCreateBindGroupLayout(gpu->device, &layout_descriptor);
+  WGPUBindGroupDescriptor descriptor = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+  descriptor.layout = gpu->groups[3];
+  descriptor.entryCount = 4;
+  descriptor.entries = entries;
+  gpu->textures = wgpuDeviceCreateBindGroup(gpu->device, &descriptor);
+  wgpuSamplerRelease(sampler);
+  wgpuTextureViewRelease(view);
+  wgpuTextureRelease(texture);
+}
+
 /* Group 0: the environment. 1 and 2: c1 of the vertex and fragment stage. */
 static void create_layout(Gpu *gpu) {
   for (uint32_t i = 0; i < 3; i++) {
@@ -82,7 +142,7 @@ static void create_layout(Gpu *gpu) {
     gpu->groups[i] = wgpuDeviceCreateBindGroupLayout(gpu->device, &descriptor);
   }
   WGPUPipelineLayoutDescriptor layout = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
-  layout.bindGroupLayoutCount = 3;
+  layout.bindGroupLayoutCount = 4;
   layout.bindGroupLayouts = gpu->groups;
   gpu->layout = wgpuDeviceCreatePipelineLayout(gpu->device, &layout);
 }
@@ -105,6 +165,7 @@ static bool open_gpu(Gpu *gpu) {
   wait_done(gpu);
   CHECK(gpu->device != NULL);
   gpu->queue = wgpuDeviceGetQueue(gpu->device);
+  create_textures(gpu);
   create_layout(gpu);
   return true;
 }
@@ -138,11 +199,15 @@ static WGPUBuffer create_buffer(const Gpu *gpu, WGPUBufferUsage usage, const voi
   return buffer;
 }
 
+/* How both stages see their texture; zeros: all red. */
+static Wgsl_Interface g_sampling = {.textures = {{.swizzle = {0, 1, 2, 3}}}};
+
 /* What the two programs draw at the only pixel of a 1 x 1 target. */
 static void draw_pixel(Gpu *gpu, const Assembled *vertex, const Assembled *fragment,
                        const uint8_t *varyings, const float *vertex_constants,
                        const uint32_t *fragment_constants, float out[4]) {
   Wgsl_Interface shape = {.constant_bytes = {[1] = CONSTANT_BYTES}};
+  memcpy(shape.textures, g_sampling.textures, sizeof shape.textures);
   memcpy(shape.varyings, varyings, sizeof shape.varyings);
   WGPUShaderModule vertex_module = translate(gpu, SHADER_STAGE_VERTEX, vertex, &shape);
   WGPUShaderModule fragment_module = translate(gpu, SHADER_STAGE_FRAGMENT, fragment, &shape);
@@ -198,6 +263,7 @@ static void draw_pixel(Gpu *gpu, const Assembled *vertex, const Assembled *fragm
     groups[i] = wgpuDeviceCreateBindGroup(gpu->device, &descriptor);
     wgpuRenderPassEncoderSetBindGroup(pass, i, groups[i], 0, NULL);
   }
+  wgpuRenderPassEncoderSetBindGroup(pass, 3, gpu->textures, 0, NULL);
   wgpuRenderPassEncoderDraw(pass, 3, 1, 0, 0);
   wgpuRenderPassEncoderEnd(pass);
   WGPUTexelCopyTextureInfo from = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
@@ -371,6 +437,74 @@ static void test_interpolation(Gpu *gpu) {
   expect_pixel("position", pixel, (const float[4]){0.5f, 0.6875f, 1.375f, 1.0f});
 }
 
+typedef struct Sampling {
+  const char *name;
+  uint64_t word;
+  float u, v, amount; /* registers 4, 5 and 6 */
+  uint32_t swizzle[4];
+  int32_t lod_bias;
+  float expected[4]; /* registers 0 to 3, which start as -1 */
+} Sampling;
+#define ALL {0, 1, 2, 3}
+
+static const Sampling SAMPLINGS[] = {
+    {"tex", SA_TEX(0, 4, 6, 0, 15), 0.25f, 0.25f, 0, ALL, 0, {0.2f, 0.4f, 0.6f, 0.8f}},
+    {"tex right", SA_TEX(0, 4, 6, 0, 15), 0.75f, 0.25f, 0, ALL, 0, {0, 1, 0, 0.2f}},
+    {"tex below", SA_TEX(0, 4, 6, 0, 15), 0.25f, 0.75f, 0, ALL, 0, {1, 0, 0, 0.4f}},
+    {"tex y and w", SA_TEX(1, 4, 6, 0, 10), 0.75f, 0.75f, 0, ALL, 0, {-1, 0, 0.6f, -1}},
+    {"tex into its coordinates", SA_TEX(4, 4, 6, 0, 3), 0.25f, 0.75f, 0, ALL, 0, {-1, -1, -1, -1}},
+    {"tex level 1", SA_TEX(0, 4, 6, 0, 15) | SA_TEX_LL, 0.25f, 0.25f, 1, ALL, 0, {0.8f, 0.6f, 0.4f, 0.2f}},
+    {"tex level 0", SA_TEX(0, 4, 6, 0, 15) | SA_TEX_LL, 0.25f, 0.25f, 0, ALL, 0, {0.2f, 0.4f, 0.6f, 0.8f}},
+    {"tex level 0 biased", SA_TEX(0, 4, 6, 0, 15) | SA_TEX_LL, 0.25f, 0.25f, 0, ALL, 256, {0.8f, 0.6f, 0.4f, 0.2f}},
+    {"tex zero biased", SA_TEX(0, 4, 6, 0, 15) | SA_TEX_LZ, 0.25f, 0.25f, 0, ALL, 256, {0.8f, 0.6f, 0.4f, 0.2f}},
+    {"tex zero", SA_TEX(0, 4, 6, 0, 15) | SA_TEX_LZ, 0.25f, 0.25f, 7, ALL, 0, {0.2f, 0.4f, 0.6f, 0.8f}},
+    {"tex bias", SA_TEX(0, 4, 6, 0, 15) | SA_TEX_LB, 0.25f, 0.25f, -99, ALL, 0, {0.2f, 0.4f, 0.6f, 0.8f}},
+    {"tex biased", SA_TEX(0, 4, 6, 0, 15), 0.25f, 0.25f, 0, ALL, -8192, {0.2f, 0.4f, 0.6f, 0.8f}},
+    {"tex swizzled", SA_TEX(0, 4, 6, 0, 15), 0.25f, 0.25f, 0, {3, 4, 5, 0}, 0, {0.8f, 0, 1, 0.2f}},
+    {"texs", SA_TEXS(2, 0, 4, 5, 0, 1, 4), 0.25f, 0.25f, 0, ALL, 0, {0.6f, 0.8f, 0.2f, 0.4f}},
+    {"texs lz, high", SA_TEXS(255, 0, 4, 5, 0, 2, 1), 0.25f, 0.25f, 0, ALL, 0, {0.8f, -1, -1, -1}},
+    {"texs ll", SA_TEXS(1, 255, 4, 6, 0, 3, 7), 0.25f, 0.25f, 1, ALL, 0, {-1, 0.4f, 0.2f, -1}},
+};
+
+/* In a fragment program, and in a vertex program that hands the colors on. */
+static void test_sampling(Gpu *gpu) {
+  static const uint8_t VARYINGS[SHADER_GENERIC_COUNT] = {SHADER_INTERPOLATION_LINEAR};
+  Assembled vertex, fragment, sampling_vertex, passing_fragment;
+  sa_table_vertex_program(&vertex);
+  sa_begin_fragment(&passing_fragment);
+  sa_interpolate(&passing_fragment, 0, 3);
+  for (uint32_t i = 0; i < 4; i++) sa_op(&passing_fragment, SA_IPA_PASS(i, SA_GENERIC(0) + 4 * i));
+  sa_op(&passing_fragment, SA_EXIT);
+  for (size_t i = 0; i < sizeof SAMPLINGS / sizeof SAMPLINGS[0]; i++) {
+    const Sampling *sampling = &SAMPLINGS[i];
+    for (uint32_t k = 0; k < 4; k++) g_sampling.textures[0].swizzle[k] = (uint8_t)sampling->swizzle[k];
+    g_sampling.textures[0].lod_bias = sampling->lod_bias;
+    uint32_t bits[3];
+    memcpy(bits, &sampling->u, sizeof bits);
+    sa_begin_fragment(&fragment);
+    sa_begin_vertex(&sampling_vertex);
+    sa_op(&sampling_vertex, SA_ALD(9, SA_VERTEX_INDEX, 1));
+    sa_op(&sampling_vertex, SA_SHL_I(9, 9, 4));
+    sa_op(&sampling_vertex, SA_LDC64(10, 1, 9, 0x00));
+    sa_op(&sampling_vertex, SA_LDC64(12, 1, 9, 0x08));
+    sa_op(&sampling_vertex, SA_AST(SA_POSITION, 10, 4));
+    Assembled *const programs[] = {&fragment, &sampling_vertex};
+    for (uint32_t p = 0; p < 2; p++) {
+      for (uint32_t k = 0; k < 4; k++) sa_op(programs[p], SA_MOV32I(k, 0xBF800000));
+      for (uint32_t k = 0; k < 3; k++) sa_op(programs[p], SA_MOV32I(4 + k, bits[k]));
+      sa_op(programs[p], sampling->word);
+    }
+    sa_op(&sampling_vertex, SA_AST(SA_GENERIC(0), 0, 4));
+    sa_op(&fragment, SA_EXIT);
+    sa_op(&sampling_vertex, SA_EXIT);
+    float pixel[4];
+    draw_pixel(gpu, &vertex, &fragment, VARYINGS, VERTEX_CONSTANTS, INPUTS, pixel);
+    expect_pixel(sampling->name, pixel, sampling->expected);
+    draw_pixel(gpu, &sampling_vertex, &passing_fragment, VARYINGS, VERTEX_CONSTANTS, INPUTS, pixel);
+    expect_pixel(sampling->name, pixel, sampling->expected);
+  }
+}
+
 static void test_random(Gpu *gpu) {
   Assembled program;
   uint64_t state = 0xD1B54A32D192ED03ull;
@@ -402,6 +536,10 @@ static void test_random(Gpu *gpu) {
     for (uint32_t i = 0; i < SHADER_CONSTANT_BUFFER_COUNT; i++) {
       shape.constant_bytes[i] = 16 * (uint32_t)(sa_random(&state) % 4);
     }
+    for (uint32_t i = 0; i < SHADER_TEXTURE_COUNT; i++) {
+      for (uint32_t k = 0; k < 4; k++) shape.textures[i].swizzle[k] = (uint8_t)(sa_random(&state) % 6);
+      shape.textures[i].lod_bias = (int32_t)(sa_random(&state) % 16385) - 8192;
+    }
     wgpuShaderModuleRelease(translate(gpu, is_vertex ? SHADER_STAGE_VERTEX : SHADER_STAGE_FRAGMENT, &program, &shape));
     compiled++;
   }
@@ -415,9 +553,11 @@ int main(void) {
   }
   test_arithmetic(&gpu);
   test_interpolation(&gpu);
+  test_sampling(&gpu);
   test_random(&gpu);
   wgpuPipelineLayoutRelease(gpu.layout);
-  for (uint32_t i = 0; i < 3; i++) wgpuBindGroupLayoutRelease(gpu.groups[i]);
+  for (uint32_t i = 0; i < 4; i++) wgpuBindGroupLayoutRelease(gpu.groups[i]);
+  wgpuBindGroupRelease(gpu.textures);
   wgpuQueueRelease(gpu.queue);
   wgpuDeviceRelease(gpu.device);
   wgpuAdapterRelease(gpu.adapter);

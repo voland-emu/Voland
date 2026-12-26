@@ -77,6 +77,17 @@
 #define SA_IPA_PASS(d, offset) SA_IPA(d, offset, 0, SA_RZ)
 #define SA_IPA_MULTIPLY(d, offset, factor) SA_IPA(d, offset, 1, factor)
 #define SA_IPA_CONSTANT(d, offset) SA_IPA(d, offset, 2, SA_RZ)
+/* tex d, 2D, the coordinates in a and a + 1, the bias or level in b; the
+ * handle at a word of the handles' buffer; results as `mask` says */
+#define SA_TEX(d, a, b, word, mask) \
+  SA_OP(0xC038, SA_R0(d) | SA_R8(a) | SA_R20(b) | SA_AT(1, 29) | SA_AT(mask, 31) | SA_AT(word, 36))
+#define SA_TEX_LZ SA_AT(1, 55)
+#define SA_TEX_LB SA_AT(2, 55)
+#define SA_TEX_LL SA_AT(3, 55)
+/* texs f32: `kind` 1 2D, 2 2D lz, 3 2D ll; results in the pairs d and high */
+#define SA_TEXS(d, high, a, b, word, kind, components)                                        \
+  SA_OP(0xD800, SA_R0(d) | SA_R8(a) | SA_R20(b) | SA_AT(high, 28) | SA_AT(word, 36) | \
+                    SA_AT(components, 50) | SA_AT(kind, 53))
 #define SA_NOP SA_OP(0x50B0, SA_AT(15, 8))
 #define SA_DEPBAR SA_OP(0xF0F0, 0)
 #define SA_EXIT SA_OP(0xE300, 15)
@@ -185,7 +196,8 @@ static const uint64_t SA_OPCODES[] = {
     SA_IADD_C(0, 0, 0),  SA_IADD_I(0, 0, 0),   SA_IADD32I(0, 0, 0),    SA_ISCADD(0, 0, 0, 0),
     SA_ISCADD_I(0, 0, 0, 0), SA_ISCADD32I(0, 0, 0, 0), SA_SHL(0, 0, 0), SA_SHL_I(0, 0, 0),
     SA_SHR(0, 0, 0),     SA_SHR_I(0, 0, 0),    SA_LDC(0, 0, 0, 0),     SA_LDC64(0, 0, 0, 0),
-    SA_NOP,
+    SA_NOP,              SA_TEX(0, 0, 0, 0, 0), SA_TEX(0, 0, 0, 0, 0) | SA_TEX_LL,
+    SA_TEXS(0, 0, 0, 0, 0, 1, 0), SA_TEXS(0, 0, 0, 0, 0, 3, 0),
 };
 
 static inline uint64_t sa_random(uint64_t *state) {
