@@ -903,10 +903,15 @@ static uint32_t blended(const Gpu_Command_Draw *record, const float source[4], u
   return result;
 }
 
+/* Software adapters blend in steps of 1/255: the color, a factor and each
+ * product are rounded by themselves, half a step each. A wrong factor or
+ * operation is much further off for some of the pixels. */
+#define BLEND_TOLERANCE 3
+
 static bool is_close(uint32_t a, uint32_t b) {
   for (uint32_t i = 0; i < 32; i += 8) {
     const int32_t difference = (int32_t)(a >> i & 0xFF) - (int32_t)(b >> i & 0xFF);
-    if (difference < -1 || difference > 1) return false;
+    if (difference < -BLEND_TOLERANCE || difference > BLEND_TOLERANCE) return false;
   }
   return true;
 }
