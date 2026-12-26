@@ -258,21 +258,21 @@ static WGPUBuffer create_buffer(const Guest_Draw *g, WGPUBufferUsage usage, uint
  * have a size. Offsets come with each draw. */
 static WGPUBindGroupLayout create_group(const Guest_Draw *g, WGPUShaderStage stage,
                                         const uint32_t *bytes, uint32_t count, WGPUBindGroup *out) {
-  static const WGPUBindGroupLayoutEntry k_layout_entry = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
-  static const WGPUBindGroupEntry k_entry = WGPU_BIND_GROUP_ENTRY_INIT;
+  const WGPUBindGroupLayoutEntry layout_entry_init = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+  const WGPUBindGroupEntry entry_init = WGPU_BIND_GROUP_ENTRY_INIT;
   WGPUBindGroupLayoutEntry layout_entries[SHADER_CONSTANT_BUFFER_COUNT];
   WGPUBindGroupEntry entries[SHADER_CONSTANT_BUFFER_COUNT];
   uint32_t used = 0;
   for (uint32_t i = 0; i < count; i++) {
     if (bytes[i] == 0) continue;
     WGPUBindGroupLayoutEntry *layout_entry = &layout_entries[used];
-    *layout_entry = k_layout_entry;
+    *layout_entry = layout_entry_init;
     layout_entry->binding = i;
     layout_entry->visibility = stage;
     layout_entry->buffer.type = WGPUBufferBindingType_Uniform;
     layout_entry->buffer.hasDynamicOffset = 1;
     WGPUBindGroupEntry *entry = &entries[used++];
-    *entry = k_entry;
+    *entry = entry_init;
     entry->binding = i;
     entry->buffer = g->stream;
     entry->size = bytes[i];
@@ -1038,14 +1038,14 @@ static WGPUColorWriteMask write_mask(uint32_t channels) {
 
 static WGPURenderPipeline create_pipeline(const Guest_Draw *g, const Plan *plan,
                                           WGPUPipelineLayout layout) {
-  static const WGPUVertexBufferLayout k_buffer = WGPU_VERTEX_BUFFER_LAYOUT_INIT;
-  static const WGPUVertexAttribute k_attribute = WGPU_VERTEX_ATTRIBUTE_INIT;
+  const WGPUVertexBufferLayout buffer_init = WGPU_VERTEX_BUFFER_LAYOUT_INIT;
+  const WGPUVertexAttribute attribute_init = WGPU_VERTEX_ATTRIBUTE_INIT;
   const Pipeline_Key *key = &plan->key;
   WGPUVertexBufferLayout buffers[MAX_VERTEX_BUFFERS];
   WGPUVertexAttribute attributes[WGSL_MAX_LOCATIONS];
   uint32_t used = 0;
   for (uint32_t i = 0; i < key->buffer_count; i++) {
-    buffers[i] = k_buffer;
+    buffers[i] = buffer_init;
     buffers[i].stepMode = WGPUVertexStepMode_Vertex;
     buffers[i].arrayStride = key->strides[i];
     buffers[i].attributes = &attributes[used];
@@ -1053,7 +1053,7 @@ static WGPURenderPipeline create_pipeline(const Guest_Draw *g, const Plan *plan,
     for (uint32_t location = 0; location < key->attribute_count; location++) {
       const Key_Attribute *attribute = &key->attributes[location];
       if (attribute->buffer != i) continue;
-      attributes[used] = k_attribute;
+      attributes[used] = attribute_init;
       attributes[used].format = (WGPUVertexFormat)attribute->format;
       attributes[used].offset = attribute->offset;
       attributes[used++].shaderLocation = location;
