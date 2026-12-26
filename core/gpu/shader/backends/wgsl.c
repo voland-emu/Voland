@@ -11,6 +11,8 @@
 #define SHIFT_LIMIT 32u
 /* The longest operand: "-abs(bitcast<f32>(c17[4095].w))", with room. */
 #define OPERAND_BYTES 64u
+#define LOD_UNITS 256.0        /* in one level */
+#define MAX_LOD_BIAS (32 * 256) /* a texture's and a sampler's together */
 
 static const char COMPONENT_NAMES[COMPONENTS + 1] = "xyzw";
 
@@ -241,9 +243,63 @@ static void put_interpolate(Writer *writer, const Shader_Operation *operation) {
   put_float_result(writer, operation, multiplied ? "A * B" : "A", input, factor.text, "");
 }
 
+/* The register that the i-th component of a sample goes to. */
+static uint32_t sample_register(const Shader_Operation *operation, uint32_t i) {
+  const uint32_t first = i < 2 ? operation->destination : operation->destination_high;
+  return first == SHADER_REGISTER_ZERO ? first : first + i % 2;
+}
+
+static void put_sample(Writer *writer, const Shader_Operation *operation) {
+  const uint32_t texture = operation->buffer;
+  const uint8_t *swizzle = writer->shape->textures[texture].swizzle;
+  const double bias = writer->shape->textures[texture].lod_bias / LOD_UNITS;
+  const Operand_Text u = float_text(writer, &operation->sources[0]);
+  const Operand_Text v = float_text(writer, &operation->sources[1]);
+  const Operand_Text amount = float_text(writer, &operation->sources[2]);
+  Shader_Detail detail = (Shader_Detail)operation->detail;
+  /* Only fragments have neighbors to find a level with. */
+  const bool automatic = writer->program->stage == SHADER_STAGE_FRAGMENT;
+  if (!automatic && detail == SHADER_DETAIL_AUTOMATIC) detail = SHADER_DETAIL_ZERO;
+  if (!automatic && detail == SHADER_DETAIL_BIAS) detail = SHADER_DETAIL_LEVEL;
+  if (detail == SHADER_DETAIL_AUTOMATIC && bias != 0) detail = SHADER_DETAIL_BIAS;
+
+  put(writer, "  texel = textureSample%s(t%u, s%u, vec2<f32>(%s, %s)",
+      detail == SHADER_DETAIL_AUTOMATIC ? ""
+      : detail == SHADER_DETAIL_BIAS    ? "Bias"
+                                        : "Level",
+      texture, texture, u.text, v.text);
+  const bool has_amount = operation->sources[2].kind != SHADER_OPERAND_NONE;
+  if (detail != SHADER_DETAIL_AUTOMATIC) {
+    /* WebGPU's bias ends at these numbers; a level it clamps by itself. */
+    put(writer, detail == SHADER_DETAIL_BIAS ? ", clamp(" : ", ");
+    if (has_amount) put(writer, "%s", amount.text);
+    if (has_amount && bias != 0) put(writer, " + ");
+    if (!has_amount || bias != 0) put(writer, "%.8f", bias); /* exact */
+    if (detail == SHADER_DETAIL_BIAS) put(writer, ", -16.0, 15.99)");
+  }
+  put(writer, ");\n");
+
+  uint32_t done = 0;
+  for (uint32_t component = 0; component < COMPONENTS; component++) {
+    if ((operation->components >> component & 1u) == 0) continue;
+    const uint32_t to = sample_register(operation, done++);
+    if (to == SHADER_REGISTER_ZERO) continue;
+    switch ((Texture_Swizzle)swizzle[component]) {
+      case TEXTURE_SWIZZLE_ZERO: put(writer, "  r%u = 0u;\n", to); break;
+      case TEXTURE_SWIZZLE_ONE: put(writer, "  r%u = 0x3f800000u;\n", to); break;
+      default:
+        put(writer, "  r%u = bitcast<u32>(texel.%c);\n", to,
+            COMPONENT_NAMES[swizzle[component]]);
+        break;
+    }
+  }
+}
+
 static void put_operation(Writer *writer, const Shader_Operation *operation) {
-  /* Without an effect, but for a store, which reads its "destination". */
-  if (operation->destination == SHADER_REGISTER_ZERO && operation->op != SHADER_OP_STORE_ATTRIBUTE) {
+  /* Without an effect, but for a store, which reads its "destination", and a
+   * sample, which has another one. */
+  if (operation->destination == SHADER_REGISTER_ZERO &&
+      operation->op != SHADER_OP_STORE_ATTRIBUTE && operation->op != SHADER_OP_SAMPLE) {
     return;
   }
   const Operand_Text a = integer_text(writer, &operation->sources[0]);
@@ -273,6 +329,7 @@ static void put_operation(Writer *writer, const Shader_Operation *operation) {
     case SHADER_OP_LOAD_ATTRIBUTE: put_load_attribute(writer, operation); break;
     case SHADER_OP_STORE_ATTRIBUTE: put_store_attribute(writer, operation); break;
     case SHADER_OP_INTERPOLATE: put_interpolate(writer, operation); break;
+    case SHADER_OP_SAMPLE: put_sample(writer, operation); break;
     case SHADER_OP_EXIT: break;
   }
 }
@@ -282,8 +339,10 @@ static void put_registers(Writer *writer) {
   bool used[REGISTER_COUNT] = {false};
   for (uint32_t i = 0; i < program->operation_count; i++) {
     const Shader_Operation *operation = &program->operations[i];
-    for (uint32_t k = 0; k < operation->count && operation->destination + k < REGISTER_COUNT; k++) {
-      used[operation->destination + k] = true;
+    const bool samples = operation->op == SHADER_OP_SAMPLE;
+    for (uint32_t k = 0; k < operation->count; k++) {
+      const uint32_t to = samples ? sample_register(operation, k) : operation->destination + k;
+      if (to < REGISTER_COUNT) used[to] = true;
     }
     for (uint32_t k = 0; k < sizeof(operation->sources) / sizeof(operation->sources[0]); k++) {
       const Shader_Operand *source = &operation->sources[k];
@@ -292,6 +351,7 @@ static void put_registers(Writer *writer) {
   }
   for (uint32_t i = 0; i < COMPONENTS && program->color_outputs != 0; i++) used[i] = true;
   put(writer, "  var rz = 0u;\n  var at = 0u;\n");
+  if (program->texture_count > 0) put(writer, "  var texel = vec4<f32>();\n");
   for (uint32_t i = 0; i < SHADER_REGISTER_ZERO; i++) {
     if (used[i]) put(writer, "  var r%u = 0u;\n", i);
   }
@@ -308,6 +368,17 @@ static void put_constant_buffers(Writer *writer) {
         "fn read_c%u(at: u32) -> u32 {\n  if (at >= %uu) { return 0u; }\n"
         "  return c%u[at >> 4u][(at >> 2u) & 3u];\n}\n",
         i, bytes, i);
+  }
+}
+
+static void put_textures(Writer *writer) {
+  const uint32_t stage = writer->program->stage;
+  for (uint32_t i = 0; i < writer->program->texture_count; i++) {
+    put(writer,
+        "@group(%u) @binding(%u) var t%u: texture_2d<f32>;\n"
+        "@group(%u) @binding(%u) var s%u: sampler;\n",
+        WGSL_TEXTURE_GROUP, WGSL_TEXTURE_BINDING(stage, i), i, WGSL_TEXTURE_GROUP,
+        WGSL_SAMPLER_BINDING(stage, i), i);
   }
 }
 
@@ -399,6 +470,14 @@ static bool shape_is_valid(const Wgsl_Interface *shape, bool *too_many) {
       return false;
     }
   }
+  for (uint32_t i = 0; i < SHADER_TEXTURE_COUNT; i++) {
+    for (uint32_t k = 0; k < COMPONENTS; k++) {
+      if (shape->textures[i].swizzle[k] > TEXTURE_SWIZZLE_ONE) return false;
+    }
+    if (shape->textures[i].lod_bias < -MAX_LOD_BIAS || shape->textures[i].lod_bias > MAX_LOD_BIAS) {
+      return false;
+    }
+  }
   *too_many = inputs > WGSL_MAX_LOCATIONS || varyings > WGSL_MAX_LOCATIONS;
   return true;
 }
@@ -413,6 +492,7 @@ Error wgsl_write(const Shader_Program *program, const Wgsl_Interface *shape, cha
   if (too_many) return ERR(RESULT_NOT_IMPLEMENTED, "more shader locations than WebGPU promises");
   Writer writer = {.program = program, .shape = shape, .out = out, .capacity = capacity};
   put_constant_buffers(&writer);
+  put_textures(&writer);
   put_varyings(&writer);
   if (program->stage == SHADER_STAGE_VERTEX) {
     put_vertex_program(&writer);

@@ -10,6 +10,7 @@
  *   group 0, binding 0   Shader_Environment (vertex stage)
  *   group 1, binding n   constant buffer n of the vertex stage
  *   group 2, binding n   constant buffer n of the fragment stage
+ *   group 3              textures and samplers: WGSL_TEXTURE_BINDING
  *
  * Locations are counted, because WebGPU promises only 16 while attributes go
  * up to 31: the first attribute of Wgsl_Interface.inputs has location 0, the
@@ -25,9 +26,16 @@
 
 #include "common/result.h"
 #include "gpu/shader/decompiler.h"
+#include "gpu/texture/decode.h"
 
 #define WGSL_MAX_BYTES (512u * 1024u)
 #define WGSL_MAX_LOCATIONS 16u /* what every WebGPU device has */
+
+/* Texture n of a stage's program (Shader_Program.textures) and its sampler,
+ * in group WGSL_TEXTURE_GROUP. All are texture_2d<f32>. */
+#define WGSL_TEXTURE_GROUP 3u
+#define WGSL_TEXTURE_BINDING(stage, n) (((stage)*SHADER_TEXTURE_COUNT + (n)) * 2u)
+#define WGSL_SAMPLER_BINDING(stage, n) (WGSL_TEXTURE_BINDING(stage, n) + 1u)
 
 /* The guest's viewport, applied to the position: WebGPU's own must lie
  * inside the target and cannot be mirrored. position = position * scale +
@@ -56,13 +64,21 @@ typedef struct Wgsl_Interface {
   uint8_t varyings[SHADER_GENERIC_COUNT];
   /* Both: bytes bound at each constant buffer, a multiple of 16; 0: none. */
   uint32_t constant_bytes[SHADER_CONSTANT_BUFFER_COUNT];
+  /* Both, by texture. WebGPU's views cannot rearrange components and its
+   * samplers have no bias, so the text does both. A program drawn with other
+   * swizzles is compiled again. */
+  struct {
+    uint8_t swizzle[4]; /* Texture_Swizzle, for red to alpha */
+    int32_t lod_bias;   /* texture and sampler together, in 1/256 levels */
+  } textures[SHADER_TEXTURE_COUNT];
 } Wgsl_Interface;
 
 /* Writes the module's text, ending it with a NUL that *out_bytes leaves out.
  * The same input gives the same text on every host.
  *   RESULT_OUT_OF_MEMORY  it does not fit `capacity`
  *   RESULT_NOT_IMPLEMENTED  more inputs or varyings than WGSL_MAX_LOCATIONS
- *   RESULT_INVALID_ARGUMENT  the program reads a varying that `shape` lacks */
+ *   RESULT_INVALID_ARGUMENT  the program reads a varying that `shape` lacks,
+ *                            or `shape` has a number that means nothing */
 Error wgsl_write(const Shader_Program *program, const Wgsl_Interface *shape, char *out,
                  uint32_t capacity, uint32_t *out_bytes);
 
