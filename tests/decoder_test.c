@@ -93,11 +93,11 @@ static void restart(void) {
   syncpoint_table_init(&g_syncpoints);
   gpu_ring_reset();
   gpu_decoder_init(&g_decoder, g_vmm, &g_syncpoints);
-  CHECK_OK(gmmu_map(&g_decoder.gmmu, SPACE, VA, SIZE, GVA, 0));
+  CHECK_OK(gmmu_map(&g_decoder.gmmu, SPACE, VA, SIZE, GVA));
   /* Every other page, backwards. */
   for (uint32_t i = 0; i < 16; i++) {
     CHECK_OK(gmmu_map(&g_decoder.gmmu, SPACE, SPLIT_VA + i * 0x1000u, 0x1000,
-                      GVA + 0x40000 - i * 0x2000u, 0));
+                      GVA + 0x40000 - i * 0x2000u));
   }
   gpu_channel_open(&g_decoder, 0, SPACE);
   g_code_at = 0;
@@ -1256,7 +1256,7 @@ static void test_draw_in_pieces(void) {
     restart();
     for (uint32_t i = 0; i < PIECES; i++) {
       CHECK_OK(gmmu_map(&g_decoder.gmmu, SPACE, PIECES_VA + i * 0x1000u, 0x1000,
-                        GVA + 0x40000 + i % 2 * 0x2000u, 0));
+                        GVA + 0x40000 + i % 2 * 0x2000u));
     }
     bind_engines();
     draw_state();

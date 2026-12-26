@@ -174,6 +174,12 @@ add_executable(svc_memory_test svc_memory_test.c)
 target_link_libraries(svc_memory_test PRIVATE switch_core loader_fixtures)
 add_test(NAME svc_memory_test COMMAND svc_memory_test)
 
+# SetMemoryPermission and SetMemoryAttribute, through hle_on_svc over a
+# loaded NRO.
+add_executable(svc_memory_attribute_test svc_memory_attribute_test.c)
+target_link_libraries(svc_memory_attribute_test PRIVATE switch_core loader_fixtures)
+add_test(NAME svc_memory_attribute_test COMMAND svc_memory_attribute_test)
+
 # core/hle/kernel/svc_info (§12 GetInfo): every type through hle_on_svc over
 # a loaded NRO, and libnx's startup arithmetic on the answers.
 add_executable(svc_info_test svc_info_test.c)

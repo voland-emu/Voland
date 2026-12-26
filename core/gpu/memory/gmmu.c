@@ -37,8 +37,7 @@ static void remove_mappings(Gmmu *gmmu, uint32_t at, uint32_t count) {
   gmmu->count -= count;
 }
 
-Error gmmu_map(Gmmu *gmmu, uint32_t space, uint64_t gpu_va, uint64_t size, uint64_t gva,
-               uint32_t kind) {
+Error gmmu_map(Gmmu *gmmu, uint32_t space, uint64_t gpu_va, uint64_t size, uint64_t gva) {
   if (space >= GMMU_SPACE_COUNT || size == 0 || gpu_va >= ADDRESS_LIMIT ||
       size > ADDRESS_LIMIT - gpu_va) {
     return ERR(RESULT_INVALID_ARGUMENT, "gmmu_map: bad space or range");
@@ -62,7 +61,7 @@ Error gmmu_map(Gmmu *gmmu, uint32_t space, uint64_t gpu_va, uint64_t size, uint6
   memmove(&gmmu->mappings[at + 1u], &gmmu->mappings[at],
           (size_t)(gmmu->count - at) * sizeof gmmu->mappings[0]);
   gmmu->mappings[at] =
-      (Gmmu_Mapping){.gpu_va = gpu_va, .size = size, .gva = gva, .space = space, .kind = kind};
+      (Gmmu_Mapping){.gpu_va = gpu_va, .size = size, .gva = gva, .space = space};
   gmmu->count++;
   return OK;
 }
@@ -77,13 +76,6 @@ bool gmmu_unmap(Gmmu *gmmu, uint32_t space, uint64_t gpu_va) {
 void gmmu_unmap_space(Gmmu *gmmu, uint32_t space) {
   const uint32_t first = lower_bound(gmmu, space, 0);
   remove_mappings(gmmu, first, lower_bound(gmmu, space + 1u, 0) - first);
-}
-
-bool gmmu_set_kind(Gmmu *gmmu, uint32_t space, uint64_t gpu_va, uint32_t kind) {
-  const uint32_t at = find_start(gmmu, space, gpu_va);
-  if (at == gmmu->count) return false;
-  gmmu->mappings[at].kind = kind;
-  return true;
 }
 
 const Gmmu_Mapping *gmmu_find(const Gmmu *gmmu, uint32_t space, uint64_t gpu_va) {

@@ -197,24 +197,15 @@ static Nv_Error ioctl_free_space(Nvdrv_Context *nvdrv, uint32_t instance, Nv_Ioc
 }
 
 /* MAP_BUFFER_EX with MODIFY: offset names the mapping, buffer_offset and
- * mapping_size the part of it whose kind changes. */
+ * mapping_size the part of it whose kind changes. Kinds are not kept, so
+ * there is only the range to check. */
 static Nv_Error modify_mapping(Nvdrv_Context *nvdrv, uint32_t instance,
                                const Nvhost_As_Map_Buffer_Ex_Args *args) {
-  Nvhost_As_Range *mapping = find_overlap(&nvdrv->address_spaces, instance,
-                                          NVHOST_AS_RANGE_MAPPING, args->offset, 1);
+  const Nvhost_As_Range *mapping = find_overlap(&nvdrv->address_spaces, instance,
+                                                NVHOST_AS_RANGE_MAPPING, args->offset, 1);
   if (!mapping || args->buffer_offset >= mapping->size) return NV_ERROR_BAD_PARAMETER;
   const uint64_t start = args->offset + args->buffer_offset;
-  if (!contains(mapping, start, args->mapping_size)) return NV_ERROR_BAD_PARAMETER;
-  const uint64_t rest = mapping->offset + mapping->size - start;
-  if (start != mapping->offset || (args->mapping_size != 0 && args->mapping_size != rest)) {
-    log_warn("[nvhost-as-gpu] changing the kind of part of a mapping is not implemented");
-    return NV_ERROR_NOT_SUPPORTED;
-  }
-  if (args->kind != NVHOST_AS_KIND_DEFAULT) {
-    mapping->memory_kind = args->kind;
-    (void)gmmu_set_kind(&nvdrv->gpu.gmmu, instance, mapping->offset, args->kind);
-  }
-  return NV_ERROR_SUCCESS;
+  return contains(mapping, start, args->mapping_size) ? NV_ERROR_SUCCESS : NV_ERROR_BAD_PARAMETER;
 }
 
 /* Fills in the page size and address it chose. */
@@ -264,9 +255,7 @@ static Nv_Error map_buffer(Nvdrv_Context *nvdrv, uint32_t instance,
   }
   Nvhost_As_Range *range = free_range(table);
   if (!range) return NV_ERROR_INSUFFICIENT_MEMORY;
-  const uint32_t kind = args->kind == NVHOST_AS_KIND_DEFAULT ? object->kind : args->kind;
-  if (gmmu_map(&nvdrv->gpu.gmmu, instance, offset, size, object->address + args->buffer_offset,
-               kind)
+  if (gmmu_map(&nvdrv->gpu.gmmu, instance, offset, size, object->address + args->buffer_offset)
           .code != RESULT_OK) {
     return NV_ERROR_INSUFFICIENT_MEMORY;
   }
@@ -278,7 +267,6 @@ static Nv_Error map_buffer(Nvdrv_Context *nvdrv, uint32_t instance,
       .page_size = page_size,
       .flags = args->flags,
       .nvmap_handle = args->nvmap_handle,
-      .memory_kind = kind,
       .buffer_offset = args->buffer_offset,
   };
   (void)nvmap_retain(&nvdrv->nvmap, args->nvmap_handle);

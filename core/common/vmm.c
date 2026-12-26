@@ -396,7 +396,24 @@ Error vmm_reprotect(VMM_Context *ctx, uint64_t gva, uint64_t size, uint32_t perm
   for (uint64_t i = 0; i < page_count; i++) {
     const uint64_t vpn = first_vpn + i;
     const uint64_t pte = pte_load(ctx, vpn);
-    pte_store(ctx, vpn, (pte & VMM_PTE_HOST_MASK) | ((uint64_t)perms & VMM_PTE_PERM_MASK));
+    pte_store(ctx, vpn, (pte & ~VMM_PTE_PERM_MASK) | ((uint64_t)perms & VMM_PTE_PERM_MASK));
+  }
+  return OK;
+}
+
+Error vmm_set_attributes(VMM_Context *ctx, uint64_t gva, uint64_t size, uint32_t mask,
+                         uint32_t attributes) {
+  if ((mask & ~(uint32_t)VMM_ATTRIBUTE_ALL) != 0 || (attributes & ~mask) != 0) {
+    return ERR(RESULT_INVALID_ARGUMENT, "vmm_set_attributes: bad mask or attributes");
+  }
+  const Error precondition = require_range_mapped(ctx, gva, size);
+  if (!error_is_ok(precondition)) return precondition;
+
+  const uint64_t cleared = (uint64_t)mask << VMM_PTE_ATTRIBUTE_SHIFT;
+  const uint64_t set = (uint64_t)attributes << VMM_PTE_ATTRIBUTE_SHIFT;
+  const uint64_t end_vpn = (gva + size) >> VMM_PAGE_BITS;
+  for (uint64_t vpn = gva >> VMM_PAGE_BITS; vpn < end_vpn; vpn++) {
+    pte_store(ctx, vpn, (pte_load(ctx, vpn) & ~cleared) | set);
   }
   return OK;
 }
@@ -405,13 +422,13 @@ Error vmm_reprotect(VMM_Context *ctx, uint64_t gva, uint64_t size, uint32_t perm
 /* Query.                                                              */
 /* ------------------------------------------------------------------ */
 
-/* Run key: unmapped pages are 0; mapped pages are perms | 8 so a mapped
- * PERM_NONE page (key 8) never merges with a hole (key 0). */
+/* Run key: unmapped pages are 0; mapped pages are perms, attributes and 8,
+ * so a mapped PERM_NONE page (key 8) never merges with a hole (key 0). */
 #define VMM_QUERY_MAPPED_BIT ((uint64_t)8)
 
 static uint64_t page_run_key(const VMM_Context *ctx, uint64_t vpn) {
   const uint64_t pte = pte_load(ctx, vpn);
-  return pte ? ((pte & VMM_PTE_PERM_MASK) | VMM_QUERY_MAPPED_BIT) : 0;
+  return pte ? ((pte & (VMM_PTE_PERM_MASK | VMM_PTE_ATTRIBUTE_MASK)) | VMM_QUERY_MAPPED_BIT) : 0;
 }
 
 static bool l2_slot_absent(const VMM_Context *ctx, uint64_t vpn) {
@@ -456,6 +473,7 @@ Error vmm_query(const VMM_Context *ctx, uint64_t gva, VMM_Region_Info *info) {
   info->size = (end - start) << VMM_PAGE_BITS;
   info->is_mapped = !hole;
   info->perms = hole ? (uint32_t)VMM_PERM_NONE : (uint32_t)(key & VMM_PTE_PERM_MASK);
+  info->attributes = (uint32_t)((key & VMM_PTE_ATTRIBUTE_MASK) >> VMM_PTE_ATTRIBUTE_SHIFT);
   return OK;
 }
 

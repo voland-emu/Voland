@@ -22,6 +22,9 @@
  *
  *   PTE (page-aligned host offsets leave the low 12 bits free):
  *       bits 63..12  linear-memory offset of the backing page
+ *       bit  5       permission locked    (VMM_ATTRIBUTE_PERMISSION_LOCKED)
+ *       bit  4       uncached             (VMM_ATTRIBUTE_UNCACHED)
+ *       bit  3       kept for docs/WASM_JIT.md's VMM_PTE_WRITE_WATCH
  *       bit  2       execute permission   (VMM_PERM_X)
  *       bit  1       write permission     (VMM_PERM_W)
  *       bit  0       read permission      (VMM_PERM_R)
@@ -35,6 +38,8 @@
  *   A PTE with
  *   a nonzero host offset and zero permission bits is a mapped-but-
  *   inaccessible page (guard/reserved), distinguishable from unmapped.
+ *   The attribute bits are only remembered, for the memory SVCs: no walk
+ *   looks at them, and no access behaves differently because of them.
  *
  * Two calling conventions, one implementation (§5):
  *
@@ -104,6 +109,8 @@
 /* PTE field masks. */
 #define VMM_PTE_PERM_MASK ((uint64_t)0x7)
 #define VMM_PTE_HOST_MASK (~VMM_PAGE_OFFSET_MASK)
+#define VMM_PTE_ATTRIBUTE_SHIFT 4u
+#define VMM_PTE_ATTRIBUTE_MASK ((uint64_t)VMM_ATTRIBUTE_ALL << VMM_PTE_ATTRIBUTE_SHIFT)
 
 /* ------------------------------------------------------------------ */
 /* Types.                                                              */
@@ -118,6 +125,15 @@ typedef enum VMM_Permission {
   VMM_PERM_RX = VMM_PERM_R | VMM_PERM_X,
   VMM_PERM_ALL = VMM_PERM_R | VMM_PERM_W | VMM_PERM_X,
 } VMM_Permission;
+
+/* What the guest has said about a page, beside its permissions. Kept until
+ * the page is unmapped. Not Horizon's numbers: svc_memory.h has those. */
+typedef enum VMM_Attribute {
+  VMM_ATTRIBUTE_NONE = 0,
+  VMM_ATTRIBUTE_UNCACHED = 1,
+  VMM_ATTRIBUTE_PERMISSION_LOCKED = 2, /* vmm does not enforce it */
+  VMM_ATTRIBUTE_ALL = VMM_ATTRIBUTE_UNCACHED | VMM_ATTRIBUTE_PERMISSION_LOCKED,
+} VMM_Attribute;
 
 typedef enum VMM_Fault_Kind {
   VMM_FAULT_NONE = 0,
@@ -136,7 +152,8 @@ typedef struct VMM_Fault {
 } VMM_Fault;
 
 /* Result of vmm_query(): the maximal page run containing the queried
- * address whose pages all share the same (is_mapped, perms) state. Runs
+ * address whose pages all share the same (is_mapped, perms, attributes)
+ * state. Runs
  * merge across L2 boundaries. Physical contiguity is NOT a run criterion
  * (Horizon's QueryMemory merges by state/permission, not by backing).
  * Holes are reported too: an unmapped run extends to the next mapped page
@@ -145,6 +162,7 @@ typedef struct VMM_Region_Info {
   uint64_t base_gva;  /* page-aligned start of the run */
   uint64_t size;      /* bytes, page multiple; run is [base_gva, base_gva + size) */
   uint32_t perms;     /* VMM_PERM_* bits; VMM_PERM_NONE for an unmapped run */
+  uint32_t attributes; /* VMM_ATTRIBUTE_* bits; none for an unmapped run */
   bool is_mapped;
 } VMM_Region_Info;
 
@@ -185,7 +203,8 @@ const uint64_t *vmm_page_table_l1(const VMM_Context *ctx);
  *   - perms is a subset of VMM_PERM_ALL (VMM_PERM_NONE is allowed: a
  *     mapped, inaccessible page)
  *   - every page in the range is currently unmapped
- * Mapping the same guest_pa at two gvas is a mirror and is allowed.
+ * The pages start without attributes. Mapping the same guest_pa at two gvas
+ * is a mirror and is allowed; each has attributes of its own.
  * RESULT_OUT_OF_MEMORY if the range needs more L2 tables than remain. */
 Error vmm_map(VMM_Context *ctx, uint64_t gva, uint64_t guest_pa,
               uint64_t size, uint32_t perms);
@@ -195,13 +214,22 @@ Error vmm_map(VMM_Context *ctx, uint64_t gva, uint64_t guest_pa,
  * table whose last page is unmapped returns to the freelist. */
 Error vmm_unmap(VMM_Context *ctx, uint64_t gva, uint64_t size);
 
-/* Replaces the permission bits of every page in [gva, gva + size). Every
+/* Replaces the permission bits of every page in [gva, gva + size), and
+ * leaves the attributes, a permission lock included, as they are. Every
  * page must currently be mapped (RESULT_INVALID_ARGUMENT otherwise;
  * nothing changes). The SMC interaction (§5: write-protect translated
  * code, restore on write fault) is dispatch.c's business (§11) and only
  * uses this call. */
 Error vmm_reprotect(VMM_Context *ctx, uint64_t gva, uint64_t size,
                     uint32_t perms);
+
+/* On every page in [gva, gva + size), sets the attributes in `mask` to what
+ * `attributes` has for them and leaves the others. Every page must currently
+ * be mapped, and both must be subsets of VMM_ATTRIBUTE_ALL, `attributes` one
+ * of `mask` (RESULT_INVALID_ARGUMENT otherwise; nothing changes). No
+ * translation changes, so nothing that caches one has to hear of it. */
+Error vmm_set_attributes(VMM_Context *ctx, uint64_t gva, uint64_t size,
+                         uint32_t mask, uint32_t attributes);
 
 /* Describes the page run containing `gva` (see VMM_Region_Info). `gva`
  * need not be page-aligned. RESULT_INVALID_ARGUMENT if gva is outside

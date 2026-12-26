@@ -40,7 +40,6 @@ typedef struct Gmmu_Mapping {
   uint64_t size;
   uint64_t gva; /* where gpu_va's byte is in guest virtual memory */
   uint32_t space;
-  uint32_t kind; /* the memory kind (tiling, compression) */
 } Gmmu_Mapping;
 
 /* All zero is empty. */
@@ -57,12 +56,10 @@ typedef struct Gpu_Range {
 
 /* RESULT_INVALID_ARGUMENT for size 0, a range that leaves the 40-bit space
  * or overlaps a mapping, or a bad space; RESULT_OUT_OF_MEMORY if full. */
-Error gmmu_map(Gmmu *gmmu, uint32_t space, uint64_t gpu_va, uint64_t size, uint64_t gva,
-               uint32_t kind);
+Error gmmu_map(Gmmu *gmmu, uint32_t space, uint64_t gpu_va, uint64_t size, uint64_t gva);
 /* The mapping that starts at gpu_va; false if there is none. */
 bool gmmu_unmap(Gmmu *gmmu, uint32_t space, uint64_t gpu_va);
 void gmmu_unmap_space(Gmmu *gmmu, uint32_t space);
-bool gmmu_set_kind(Gmmu *gmmu, uint32_t space, uint64_t gpu_va, uint32_t kind);
 
 /* The mapping gpu_va falls in; NULL if none. Good until the next call that
  * changes the table. */

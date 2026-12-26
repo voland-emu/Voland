@@ -37,6 +37,25 @@ static bool borrow_overlaps_src(const Process *process, uint64_t base, uint64_t 
   return false;
 }
 
+/* The module data region that holds all of [base, base + size), or NULL. */
+static const Address_Region *find_module_data(const Process *process, uint64_t base,
+                                              uint64_t size) {
+  for (uint32_t i = 0; i < process->module_count; i++) {
+    if (address_region_contains(&process->modules[i].data, base, size)) {
+      return &process->modules[i].data;
+    }
+  }
+  return NULL;
+}
+
+/* Whether [base, base + size) is wholly inside the committed heap or one
+ * module's data: what a guest may change, and what may be transferred. */
+static bool is_heap_or_data(const Process *process, uint64_t base, uint64_t size) {
+  const Address_Region committed_heap = {process->address_space.heap.base, process->heap_size};
+  return address_region_contains(&committed_heap, base, size) ||
+         find_module_data(process, base, size) != NULL;
+}
+
 /* NOTE ON PARTIAL FIDELITY (see svc_memory.h's top comment for the full
  * reasoning): Horizon's real MemoryType has ~30 values; the ones missing
  * here all describe kernel objects (mapped transfer memory, IPC buffers,
@@ -55,7 +74,9 @@ static uint32_t classify_type(const HLE_Context *context, uint64_t gva, bool is_
   if (shared_memory_pool_find_mapping(&context->shared_memory, gva)) return HLE_MEMTYPE_SHARED;
   const Process *process = context->process;
   const Address_Space *as = &process->address_space;
-  if (address_region_contains(&as->code, gva, 1)) return HLE_MEMTYPE_CODE_STATIC;
+  if (address_region_contains(&as->code, gva, 1)) {
+    return find_module_data(process, gva, 1) ? HLE_MEMTYPE_CODE_MUTABLE : HLE_MEMTYPE_CODE_STATIC;
+  }
   if (address_region_contains(&as->heap, gva, 1)) {
     return borrow_overlaps_src(process, gva, 1) ? HLE_MEMTYPE_WEIRD_MAPPED_MEM : HLE_MEMTYPE_HEAP;
   }
@@ -71,6 +92,13 @@ static uint32_t classify_type(const HLE_Context *context, uint64_t gva, bool is_
 static bool vmm_run_covers(const VMM_Region_Info *info, uint64_t gva, uint64_t size) {
   const Address_Region run = {info->base_gva, info->size};
   return address_region_contains(&run, gva, size);
+}
+
+/* Every page mapped, RW and without attributes. */
+static bool is_plain_memory(const VMM_Context *vmm, uint64_t gva, uint64_t size) {
+  VMM_Region_Info info;
+  return error_is_ok(vmm_query(vmm, gva, &info)) && info.is_mapped && info.perms == VMM_PERM_RW &&
+         info.attributes == VMM_ATTRIBUTE_NONE && vmm_run_covers(&info, gva, size);
 }
 
 /* Releases one page's physical backing. Its own borrow scope, not the
@@ -91,11 +119,9 @@ static void free_one_page(VMM_Context *vmm, Page_Allocator *pages, uint64_t gva)
 
 /* Releases the physical pages backing [gva, gva + size), then unmaps the
  * whole range in one call. Every page must currently be mapped and
- * readable (both SetHeapSize's shrink path and process_teardown's heap
- * release only ever call this after confirming no live borrow overlaps
- * the range, so no page in it can be VMM_PERM_NONE); a violation is an
- * internal bug, not a bad guest argument, hence the asserts rather than
- * a Result.
+ * readable (SetHeapSize has checked that the range is plain RW memory, which
+ * no live borrow's source is); a violation is an internal bug, not a bad
+ * guest argument, hence the asserts rather than a Result.
  *
  * Fast path: try the whole range as ONE physical run first - the common
  * case, since a single SetHeapSize grow maps one page_allocator_allocate()
@@ -180,7 +206,7 @@ void hle_svc_set_heap_size(HLE_Context *context, CPU_State *cpu_state) {
   } else if (requested < process->heap_size) {
     const uint64_t shrink_base = heap->base + requested;
     const uint64_t shrink_bytes = process->heap_size - requested;
-    if (borrow_overlaps_src(process, shrink_base, shrink_bytes) ||
+    if (!is_plain_memory(context->vmm, shrink_base, shrink_bytes) ||
         transfer_memory_pool_find(&context->transfer_memory, shrink_base, shrink_bytes)) {
       regs->x[0] = HLE_RESULT_INVALID_MEMORY_STATE;
       return;
@@ -217,9 +243,10 @@ void hle_svc_map_memory(HLE_Context *context, CPU_State *cpu_state) {
     return;
   }
 
-  /* Transfer memory may still be readable, so its permission alone would
-   * not refuse it below. */
-  if (transfer_memory_pool_find(&context->transfer_memory, src, size)) {
+  /* Transfer memory may still be RW, so its permission alone would not
+   * refuse it. */
+  if (!is_plain_memory(vmm, src, size) ||
+      transfer_memory_pool_find(&context->transfer_memory, src, size)) {
     regs->x[0] = HLE_RESULT_INVALID_MEMORY_STATE;
     return;
   }
@@ -300,23 +327,38 @@ void hle_svc_unmap_memory(HLE_Context *context, CPU_State *cpu_state) {
   regs->x[0] = HLE_RESULT_SUCCESS;
 }
 
+/* Narrows `info`, a run around `gva`, so that it does not cross `edge`. */
+static void split_at(uint64_t edge, uint64_t gva, VMM_Region_Info *info) {
+  const uint64_t end = info->base_gva + info->size;
+  if (edge <= info->base_gva || edge >= end) return;
+  if (edge <= gva) {
+    info->base_gva = edge;
+    info->size = end - edge;
+  } else {
+    info->size = edge - info->base_gva;
+  }
+}
+
+/* A module's data has another type than the code around it, but can have the
+ * same permission. */
+static void split_at_module_data(const Process *process, uint64_t gva, VMM_Region_Info *info) {
+  for (uint32_t i = 0; i < process->module_count; i++) {
+    const Address_Region *data = &process->modules[i].data;
+    split_at(data->base, gva, info);
+    split_at(data->base + data->size, gva, info);
+  }
+}
+
 /* The same for shared memory mappings, which may touch memory of another
  * type with the same permission. */
 static void split_at_shared_memory(const Shared_Memory_Pool *pool, uint64_t gva,
                                    VMM_Region_Info *info) {
-  uint64_t start = info->base_gva;
-  uint64_t end = info->base_gva + info->size;
   for (uint32_t i = 0; i < SHARED_MEMORY_MAX_MAPPINGS; i++) {
     const Shared_Memory *memory = shared_memory_pool_get(pool, pool->mappings[i].slot);
     if (!memory) continue;
-    const uint64_t edges[2] = {pool->mappings[i].gva, pool->mappings[i].gva + memory->size};
-    for (uint32_t e = 0; e < 2; e++) {
-      if (edges[e] <= gva && edges[e] > start) start = edges[e];
-      if (edges[e] > gva && edges[e] < end) end = edges[e];
-    }
+    split_at(pool->mappings[i].gva, gva, info);
+    split_at(pool->mappings[i].gva + memory->size, gva, info);
   }
-  info->base_gva = start;
-  info->size = end - start;
 }
 
 /* Narrows `info`, the run of equal permissions around `gva`, so that it
@@ -330,18 +372,18 @@ static uint32_t split_at_transfer_memory(const Transfer_Memory_Pool *pool, uint6
     info->size = holder->size;
     return HLE_MEMATTR_LOCKED;
   }
-  uint64_t start = info->base_gva;
-  uint64_t end = info->base_gva + info->size;
   for (uint32_t slot = 0; slot < TRANSFER_MEMORY_POOL_CAPACITY; slot++) {
     const Transfer_Memory *memory = transfer_memory_pool_get(pool, slot);
     if (!memory) continue;
-    const uint64_t memory_end = memory->base + memory->size;
-    if (memory_end <= gva && memory_end > start) start = memory_end;
-    if (memory->base > gva && memory->base < end) end = memory->base;
+    split_at(memory->base, gva, info);
+    split_at(memory->base + memory->size, gva, info);
   }
-  info->base_gva = start;
-  info->size = end - start;
   return 0;
+}
+
+static uint32_t reported_attributes(uint32_t attributes) {
+  return (attributes & VMM_ATTRIBUTE_UNCACHED ? HLE_MEMATTR_UNCACHED : 0) |
+         (attributes & VMM_ATTRIBUTE_PERMISSION_LOCKED ? HLE_MEMATTR_PERMISSION_LOCKED : 0);
 }
 
 void hle_svc_query_memory(HLE_Context *context, CPU_State *cpu_state) {
@@ -363,8 +405,12 @@ void hle_svc_query_memory(HLE_Context *context, CPU_State *cpu_state) {
     return;
   }
 
-  const uint32_t attr = split_at_transfer_memory(&context->transfer_memory, query_addr, &info);
-  if (info.is_mapped) split_at_shared_memory(&context->shared_memory, query_addr, &info);
+  const uint32_t attr = split_at_transfer_memory(&context->transfer_memory, query_addr, &info) |
+                        reported_attributes(info.attributes);
+  if (info.is_mapped) {
+    split_at_shared_memory(&context->shared_memory, query_addr, &info);
+    split_at_module_data(context->process, query_addr, &info);
+  }
   const HLE_Memory_Info out = {
       .addr = info.base_gva,
       .size = info.size,
@@ -385,8 +431,8 @@ void hle_svc_query_memory(HLE_Context *context, CPU_State *cpu_state) {
   regs->x[1] = 0; /* pageinfo: reserved, always 0 on real hardware too */
 }
 
-/* The permissions a guest may keep on its own transfer memory. */
-static bool transfer_memory_perm_valid(uint32_t perm) {
+/* The permissions a guest may give its own memory. */
+static bool is_guest_perm(uint32_t perm) {
   return perm == VMM_PERM_NONE || perm == VMM_PERM_R || perm == VMM_PERM_RW;
 }
 
@@ -394,28 +440,91 @@ static bool transfer_memory_perm_valid(uint32_t perm) {
  * "Eligible"). */
 static bool transfer_memory_source_eligible(const HLE_Context *context, uint64_t base,
                                             uint64_t size) {
-  const Process *process = context->process;
-  const Address_Region committed_heap = {process->address_space.heap.base, process->heap_size};
-  bool transferable = address_region_contains(&committed_heap, base, size);
-  for (uint32_t i = 0; i < process->module_count && !transferable; i++) {
-    transferable = address_region_contains(&process->modules[i].data, base, size);
-  }
-  if (!transferable) return false;
-
-  VMM_Region_Info info;
-  const Error err = vmm_query(context->vmm, base, &info);
-  return error_is_ok(err) && info.is_mapped && info.perms == VMM_PERM_RW &&
-         vmm_run_covers(&info, base, size) &&
+  return is_heap_or_data(context->process, base, size) &&
+         is_plain_memory(context->vmm, base, size) &&
          !transfer_memory_pool_find(&context->transfer_memory, base, size);
+}
+
+/* The checks SetMemoryPermission and SetMemoryAttribute share, in the
+ * kernel's order (svc_memory.h): first of the range alone, */
+static uint32_t check_page_range(uint64_t base, uint64_t size) {
+  if ((base & VMM_PAGE_OFFSET_MASK) != 0) return HLE_RESULT_INVALID_POINTER;
+  if (size == 0 || (size & VMM_PAGE_OFFSET_MASK) != 0) return HLE_RESULT_INVALID_SIZE;
+  if (base + size <= base) return HLE_RESULT_INVALID_MEMORY_STATE;
+  return HLE_RESULT_SUCCESS;
+}
+
+/* then, after each call's own, of the memory ("Eligible"). Pages may have
+ * the attributes in `allowed`, and differ in them. */
+static bool is_changeable(const HLE_Context *context, uint64_t base, uint64_t size,
+                          uint32_t allowed) {
+  if (!is_heap_or_data(context->process, base, size) ||
+      borrow_overlaps_src(context->process, base, size) ||
+      transfer_memory_pool_find(&context->transfer_memory, base, size)) {
+    return false;
+  }
+  VMM_Region_Info run;
+  uint32_t perms = 0;
+  for (uint64_t gva = base; gva < base + size; gva = run.base_gva + run.size) {
+    if (!error_is_ok(vmm_query(context->vmm, gva, &run)) || !run.is_mapped) return false;
+    if (gva == base) perms = run.perms;
+    if (run.perms != perms || (run.attributes & ~allowed) != 0) return false;
+  }
+  return true;
+}
+
+static uint32_t set_memory_permission(HLE_Context *context, uint64_t base, uint64_t size,
+                                      uint32_t perm) {
+  const uint32_t checked = check_page_range(base, size);
+  if (checked != HLE_RESULT_SUCCESS) return checked;
+  if (!is_guest_perm(perm)) return HLE_RESULT_INVALID_NEW_MEMORY_PERMISSION;
+  if (!is_changeable(context, base, size, VMM_ATTRIBUTE_NONE)) {
+    return HLE_RESULT_INVALID_MEMORY_STATE;
+  }
+  const Error err = vmm_reprotect(context->vmm, base, size, perm);
+  SWITCH_ASSERT_ALWAYS(error_is_ok(err), "SetMemoryPermission: a checked range failed");
+  return HLE_RESULT_SUCCESS;
+}
+
+static uint32_t set_memory_attribute(HLE_Context *context, uint64_t base, uint64_t size,
+                                     uint32_t mask, uint32_t attr) {
+  const uint32_t checked = check_page_range(base, size);
+  if (checked != HLE_RESULT_SUCCESS) return checked;
+  const uint32_t settable = HLE_MEMATTR_UNCACHED | HLE_MEMATTR_PERMISSION_LOCKED;
+  if ((mask & ~settable) != 0 || (attr & ~mask) != 0 ||
+      ((mask ^ attr) & HLE_MEMATTR_PERMISSION_LOCKED) != 0) {
+    return HLE_RESULT_INVALID_COMBINATION;
+  }
+  const bool locks = (mask & HLE_MEMATTR_PERMISSION_LOCKED) != 0;
+  if (!is_changeable(context, base, size, VMM_ATTRIBUTE_ALL) ||
+      (locks && !find_module_data(context->process, base, size))) {
+    return HLE_RESULT_INVALID_MEMORY_STATE;
+  }
+  const uint32_t lock = locks ? VMM_ATTRIBUTE_PERMISSION_LOCKED : 0;
+  const Error err = vmm_set_attributes(
+      context->vmm, base, size, (mask & HLE_MEMATTR_UNCACHED ? VMM_ATTRIBUTE_UNCACHED : 0) | lock,
+      (attr & HLE_MEMATTR_UNCACHED ? VMM_ATTRIBUTE_UNCACHED : 0) | lock);
+  SWITCH_ASSERT_ALWAYS(error_is_ok(err), "SetMemoryAttribute: a checked range failed");
+  return HLE_RESULT_SUCCESS;
+}
+
+void hle_svc_set_memory_permission(HLE_Context *context, CPU_State *cpu_state) {
+  CPU_Register_File *regs = context->cpu_backend->get_register_file(cpu_state);
+  regs->x[0] = set_memory_permission(context, regs->x[0], regs->x[1], (uint32_t)regs->x[2]);
+}
+
+void hle_svc_set_memory_attribute(HLE_Context *context, CPU_State *cpu_state) {
+  CPU_Register_File *regs = context->cpu_backend->get_register_file(cpu_state);
+  regs->x[0] = set_memory_attribute(context, regs->x[0], regs->x[1], (uint32_t)regs->x[2],
+                                    (uint32_t)regs->x[3]);
 }
 
 /* Validates, then creates; the Result, and on success *out_handle. */
 static uint32_t create_transfer_memory(HLE_Context *context, uint64_t base, uint64_t size,
                                        uint32_t perm, uint32_t *out_handle) {
-  if ((base & VMM_PAGE_OFFSET_MASK) != 0) return HLE_RESULT_INVALID_POINTER;
-  if (size == 0 || (size & VMM_PAGE_OFFSET_MASK) != 0) return HLE_RESULT_INVALID_SIZE;
-  if (base + size <= base) return HLE_RESULT_INVALID_MEMORY_STATE;
-  if (!transfer_memory_perm_valid(perm)) return HLE_RESULT_INVALID_NEW_MEMORY_PERMISSION;
+  const uint32_t checked = check_page_range(base, size);
+  if (checked != HLE_RESULT_SUCCESS) return checked;
+  if (!is_guest_perm(perm)) return HLE_RESULT_INVALID_NEW_MEMORY_PERMISSION;
 
   /* The kernel counts the object against the limit before it looks at the
    * range, so a full pool is reported first. */

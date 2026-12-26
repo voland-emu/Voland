@@ -162,6 +162,12 @@ void hle_on_svc(CPU_State *cpu_state, uint32_t swi, void *userdata)
   case 0x01:
     hle_svc_set_heap_size(context, cpu_state);
     break;
+  case 0x02:
+    hle_svc_set_memory_permission(context, cpu_state);
+    break;
+  case 0x03:
+    hle_svc_set_memory_attribute(context, cpu_state);
+    break;
   case 0x04:
     hle_svc_map_memory(context, cpu_state);
     break;

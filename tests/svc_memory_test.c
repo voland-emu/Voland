@@ -399,8 +399,23 @@ int main(void) {
 
   /* Bootstrapped directly (bypassing emulator_load_program), so
    * emulator_destroy's own teardown path never fires - tear the process
-   * down explicitly first, same as process_test.c. */
+   * down explicitly first, same as process_test.c. All of the heap's
+   * pages come back, also those the guest made inaccessible, read-only or
+   * uncached. */
+  set_svc_args3(regs, heap.base, PAGE, VMM_PERM_NONE);
+  hle_on_svc(emu.cpu_state, 0x02, &emu.hle);
+  CHECK(regs->x[0] == HLE_RESULT_SUCCESS);
+  set_svc_args3(regs, heap.base + GRANULE, GRANULE, VMM_PERM_R);
+  hle_on_svc(emu.cpu_state, 0x02, &emu.hle);
+  CHECK(regs->x[0] == HLE_RESULT_SUCCESS);
+  set_svc_args3(regs, heap.base + 2 * GRANULE, PAGE, HLE_MEMATTR_UNCACHED);
+  regs->x[3] = HLE_MEMATTR_UNCACHED;
+  hle_on_svc(emu.cpu_state, 0x03, &emu.hle);
+  CHECK(regs->x[0] == HLE_RESULT_SUCCESS);
+  const uint64_t free_without_heap =
+      page_allocator_free_bytes(&emu.pages) + emu.process.heap_size;
   process_teardown(&emu.process, emu.vmm, &emu.pages);
+  CHECK(page_allocator_free_bytes(&emu.pages) == free_without_heap);
   emulator_destroy(&emu);
   printf("[" CHECK_NAME "] ok\n");
   return 0;

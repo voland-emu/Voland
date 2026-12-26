@@ -20,38 +20,37 @@ static Gmmu g_gmmu;
 static void test_table(void) {
   Gmmu *g = &g_gmmu;
   memset(g, 0, sizeof *g);
-  CHECK(!gmmu_find(g, 0, 0) && !gmmu_unmap(g, 0, 0) && !gmmu_set_kind(g, 0, 0, 1));
-  CHECK_CODE(gmmu_map(g, 0, 0x1000, 0, GVA, 0), RESULT_INVALID_ARGUMENT);
-  CHECK_CODE(gmmu_map(g, 8, 0x1000, PAGE, GVA, 0), RESULT_INVALID_ARGUMENT);
-  CHECK_CODE(gmmu_map(g, 0, TOP, PAGE, GVA, 0), RESULT_INVALID_ARGUMENT);
-  CHECK_CODE(gmmu_map(g, 0, TOP - PAGE, 2 * PAGE, GVA, 0), RESULT_INVALID_ARGUMENT);
-  CHECK_CODE(gmmu_map(g, 0, PAGE, UINT64_MAX, GVA, 0), RESULT_INVALID_ARGUMENT);
+  CHECK(!gmmu_find(g, 0, 0) && !gmmu_unmap(g, 0, 0));
+  CHECK_CODE(gmmu_map(g, 0, 0x1000, 0, GVA), RESULT_INVALID_ARGUMENT);
+  CHECK_CODE(gmmu_map(g, 8, 0x1000, PAGE, GVA), RESULT_INVALID_ARGUMENT);
+  CHECK_CODE(gmmu_map(g, 0, TOP, PAGE, GVA), RESULT_INVALID_ARGUMENT);
+  CHECK_CODE(gmmu_map(g, 0, TOP - PAGE, 2 * PAGE, GVA), RESULT_INVALID_ARGUMENT);
+  CHECK_CODE(gmmu_map(g, 0, PAGE, UINT64_MAX, GVA), RESULT_INVALID_ARGUMENT);
   CHECK(g->count == 0);
 
   /* Not in address order, and the same addresses in two spaces. */
-  CHECK_OK(gmmu_map(g, 1, 0x20000, 0x3000, GVA + 0x20000, 7));
-  CHECK_OK(gmmu_map(g, 0, 0x20000, 0x2000, GVA, 5));
-  CHECK_OK(gmmu_map(g, 1, 0x10000, 0x1000, GVA + 0x10000, 6));
-  CHECK_OK(gmmu_map(g, 7, TOP - PAGE, PAGE, GVA + 0x30000, 8));
-  CHECK(gmmu_find(g, 1, 0x20000)->kind == 7 && gmmu_find(g, 1, 0x22FFF)->kind == 7);
+  CHECK_OK(gmmu_map(g, 1, 0x20000, 0x3000, GVA + 0x20000));
+  CHECK_OK(gmmu_map(g, 0, 0x20000, 0x2000, GVA));
+  CHECK_OK(gmmu_map(g, 1, 0x10000, 0x1000, GVA + 0x10000));
+  CHECK_OK(gmmu_map(g, 7, TOP - PAGE, PAGE, GVA + 0x30000));
+  CHECK(gmmu_find(g, 1, 0x20000)->gpu_va == 0x20000 && gmmu_find(g, 1, 0x22FFF)->gpu_va == 0x20000);
   CHECK(!gmmu_find(g, 1, 0x23000) && !gmmu_find(g, 1, 0x1FFFF) && !gmmu_find(g, 1, 0));
-  CHECK(gmmu_find(g, 1, 0x10FFF)->kind == 6 && !gmmu_find(g, 1, 0x11000));
-  CHECK(gmmu_find(g, 0, 0x21FFF)->kind == 5 && !gmmu_find(g, 0, 0x22000));
-  CHECK(!gmmu_find(g, 2, 0x20000) && gmmu_find(g, 7, TOP - 1)->kind == 8);
+  CHECK(gmmu_find(g, 1, 0x10FFF)->gpu_va == 0x10000 && !gmmu_find(g, 1, 0x11000));
+  CHECK(gmmu_find(g, 0, 0x21FFF)->gva == GVA && !gmmu_find(g, 0, 0x22000));
+  CHECK(!gmmu_find(g, 2, 0x20000) && gmmu_find(g, 7, TOP - 1)->gpu_va == TOP - PAGE);
 
   /* Overlap: at the start, the end, inside, around; touching is fine. */
-  CHECK_CODE(gmmu_map(g, 1, 0x20000, 0x1000, GVA, 0), RESULT_INVALID_ARGUMENT);
-  CHECK_CODE(gmmu_map(g, 1, 0x22000, 0x2000, GVA, 0), RESULT_INVALID_ARGUMENT);
-  CHECK_CODE(gmmu_map(g, 1, 0x22FFF, 1, GVA, 0), RESULT_INVALID_ARGUMENT);
-  CHECK_CODE(gmmu_map(g, 1, 0x1F000, 0x1001, GVA, 0), RESULT_INVALID_ARGUMENT);
-  CHECK_CODE(gmmu_map(g, 1, 0x1F000, 0x9000, GVA, 0), RESULT_INVALID_ARGUMENT);
-  CHECK_OK(gmmu_map(g, 1, 0x1F000, 0x1000, GVA + 0x1F000, 9));
-  CHECK_OK(gmmu_map(g, 1, 0x23000, 0x1000, GVA + 0x23000, 10));
-  CHECK(gmmu_find(g, 1, 0x1FFFF)->kind == 9 && gmmu_find(g, 1, 0x20000)->kind == 7 &&
-        gmmu_find(g, 1, 0x23000)->kind == 10);
+  CHECK_CODE(gmmu_map(g, 1, 0x20000, 0x1000, GVA), RESULT_INVALID_ARGUMENT);
+  CHECK_CODE(gmmu_map(g, 1, 0x22000, 0x2000, GVA), RESULT_INVALID_ARGUMENT);
+  CHECK_CODE(gmmu_map(g, 1, 0x22FFF, 1, GVA), RESULT_INVALID_ARGUMENT);
+  CHECK_CODE(gmmu_map(g, 1, 0x1F000, 0x1001, GVA), RESULT_INVALID_ARGUMENT);
+  CHECK_CODE(gmmu_map(g, 1, 0x1F000, 0x9000, GVA), RESULT_INVALID_ARGUMENT);
+  CHECK_OK(gmmu_map(g, 1, 0x1F000, 0x1000, GVA + 0x1F000));
+  CHECK_OK(gmmu_map(g, 1, 0x23000, 0x1000, GVA + 0x23000));
+  CHECK(gmmu_find(g, 1, 0x1FFFF)->gpu_va == 0x1F000 && gmmu_find(g, 1, 0x20000)->gpu_va == 0x20000 &&
+        gmmu_find(g, 1, 0x23000)->gpu_va == 0x23000);
 
-  CHECK(gmmu_set_kind(g, 1, 0x20000, 11) && gmmu_find(g, 1, 0x21000)->kind == 11);
-  CHECK(!gmmu_set_kind(g, 1, 0x21000, 12) && !gmmu_unmap(g, 1, 0x21000)); /* not a start */
+  CHECK(!gmmu_unmap(g, 1, 0x21000)); /* not a start */
   CHECK(gmmu_unmap(g, 1, 0x20000) && !gmmu_find(g, 1, 0x20000) && !gmmu_find(g, 1, 0x22FFF));
   CHECK(gmmu_find(g, 1, 0x1FFFF) && gmmu_find(g, 1, 0x23000));
   gmmu_unmap_space(g, 1);
@@ -67,13 +66,13 @@ static void test_full(void) {
   /* Even slots first, then odd ones between them. */
   for (uint64_t pass = 0; pass < 2; pass++) {
     for (uint64_t i = pass; i < GMMU_MAPPING_CAPACITY; i += 2) {
-      CHECK_OK(gmmu_map(g, 3, i * PAGE, PAGE, GVA + i * PAGE, (uint32_t)i));
+      CHECK_OK(gmmu_map(g, 3, i * PAGE, PAGE, GVA + i * PAGE));
     }
   }
-  CHECK_CODE(gmmu_map(g, 3, (uint64_t)GMMU_MAPPING_CAPACITY * PAGE, PAGE, GVA, 0),
+  CHECK_CODE(gmmu_map(g, 3, (uint64_t)GMMU_MAPPING_CAPACITY * PAGE, PAGE, GVA),
              RESULT_OUT_OF_MEMORY);
   for (uint64_t i = 0; i < GMMU_MAPPING_CAPACITY; i++) {
-    CHECK(gmmu_find(g, 3, i * PAGE + PAGE - 1)->kind == i);
+    CHECK(gmmu_find(g, 3, i * PAGE + PAGE - 1)->gva == GVA + i * PAGE);
   }
   CHECK(!gmmu_find(g, 3, (uint64_t)GMMU_MAPPING_CAPACITY * PAGE));
 }
@@ -86,10 +85,10 @@ static void test_translate(VMM_Context *vmm) {
   static const uint64_t k_pa[] = {0x10000, 0x11000, 0x40000, 0x12000, 0x50000, 0x51000};
   static const uint32_t k_perms[] = {RW, RW, RW, RW, VMM_PERM_R, VMM_PERM_NONE};
   for (uint64_t i = 0; i < 6; i++) CHECK_OK(vmm_map(vmm, GVA + i * PAGE, k_pa[i], PAGE, k_perms[i]));
-  CHECK_OK(gmmu_map(g, 2, 0x100000, 7 * PAGE, GVA, 0));
+  CHECK_OK(gmmu_map(g, 2, 0x100000, 7 * PAGE, GVA));
   /* The next GPU addresses: page 3 again, then page 2. */
-  CHECK_OK(gmmu_map(g, 2, 0x107000, PAGE, GVA + 3 * PAGE, 0));
-  CHECK_OK(gmmu_map(g, 2, 0x108000, PAGE, GVA + 2 * PAGE, 0));
+  CHECK_OK(gmmu_map(g, 2, 0x107000, PAGE, GVA + 3 * PAGE));
+  CHECK_OK(gmmu_map(g, 2, 0x108000, PAGE, GVA + 2 * PAGE));
 
   Gpu_Range out[4];
   uint32_t count = 99;
@@ -108,8 +107,8 @@ static void test_translate(VMM_Context *vmm) {
   CHECK(count == 2 && out[0].guest_pa == 0x12FF0 && out[0].size == 0x10 &&
         out[1].guest_pa == 0x40000 && out[1].size == 0x10);
   /* Neighbors in physical memory merge across mappings too. */
-  CHECK_OK(gmmu_map(g, 3, 0, 2 * PAGE, GVA, 0));
-  CHECK_OK(gmmu_map(g, 3, 2 * PAGE, PAGE, GVA + 3 * PAGE, 0));
+  CHECK_OK(gmmu_map(g, 3, 0, 2 * PAGE, GVA));
+  CHECK_OK(gmmu_map(g, 3, 2 * PAGE, PAGE, GVA + 3 * PAGE));
   CHECK_OK(gmmu_translate(g, vmm, 3, 0, 3 * PAGE, RW, out, 1, &count));
   CHECK(count == 1 && out[0].guest_pa == 0x10000 && out[0].size == 3 * PAGE);
 
