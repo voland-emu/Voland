@@ -22,9 +22,11 @@
  * hardware. Whichever word is a supported page size is taken; neither is
  * the default.
  *
- * MODIFY changes the kind of a whole mapping only. For a part of one it is
- * NV_ERROR_NOT_SUPPORTED, logged: a range records a single kind, and a
- * silent success would show up as corruption.
+ * Memory kinds are accepted and not kept, for a mapping and, with MODIFY,
+ * for any part of one: deko3d gives each image in a memory block its own.
+ * On hardware the kind says how the memory is compressed and tiled. Voland
+ * compresses nothing, and takes the tiling from the registers and
+ * descriptors that name a surface, so no kind would change a byte.
  *
  * A bound channel keeps the address space alive after its file is closed.
  */
@@ -71,7 +73,7 @@ typedef struct Nvhost_As_Map_Buffer_Args {
 
 typedef struct Nvhost_As_Map_Buffer_Ex_Args {
   uint32_t flags; /* NVHOST_AS_MAP_* */
-  uint32_t kind;  /* NVHOST_AS_KIND_DEFAULT: the object's own */
+  uint32_t kind;  /* NVHOST_AS_KIND_DEFAULT: the object's own. Ignored */
   uint32_t nvmap_handle;
   uint32_t page_size; /* in/out; 0: the big page size if the object is aligned to it */
   uint64_t buffer_offset;
@@ -125,7 +127,7 @@ _Static_assert(sizeof(Nvhost_As_Alloc_Space_Args) == 24 &&
 #define NVHOST_AS_SPACE_SPARSE (1u << 1)
 #define NVHOST_AS_MAP_FIXED (1u << 0)
 #define NVHOST_AS_MAP_CACHEABLE (1u << 2)
-#define NVHOST_AS_MAP_MODIFY (1u << 8) /* change the kind of an existing mapping */
+#define NVHOST_AS_MAP_MODIFY (1u << 8) /* change the kind of (part of) a mapping */
 #define NVHOST_AS_KIND_DEFAULT 0xFFFFFFFFu
 
 #define NVHOST_AS_SMALL_PAGE_BYTES 0x1000u
@@ -159,7 +161,6 @@ typedef struct Nvhost_As_Range {
   uint32_t flags;
   /* Mappings only. */
   uint32_t nvmap_handle;
-  uint32_t memory_kind;
   uint64_t buffer_offset;
 } Nvhost_As_Range;
 
@@ -204,8 +205,10 @@ const Nvhost_As_Range *nvhost_as_find_mapping(const Nvhost_As_Table *table, uint
  *                    range outside the object, an unaligned offset, or a
  *                    fixed range that is outside a reservation or overlaps
  *                    a mapping; INSUFFICIENT_MEMORY as above
- *   MODIFY           BAD_PARAMETER if no mapping covers the range;
- *                    NOT_SUPPORTED if it is only part of the mapping
+ *   MODIFY           `offset` is in a mapping, buffer_offset counts from
+ *                    there, and mapping_size 0 means to the mapping's end.
+ *                    BAD_PARAMETER if one mapping does not cover it all.
+ *                    Nothing changes
  *   UNMAP_BUFFER     BAD_PARAMETER if no mapping starts there */
 
 #endif /* SWITCH_HLE_SERVICES_NVDRV_NVHOST_AS_GPU_H */

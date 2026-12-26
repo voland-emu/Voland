@@ -894,10 +894,10 @@ static void test_as_ranges(void) {
   const Nvhost_As_Table *table = &emu.nvdrv->address_spaces;
   const Nvhost_As_Range *found = nvhost_as_find_mapping(table, 0, a + 0x17FFF);
   CHECK(found && found->offset == a && found->size == 0x18000 && found->nvmap_handle == object);
-  CHECK(found->memory_kind == 0x10 && found->page_size == 0x10000);
+  CHECK(found->page_size == 0x10000);
   CHECK(nvhost_as_find_mapping(table, 0, a + 0x18000) == NULL);
   CHECK(nvhost_as_find_mapping(table, 1, a) == NULL);
-  CHECK(nvhost_as_find_mapping(table, 0, b)->memory_kind == 0xFE);
+  CHECK(nvhost_as_find_mapping(table, 0, b)->offset == b);
   CHECK(nvhost_as_find_mapping(table, 0, c + 0x2FFF) != NULL); /* rounded to a page */
   CHECK(nvhost_as_find_mapping(table, 0, small) == NULL);      /* only reserved */
 
@@ -930,23 +930,32 @@ static void test_as_ranges(void) {
   CHECK(map(file, (Map_Args){.flags = 1, .handle = object, .offset = hole, .size = 0x10000}, &x) ==
         NV_OK);
 
-  /* MODIFY: the kind of a whole mapping. */
-  const Map_Args modify = {.flags = 0x100, .kind = 0xDB, .page_size = 0x10000, .size = 0x18000,
+  /* MODIFY: a kind for all of a mapping or any part, any number of times. As
+   * deko3d does for the images of one memory block. The mapping stays one. */
+  static const struct {
+    uint64_t start, size;
+    uint32_t expected;
+  } k_parts[] = {
+      {0, 0x18000, NV_OK},       {0, 0x10000, NV_OK},      {0x8000, 0x8000, NV_OK},
+      {0x8000, 0x8000, NV_OK},   {0x10000, 0x8000, NV_OK}, {0, 0, NV_OK},
+      {0x10000, 0, NV_OK}, /* to the end */
+      {0x10000, 0x9000, NV_BAD_PARAMETER},
+      {0x18000, 0, NV_BAD_PARAMETER},
+      {0x18000, 0x1000, NV_BAD_PARAMETER},
+      {0x20000, 0x1000, NV_BAD_PARAMETER}, /* in the next mapping, b */
+      {0x1000, 0xFFFFFFFFFFFFF000u, NV_BAD_PARAMETER},
+      {0xFFFFFFFFFFFFF000u, 0x1000, NV_BAD_PARAMETER},
+  };
+  for (uint32_t i = 0; i < sizeof k_parts / sizeof k_parts[0]; i++) {
+    const Map_Args part = {.flags = 0x100, .kind = 0xDB, .page_size = 0x10000,
+                           .buffer_offset = k_parts[i].start, .size = k_parts[i].size,
                            .offset = a};
-  CHECK(map(file, modify, &x) == NV_OK);
-  CHECK(nvhost_as_find_mapping(table, 0, a)->memory_kind == 0xDB);
-  Map_Args part = modify;
-  part.kind = 0;
-  part.size = 0x10000;
-  CHECK(map(file, part, &x) == NV_NOT_SUPPORTED);
-  part.size = 0x8000;
-  part.buffer_offset = 0x10000;
-  CHECK(map(file, part, &x) == NV_NOT_SUPPORTED);
-  part.size = 0x9000;
-  CHECK(map(file, part, &x) == NV_BAD_PARAMETER);
-  part.offset = big + 0x900000;
-  CHECK(map(file, part, &x) == NV_BAD_PARAMETER);
-  CHECK(nvhost_as_find_mapping(table, 0, a)->memory_kind == 0xDB);
+    CHECK(map(file, part, &x) == k_parts[i].expected);
+  }
+  CHECK(map(file, (Map_Args){.flags = 0x100, .kind = 0xDB, .size = 0x1000,
+                             .offset = big + 0x900000}, &x) == NV_BAD_PARAMETER);
+  found = nvhost_as_find_mapping(table, 0, a + 0x17FFF);
+  CHECK(found && found->offset == a && found->size == 0x18000);
 
   /* Unmapping needs the start; the hole is used again. */
   CHECK(unmap(file, a + 0x1000) == NV_BAD_PARAMETER);

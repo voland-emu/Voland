@@ -222,7 +222,7 @@ voland/
                              # TLS, main-thread entry ABI
         tls.{h,c}            # per-process TLS page allocator: 0x200-byte blocks
                              # (IPC command buffer first), pages mapped via vmm
-        svc_memory.{h,c}     # SetHeapSize/MapMemory/UnmapMemory/QueryMemory,
+        svc_memory.{h,c}     # SetHeapSize/SetMemory*/MapMemory/UnmapMemory/QueryMemory,
                              # transfer and shared memory SVCs: thin layer
                              # over vmm (§12)
         shared_memory.{h,c}  # pages services own and the guest maps (§4)
@@ -588,11 +588,16 @@ L2: 16384 entries (VPN bits 13..0), each an 8-byte PTE
 
 PTE layout (page-aligned host offsets leave the low 12 bits free):
   bits 63..12  linear-memory offset of the backing page
+  bit  5       permission locked  (remembered only, v3.76)
+  bit  4       uncached           (remembered only, v3.76)
+  bit  3       kept for WASM_JIT.md's write watch
   bit  2       execute permission
   bit  1       write permission
   bit  0       read permission
   PTE == 0     unmapped
 ```
+
+Bits 4 and 5 hold what the guest set with SetMemoryAttribute (§12). No walk looks at them. They are in the PTE so that QueryMemory splits its answers at the right pages and unmapping forgets them, with no table on the side that could fill up.
 
 **Proposed for header review (v3.29), not adopted: 32-bit PTEs holding guest-physical frames.** With guest RAM under 4 GiB on every platform (§4), a PTE could hold the guest-physical frame and the permission bits in 32 bits, with the walk adding `guest_ram_base` afterwards. On wasm32 that add is free, riding in the load's offset immediate as a session constant relocated like the others (§10 requirement 3); on native it is one add. Page tables would halve (64 KB L2 tables, a 16 MB L2 arena), and the guest-physical recovery MapMemory and SetHeapSize do today (`vmm_guest_to_host` minus `guest_ram_base`, v3.27 changelog) would go away. It changes `vmm.h` and the JIT's walk, so header review decides it; until then the layout above stands.
 
@@ -1460,6 +1465,11 @@ Dozens of services × dozens of commands makes this the prime candidate for the 
 
 *As landed (v3.57), transfer memory.* CreateTransferMemory (0x15) is in `svc_memory.{h,c}`, whose header has the register ABI, the kernel's order of checks and which ranges qualify; `transfer_memory.{h,c}` is a fixed 32-slot pool in `HLE_Context.transfer_memory`, Horizon's limit for an application. The source range (heap, or a module's `.data`/`.bss`) takes the requested permission and is locked: SetHeapSize cannot shrink across it, MapMemory cannot use it as a source, and QueryMemory reports exactly that range with attribute bit 0 set. Closing the handle makes it RW again, and so does unloading the program, before the process is torn down. *Deviation:* Horizon keeps the range locked until the last reference goes, including one a service took over IPC; Voland's services hold none, so the range is free as soon as the guest closes its handle. Before a service reads or writes such memory, the object must count that service's reference. MapTransferMemory and UnmapTransferMemory (0x51/0x52) are the receiving process's half and stay unimplemented.
 
+*As landed (v3.76), SetMemoryPermission (0x02) and SetMemoryAttribute (0x03).* In `svc_memory.{h,c}`, whose header has the order of checks and which memory qualifies. libnx makes both calls before `main` in programs linked with RELRO, and marks memory it shares with the GPU as uncached.
+
+- **They work on the heap and on module data.** So QueryMemory now reports a module's `.data` and `.bss` as type 4 (mutable code), as Horizon does; before, all of a module was type 3.
+- **"Uncached" has no effect of its own:** guest memory is coherent with the GPU here. But such a page, like one that is not RW, refuses to become transfer memory or a MapMemory source, and SetHeapSize does not shrink across it.
+
 *As landed (v3.65), shared memory.* MapSharedMemory (0x13) and UnmapSharedMemory (0x14) are in `svc_memory.{h,c}`, whose header has the register ABI and the order of checks; `shared_memory.{h,c}` is a fixed pool of 8 objects and 16 mappings. A service creates an object (`service_handles.h`) from the shared part of guest RAM (§4), zeroed, writes it through `vmm_physical_to_host`, and hands out handles. The guest maps the whole object, with the one permission the object allows, anywhere in the ASLR region outside the heap and alias regions. QueryMemory reports the exact mapping as type Shared. *Deviations:* an object lives until the program is unloaded, since its service holds it, so closing the last handle frees nothing. A program may have 16 mappings at once; a further one is OutOfMemory. CreateSharedMemory (0x50) is for system programs and stays unimplemented. Because the guest may map into the TLS region, the TLS allocator steps over pages that are taken.
 
 *As landed (v3.60), ExitProcess.* ExitProcess (0x07) is in `svc_thread.{h,c}`. It takes no arguments and does not return. Every thread ends, including blocked and never-started ones: no blocked SVC completes, and no register, mutex word or condition-variable key is written. All threads are dead before their exit objects are signaled, so a thread joining another is not woken. The scheduler then stops with `SCHEDULER_STOP_ALL_EXITED` (§7), the same stop as when the last thread calls ExitThread. Handles, the objects they name and guest memory stay until `emulator_unload_program`, which releases them in the order it always has; no guest code is left to see the difference, and a host can still read the program's memory. libnx's exit path calls this SVC when it was entered with a NULL context pointer (X0), which is how Voland enters an NRO. *Not confirmed by libnx or switchbrew:* both say only that the process exits, so the teardown order is Voland's own.
@@ -1598,7 +1608,7 @@ The table above is the boot-critical core, not an enumeration. Two entries are e
   ((uint32_t)(((description) << 9) | ((module) & 0x1FF)))
 ```
 
-**Deviation, memory SVCs (§25 checkbox 5):** `HLE_RESULT_OUT_OF_MEMORY` was `0x1A01` from v3.0 through the Phase 0 stub — a value with no corresponding `KernelError_*` entry — because nothing had ever actually returned it to a guest register. The memory SVCs (SetHeapSize/MapMemory/UnmapMemory/QueryMemory, `core/hle/kernel/svc_memory.{h,c}`) are the first code to do so, so it was corrected against libnx's `result.h` (`KernelError_OutOfMemory=104`) in the same change, along with three new constants those SVCs need. Two further simplifications are documented in `svc_memory.h` itself rather than repeated here: `UnmapMemory` requires an exact match against a recorded `MapMemory` call (no partial unmap — real Horizon allows it, but the only real-world caller, libnx's `threadCreate`/`threadClose`, always unmaps the exact range it mapped); and `QueryMemory`'s `MemoryInfo.type`/`attr` model only the subset of Horizon's ~30 memory types reachable by a Phase 1 title (code/heap/stack/TLS/unmapped) rather than the full enum, since the rest describe kernel objects (mapped transfer memory, IPC buffers, module code) no SVC before Phase 5+ can create. Since v3.57 `attr` bit 0 is set on a transfer memory source.
+**Deviation, memory SVCs (§25 checkbox 5):** `HLE_RESULT_OUT_OF_MEMORY` was `0x1A01` from v3.0 through the Phase 0 stub — a value with no corresponding `KernelError_*` entry — because nothing had ever actually returned it to a guest register. The memory SVCs (SetHeapSize/SetMemory*/MapMemory/UnmapMemory/QueryMemory, `core/hle/kernel/svc_memory.{h,c}`) are the first code to do so, so it was corrected against libnx's `result.h` (`KernelError_OutOfMemory=104`) in the same change, along with three new constants those SVCs need. Two further simplifications are documented in `svc_memory.h` itself rather than repeated here: `UnmapMemory` requires an exact match against a recorded `MapMemory` call (no partial unmap — real Horizon allows it, but the only real-world caller, libnx's `threadCreate`/`threadClose`, always unmaps the exact range it mapped); and `QueryMemory`'s `MemoryInfo.type`/`attr` model only the subset of Horizon's ~30 memory types reachable by a Phase 1 title (code/heap/stack/TLS/unmapped) rather than the full enum, since the rest describe kernel objects (mapped transfer memory, IPC buffers, module code) no SVC before Phase 5+ can create. Since v3.57 `attr` bit 0 is set on a transfer memory source.
 
 **Deviation, IPC SVCs (§25 Phase 1 "Minimal IPC + sm: stub", v3.30):** three more constants had never reached a guest and were wrong in the same way — `NOT_IMPLEMENTED` was `0xF601` (that is ConnectionClosed, description 123), `NOT_FOUND` `0xE002` and `ALREADY_EXISTS` `0xFA02` (both module 2, FS). The IPC SVCs return them, so all three were corrected against libnx's `result.h`. `NOT_FOUND` matters beyond correctness: libnx's `smInitialize` retries `ConnectToNamedPort("sm:")` for as long as it returns exactly the kernel's NotFound. The dispatch table above also had CloseHandle at `0x26` (Break); it is `0x16`.
 
@@ -1607,7 +1617,7 @@ The table above is the boot-critical core, not an enumeration. Two entries are e
 Games will not boot past the first frame without these, in order:
 
 1. **`sm:`** — all other services connect through this
-2. **Memory SVCs** — SetHeapSize, QueryMemory, MapMemory, UnmapMemory (thin layer over vmm)
+2. **Memory SVCs** — SetHeapSize, SetMemoryPermission, SetMemoryAttribute, QueryMemory, MapMemory, UnmapMemory (thin layer over vmm)
 3. **IPC** — ConnectToNamedPort, SendSyncRequest
 4. **Threading + sync** — CreateThread, StartThread, SleepThread, WaitSynchronization (thin layer over scheduler)
 5. **`fsp-srv`** — filesystem, RomFS, save data (pre-decrypted NCA per §1.6)
@@ -1621,7 +1631,7 @@ Games will not boot past the first frame without these, in order:
    - `/dev/nvmap`: 4096 reference-counted objects over memory the guest supplies. An id and a handle are the same number, since there is one process.
    - `/dev/nvhost-ctrl`: syncpoint reads, the CPU increment, and 64 event slots (§13).
    - `/dev/nvhost-ctrl-gpu`: the Tegra X1's constants, and a GPU clock on virtual time.
-   - `/dev/nvhost-as-gpu`: reservations and mappings, which `core/gpu/memory/gmmu` translates (v3.70).
+   - `/dev/nvhost-as-gpu`: reservations and mappings, which `core/gpu/memory/gmmu` translates (v3.70). Memory kinds are accepted, also for part of a mapping (MODIFY), and not kept (v3.76): Voland compresses nothing and takes the tiling from the registers, so no kind would change a byte.
    - `/dev/nvhost-gpu`: channels. A submission is queued, and decoded from the next scheduler round on (v3.70, §13).
    - `/dev/nvhost-nvdec` and `/dev/nvhost-vic` (v3.62): one implementation for both. A submission completes at once and nothing is decoded (§13 "Video decode").
 
@@ -1864,7 +1874,7 @@ Three gates before renderer C is written (Phase 3 spike; clean fallback = the TS
 - **`voland-cli`** drains the ring after every slice of virtual time and waits for the GPU there, so a run is as repeatable as before. A failure of the GPU ends the run with the renderer's exit code.
 - **Measured** (1280x720 target, Apple M5, median): one frame from guest memory to the GPU and back takes 5 ms in Chromium, 4 ms in WebKit and 8 ms in Firefox, of which 3 to 4.5 ms is the renderer's own CPU time. 2,000 draws in that frame add 0.1 to 0.6 ms of CPU time when nothing changes between them or only constants do. Shader compiling is not included.
 - **Firefox looks for finished GPU work only every 100 ms,** or when something is submitted, so the same frame first took 100 ms there. `waitForQueue` (`src/gpu-drain.ts`) submits nothing every millisecond while it waits.
-- **Tried by hand** with Voxelcraft 1.0.0, a small deko3d program: the renderer accepts both of its shaders (built with `uam`), and its triangles come out right once the program gets that far. It does not run as is. It needs SetMemoryPermission, SetMemoryAttribute, a new kind for part of a GPU mapping (§12), and a depth buffer.
+- **Tried by hand** with Voxelcraft 1.0.0, a small deko3d program: the renderer accepts both of its shaders (built with `uam`), and its triangles come out right once the program gets that far. It starts since v3.76. Its triangles need a depth buffer, which is not there yet.
 
 WebGPU-in-worker (transferred OffscreenCanvas, `getContext("webgpu")`, adapter/device, render pass inside a DedicatedWorker) is verified working on current Chromium, Firefox, and Safari 26; the Playwright matrix is meant to assert it per engine as a regression guard (since v3.56 `e2e/framebuffer.spec.ts` draws a frame wherever the engine offers an adapter, which in CI is Chromium with its software adapter; §16 browser table), since worker-context capabilities have shifted across Safari point releases before.
 
@@ -3029,9 +3039,14 @@ The format of this register is "what could go wrong," not "what will go wrong." 
 
 ---
 
-*Document version: 3.75.0*
+*Document version: 3.76.0*
 *Last updated: December 2026*
 *Maintained by: proxy-alt and Null6598*
+
+### Changelog v3.75 → v3.76 (summary)
+
+- **§12: SetMemoryPermission and SetMemoryAttribute.** The attributes are in two PTE bits that were free (§5).
+- **§12: `/dev/nvhost-as-gpu` accepts a memory kind for part of a mapping,** and keeps none.
 
 ### Changelog v3.74 → v3.75 (summary)
 

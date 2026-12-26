@@ -481,6 +481,12 @@ static void free_teardown_heap(VMM_Context *vmm, Page_Allocator *pages, Process 
   const uint64_t base = process->address_space.heap.base;
   const uint64_t size = process->heap_size;
 
+  /* The guest may have made pages unreadable (SetMemoryPermission). */
+  const Error readable = vmm_reprotect(vmm, base, size, VMM_PERM_RW);
+  if (!error_is_ok(readable)) {
+    log_error("process: teardown heap reprotect failed: %s", readable.message);
+  }
+
   vmm_borrow_scope_begin(vmm);
   void *host_ptr = NULL;
   const Error got = vmm_guest_to_host(vmm, base, size, VMM_PERM_R, &host_ptr);

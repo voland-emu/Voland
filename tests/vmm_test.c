@@ -241,6 +241,74 @@ static void test_reprotect(VMM_Context *vmm)
   CHECK_OK(vmm_unmap(vmm, GVA_A, 2 * VMM_PAGE_SIZE));
 }
 
+static void expect_attributes(VMM_Context *vmm, uint64_t gva, uint64_t base, uint64_t pages,
+                              uint32_t perms, uint32_t attributes)
+{
+  VMM_Region_Info info;
+  expect_query(vmm, gva, base, pages * VMM_PAGE_SIZE, true, perms);
+  CHECK_OK(vmm_query(vmm, gva, &info));
+  CHECK(info.attributes == attributes);
+}
+
+static void test_attributes(VMM_Context *vmm)
+{
+  const uint32_t uncached = VMM_ATTRIBUTE_UNCACHED;
+  const uint32_t locked = VMM_ATTRIBUTE_PERMISSION_LOCKED;
+  const uint64_t page = VMM_PAGE_SIZE;
+  CHECK_OK(vmm_map(vmm, GVA_A, PA_A, 4 * page, VMM_PERM_RW));
+  expect_attributes(vmm, GVA_A, GVA_A, 4, VMM_PERM_RW, 0);
+
+  /* Runs split by attribute, and merge again. */
+  CHECK_OK(vmm_set_attributes(vmm, GVA_A + page, 2 * page, uncached, uncached));
+  expect_attributes(vmm, GVA_A, GVA_A, 1, VMM_PERM_RW, 0);
+  expect_attributes(vmm, GVA_A + 2 * page, GVA_A + page, 2, VMM_PERM_RW, uncached);
+  expect_attributes(vmm, GVA_A + 3 * page, GVA_A + 3 * page, 1, VMM_PERM_RW, 0);
+
+  /* Only what the mask names changes. */
+  CHECK_OK(vmm_set_attributes(vmm, GVA_A + page, page, locked, locked));
+  expect_attributes(vmm, GVA_A + page, GVA_A + page, 1, VMM_PERM_RW, uncached | locked);
+  CHECK_OK(vmm_set_attributes(vmm, GVA_A, 4 * page, uncached, 0));
+  expect_attributes(vmm, GVA_A + page, GVA_A + page, 1, VMM_PERM_RW, locked);
+  expect_attributes(vmm, GVA_A + 2 * page, GVA_A + 2 * page, 2, VMM_PERM_RW, 0);
+  CHECK_OK(vmm_set_attributes(vmm, GVA_A, 4 * page, 0, 0));
+  expect_attributes(vmm, GVA_A + page, GVA_A + page, 1, VMM_PERM_RW, locked);
+
+  /* Refused, with nothing changed. */
+  CHECK_CODE(vmm_set_attributes(vmm, GVA_A, page, uncached, locked), RESULT_INVALID_ARGUMENT);
+  CHECK_CODE(vmm_set_attributes(vmm, GVA_A, page, 4, 0), RESULT_INVALID_ARGUMENT);
+  CHECK_CODE(vmm_set_attributes(vmm, GVA_A, 5 * page, uncached, uncached), RESULT_INVALID_ARGUMENT);
+  CHECK_CODE(vmm_set_attributes(vmm, GVA_A + 8, page, uncached, uncached), RESULT_INVALID_ARGUMENT);
+  CHECK_CODE(vmm_set_attributes(vmm, GVA_A, 0, uncached, uncached), RESULT_INVALID_ARGUMENT);
+  CHECK_CODE(vmm_set_attributes(NULL, GVA_A, page, uncached, uncached), RESULT_INVALID_ARGUMENT);
+  expect_attributes(vmm, GVA_A, GVA_A, 1, VMM_PERM_RW, 0);
+
+  /* Access works as before, checked and inline, and to the same bytes. */
+  CHECK_OK(vmm_set_attributes(vmm, GVA_A, 4 * page, VMM_ATTRIBUTE_ALL, VMM_ATTRIBUTE_ALL));
+  CHECK_OK(vmm_write64(vmm, GVA_A + page - 4, 0x1122334455667788ull));
+  CHECK(physical(PA_A + page)[0] == 0x44);
+  uint64_t value = 0;
+  VMM_Fault fault;
+  CHECK(vmm_read64_inline(vmm_page_table_l1(vmm), GVA_A + page - 4, &value, &fault));
+  CHECK(value == 0x1122334455667788ull);
+  uint64_t pa = 0, size = 0;
+  CHECK_OK(vmm_guest_to_physical(vmm, GVA_A, 4 * page, VMM_PERM_RW, &pa, &size));
+  CHECK(pa == PA_A && size == 4 * page);
+
+  /* A new permission leaves them. No access is not unmapped. */
+  CHECK_OK(vmm_reprotect(vmm, GVA_A, 4 * page, VMM_PERM_NONE));
+  expect_attributes(vmm, GVA_A, GVA_A, 4, VMM_PERM_NONE, VMM_ATTRIBUTE_ALL);
+  CHECK_CODE(vmm_read64(vmm, GVA_A, &value), RESULT_MEMORY_FAULT);
+
+  /* A mirror has its own. A new mapping has none. */
+  CHECK_OK(vmm_map(vmm, GVA_FAR, PA_A, page, VMM_PERM_R));
+  expect_attributes(vmm, GVA_FAR, GVA_FAR, 1, VMM_PERM_R, 0);
+  CHECK_OK(vmm_unmap(vmm, GVA_FAR, page));
+  CHECK_OK(vmm_unmap(vmm, GVA_A, 4 * page));
+  CHECK_OK(vmm_map(vmm, GVA_A, PA_A, page, VMM_PERM_RW));
+  expect_attributes(vmm, GVA_A, GVA_A, 1, VMM_PERM_RW, 0);
+  CHECK_OK(vmm_unmap(vmm, GVA_A, page));
+}
+
 static void test_unmap(VMM_Context *vmm)
 {
   CHECK_OK(vmm_map(vmm, GVA_A, PA_A, 4 * VMM_PAGE_SIZE, VMM_PERM_RW));
@@ -632,6 +700,7 @@ int main(void)
   test_mirrors(vmm);
   test_faults(vmm);
   test_reprotect(vmm);
+  test_attributes(vmm);
   test_unmap(vmm);
   test_cross_page_access(vmm);
   test_block_copies(vmm);

@@ -259,7 +259,7 @@ static void test_query(uint64_t heap) {
 
   const Address_Region data = emu.process.modules[0].data;
   const uint32_t handle = create_ok(data.base, PAGE, PERM_R);
-  check_info(data.base, data.base, PAGE, HLE_MEMTYPE_CODE_STATIC, ATTR_BORROWED, PERM_R);
+  check_info(data.base, data.base, PAGE, HLE_MEMTYPE_CODE_MUTABLE, ATTR_BORROWED, PERM_R);
   CHECK(close_handle(handle) == 0);
 }
 

@@ -1,19 +1,20 @@
 /**
- * Memory SVCs: SetHeapSize, MapMemory, UnmapMemory, QueryMemory,
- * CreateTransferMemory, MapSharedMemory and UnmapSharedMemory - a thin
- * layer over vmm (§5), the process's address space (address_space.h) and
- * the guest physical page allocator (page_allocator.h). Phase 1, §25 checkbox 5; §12 priority list item 2.
+ * Memory SVCs: SetHeapSize, SetMemoryPermission, SetMemoryAttribute,
+ * MapMemory, UnmapMemory, QueryMemory, CreateTransferMemory, MapSharedMemory
+ * and UnmapSharedMemory - a thin layer over vmm (§5), the process's address
+ * space (address_space.h) and the guest physical page allocator
+ * (page_allocator.h). Phase 1, §25 checkbox 5; §12 priority list item 2.
  *
- * Scope. The first four are the ones the checkbox and the priority list
- * both name; CreateTransferMemory (0x15) joined them in Phase 3 because
- * libnx's nvInitialize calls it before nvdrv's own Initialize, and the
- * shared memory pair (0x13, 0x14) in Phase 4 for hid and time.
+ * Scope. SetHeapSize, MapMemory, UnmapMemory and QueryMemory are the ones
+ * the checkbox and the priority list both name; CreateTransferMemory (0x15)
+ * joined them in Phase 3 because libnx's nvInitialize calls it before
+ * nvdrv's own Initialize, and the shared memory pair (0x13, 0x14) in Phase 4 for hid and time.
  * MapTransferMemory (0x51) and UnmapTransferMemory (0x52) stay
  * HLE_RESULT_NOT_IMPLEMENTED: they are the receiving process's half, libnx
  * marks them privileged, and Voland's services are not guest processes.
- * SetMemoryPermission (0x02) and SetMemoryAttribute (0x03)
- * are separate SVCs and stay HLE_RESULT_NOT_IMPLEMENTED in hle.c's
- * dispatch table until their own task lands. GetInfo (0x29) is
+ * SetMemoryPermission (0x02) and SetMemoryAttribute (0x03) also came in
+ * Phase 4: libnx calls both before main() in a program linked with RELRO,
+ * and the second for memory it shares with the GPU. GetInfo (0x29) is
  * svc_info.h's.
  *
  * Register ABI. Verified against libnx's svc.s/svc.h (the public SDK
@@ -22,7 +23,7 @@
  * rule 2 is about not copying emulator code, and does not reach reading
  * the platform's own published ABI). §12's dispatch table comment says
  * arguments arrive in W0-W7/X0-X7 in C parameter order; that is NOT
- * uniformly true for these seven - three of them have an out-pointer as
+ * uniformly true for these nine - three of them have an out-pointer as
  * their first C parameter, and libnx's raw asm stubs shift the real
  * scalar argument down into the register the pointer would have occupied
  * rather than passing the (meaningless, caller-local) pointer to the
@@ -35,6 +36,17 @@
  *                 (X0 is never read by the kernel; libnx's stub only
  *                 uses it locally, to remember where to store X1 after
  *                 the svc returns)
+ *
+ *   SetMemoryPermission
+ *                 C: Result(void* addr, u64 size, u32 perm)
+ *                 in:  X0 = addr, X1 = size, W2 = perm (0 none, 1 R, 3 RW)
+ *                 out: W0 = Result
+ *
+ *   SetMemoryAttribute
+ *                 C: Result(void* addr, u64 size, u32 mask, u32 attr)
+ *                 in:  X0 = addr, X1 = size, W2 = mask, W3 = attr
+ *                      (HLE_MEMATTR_*: the bits to change, and to what)
+ *                 out: W0 = Result
  *
  *   MapMemory     C: Result(void* dst_addr, void* src_addr, u64 size)
  *                 in:  X0 = dst_addr, X1 = src_addr, X2 = size
@@ -71,6 +83,34 @@
  *                 in:  W0 = handle, X1 = addr, X2 = size
  *                 out: W0 = Result
  *
+ * SetMemoryPermission and SetMemoryAttribute (order of checks from the
+ * behavior of Atmosphere's open-source kernel). First failure wins, nothing
+ * changed on any failure:
+ *       addr not page-aligned              HLE_RESULT_INVALID_POINTER
+ *       size 0 or not a page multiple      HLE_RESULT_INVALID_SIZE
+ *       addr + size wraps                  HLE_RESULT_INVALID_MEMORY_STATE
+ *       perm not 0, 1 or 3   (Permission)  HLE_RESULT_INVALID_NEW_MEMORY_PERMISSION
+ *       bad mask and attr    (Attribute)   HLE_RESULT_INVALID_COMBINATION
+ *       range not eligible (below)         HLE_RESULT_INVALID_MEMORY_STATE
+ *   - mask and attr are good if attr has no bit that mask lacks, mask has
+ *     none but UNCACHED and PERMISSION_LOCKED, and PERMISSION_LOCKED is in
+ *     both or in neither: it can be set, never cleared. A mask of 0 is good
+ *     and changes nothing.
+ *   - Eligible, for both: wholly inside the committed heap or one module's
+ *     data region, every page with the same permission, and no part of it a
+ *     MapMemory source or transfer memory. For SetMemoryPermission, also no
+ *     attribute on any page: not locked, and not uncached either. To lock,
+ *     also not the heap: only module data can be.
+ *   - Not eligible, as on Horizon: .text, .rodata, stacks, MapMemory
+ *     aliases, TLS and shared memory.
+ *   - UNCACHED has no effect but to be reported and to be in the way: guest
+ *     memory is coherent with the GPU here.
+ *   - A page with any attribute refuses CreateTransferMemory, being a
+ *     MapMemory source, and SetHeapSize shrinking across it. So does one
+ *     that is not RW. All with HLE_RESULT_INVALID_MEMORY_STATE.
+ *   - process_teardown releases the heap whatever its pages' permissions
+ *     and attributes are.
+ *
  * MapMemory/UnmapMemory semantics (libnx's doc comment on svcMapMemory,
  * corroborated by the switchbrew SVC page): "Mainly used for adding guard
  * pages around stack. Source range gets reprotected to Perm_None (it can
@@ -79,7 +119,7 @@
  *   - dst must lie entirely in address_space.stack, every page currently
  *     UNMAPPED.
  *   - src must lie entirely in address_space.heap, every page currently
- *     mapped and host-contiguous (vmm_guest_to_host both validates this
+ *     mapped RW, without attributes, and host-contiguous (vmm_guest_to_host both validates this
  *     and hands back the host pointer this handler recovers src's
  *     guest_pa from - see svc_memory.c; vmm has no "what guest_pa backs
  *     this gva" accessor, and adding one just for this one caller was
@@ -113,8 +153,8 @@
  *       TRANSFER_MEMORY_POOL_CAPACITY live HLE_RESULT_LIMIT_REACHED
  *       range not eligible (below)         HLE_RESULT_INVALID_MEMORY_STATE
  *       handle table full                  HLE_RESULT_OUT_OF_HANDLES
- *   - Eligible: every page mapped exactly RW, not locked by another
- *     transfer memory, and the range wholly inside the committed heap or
+ *   - Eligible: every page mapped exactly RW, without attributes, not locked
+ *     by another transfer memory, and the range wholly inside the committed heap or
  *     one module's data region (.data + .bss). Those are the ranges Voland
  *     maps whose Horizon memory state allows transfer; stacks, MapMemory
  *     aliases, TLS, .text and .rodata do not. A MapMemory source is
@@ -159,11 +199,11 @@
  *
  * QueryMemory on transfer memory. Inside a locked source range it reports
  * the type the range had before (HLE_MEMTYPE_HEAP or
- * HLE_MEMTYPE_CODE_STATIC: Horizon keeps the source's state, and 0x0D and
+ * HLE_MEMTYPE_CODE_MUTABLE: Horizon keeps the source's state, and 0x0D and
  * 0x0E are only for the receiver's mapping), attr = HLE_MEMATTR_LOCKED,
  * and the perm the range was created with. addr and size are exactly the
- * source range, and a query beside one stops at its edge: vmm merges pages
- * by permission alone and would run a locked RW range into the free heap
+ * source range, and a query beside one stops at its edge: vmm knows only
+ * permissions and attributes, and would run a locked RW range into the free heap
  * around it. After CloseHandle the range is ordinary RW memory with
  * attr 0, merged with its neighbors.
  *
@@ -174,8 +214,11 @@
  * encoding for the values Voland CAN currently tell apart (so a title
  * that decodes the raw integer is not lied to for those), derived by
  * which address_space.h region a queried gva falls in, and reports
- * HLE_MEMTYPE_UNMAPPED for anything outside every region. `attr` is
- * reported as 0 except on transfer memory: MemAttr_IsBorrowed on a
+ * HLE_MEMTYPE_UNMAPPED for anything outside every region. A module's data
+ * region is HLE_MEMTYPE_CODE_MUTABLE, its .text and .rodata are
+ * HLE_MEMTYPE_CODE_STATIC, so a run never crosses from one into the other.
+ * `attr` is what SetMemoryAttribute set, or HLE_MEMATTR_LOCKED on transfer
+ * memory: MemAttr_IsBorrowed on a
  * MapMemory source is not modeled (the source's `perm` field alone
  * already tells a title the range is inaccessible, which is the observable
  * behavior that matters most). Extend both when a title's behavior demands more precision.
@@ -196,7 +239,8 @@
  * yet distinguish. */
 typedef enum HLE_Memory_Type {
   HLE_MEMTYPE_UNMAPPED = 0x00,       /* address_space.h: outside every region, or unmapped within one */
-  HLE_MEMTYPE_CODE_STATIC = 0x03,    /* address_space.code */
+  HLE_MEMTYPE_CODE_STATIC = 0x03,    /* address_space.code: .text and .rodata */
+  HLE_MEMTYPE_CODE_MUTABLE = 0x04,   /* address_space.code: a module's .data and .bss */
   HLE_MEMTYPE_HEAP = 0x05,           /* address_space.heap, not currently borrowed out */
   HLE_MEMTYPE_SHARED = 0x06,         /* a MapSharedMemory mapping, wherever it is */
   HLE_MEMTYPE_WEIRD_MAPPED_MEM = 0x07, /* address_space.heap, borrowed out via MapMemory (Perm_None) */
@@ -208,6 +252,10 @@ typedef enum HLE_Memory_Type {
 /* HLE_Memory_Info.attr bit 0: libnx MemAttr_IsBorrowed, switchbrew
  * "Locked". Reported for transfer memory sources only (see above). */
 #define HLE_MEMATTR_LOCKED ((uint32_t)1)
+/* The two SetMemoryAttribute takes: libnx MemAttr_IsUncached and
+ * MemAttr_IsPermissionLocked. */
+#define HLE_MEMATTR_UNCACHED ((uint32_t)1 << 3)
+#define HLE_MEMATTR_PERMISSION_LOCKED ((uint32_t)1 << 4)
 
 /* Byte-for-byte Horizon's MemoryInfo (libnx svc.h): QueryMemory writes
  * this into guest memory at the caller-supplied address via
@@ -235,6 +283,8 @@ typedef struct HLE_Memory_Info {
  * to be the caller's loaded process (§12: only reachable once
  * emulator_load_program() has run). */
 void hle_svc_set_heap_size(HLE_Context *context, CPU_State *cpu_state);
+void hle_svc_set_memory_permission(HLE_Context *context, CPU_State *cpu_state);
+void hle_svc_set_memory_attribute(HLE_Context *context, CPU_State *cpu_state);
 void hle_svc_map_memory(HLE_Context *context, CPU_State *cpu_state);
 void hle_svc_unmap_memory(HLE_Context *context, CPU_State *cpu_state);
 void hle_svc_query_memory(HLE_Context *context, CPU_State *cpu_state);
