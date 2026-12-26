@@ -1,0 +1,574 @@
+#include "gpu/shader/decompiler.h"
+
+#include <string.h>
+
+/* The program header, by bit (cla097sph.h). */
+#define HEADER_TYPE_BIT 0u
+#define HEADER_TYPE_BITS 5u
+#define HEADER_TYPE_VERTEX 1u
+#define HEADER_TYPE_PIXEL 2u
+#define HEADER_VERSION_BIT 5u
+#define HEADER_VERSION_BITS 5u
+#define HEADER_VERSION 3u
+#define HEADER_STAGE_BIT 10u
+#define HEADER_STAGE_BITS 4u
+#define HEADER_STAGE_VERTEX 1u
+#define HEADER_STAGE_PIXEL 5u
+#define HEADER_PIXEL_INPUTS_BIT 192u /* 2 bits per component */
+#define HEADER_PIXEL_INPUT_BITS 2u
+#define HEADER_PIXEL_COLORS_BIT 576u /* 4 per target */
+#define HEADER_PIXEL_COLORS_BITS 4u
+#define HEADER_PIXEL_MASK_AND_DEPTH_BIT 608u
+#define HEADER_PIXEL_MASK_AND_DEPTH_BITS 2u
+#define ALL_COMPONENTS 0xFu
+#define COMPONENTS 4u
+
+#define WORD_BYTES 8u
+/* One word of scheduling hints in front of three instructions. */
+#define GROUP_WORDS 4u
+
+/* Fields that many instructions share. */
+#define DESTINATION_BIT 0u
+#define SOURCE_A_BIT 8u
+#define SOURCE_B_BIT 20u
+#define SOURCE_C_BIT 39u
+#define REGISTER_BITS 8u
+#define PREDICATE_BIT 16u /* and whether it is negated */
+#define PREDICATE_BITS 4u
+#define PREDICATE_ALWAYS 0x7u
+#define PREDICATE_NEVER 0xFu
+#define CONSTANT_OFFSET_BIT 20u /* in words */
+#define CONSTANT_OFFSET_BITS 14u
+#define CONSTANT_BUFFER_BIT 34u
+#define CONSTANT_BUFFER_BITS 5u
+#define IMMEDIATE_BIT 20u
+#define IMMEDIATE_BITS 19u
+#define IMMEDIATE_SIGN_BIT 56u
+#define IMMEDIATE_FLOAT_SHIFT 12u
+#define LONG_IMMEDIATE_BITS 32u
+#define CONDITION_ALWAYS 0xFu
+
+#define FLOAT_SIGN 0x80000000u
+#define BIT(n) (1ull << (n))
+
+#define ATTRIBUTE_GENERIC_END (SHADER_ATTRIBUTE_GENERIC + SHADER_GENERIC_COUNT * 16u)
+
+/* How an instruction names its last source. */
+typedef enum Form {
+  FORM_REGISTER,
+  FORM_CONSTANT,
+  FORM_SHORT,        /* 20 bits, signed */
+  FORM_SHORT_FLOAT,  /* the top 20 bits of a float */
+  FORM_LONG,         /* 32 bits */
+  FORM_CONSTANT_ADD, /* fused only: the constant is what is added */
+} Form;
+
+typedef struct Decoder {
+  Shader_Program *program;
+  uint64_t word;
+  Form form;
+  bool ended;
+} Decoder;
+
+static uint32_t field(uint64_t word, uint32_t bit, uint32_t bits) {
+  return (uint32_t)(word >> bit & ((1ull << bits) - 1));
+}
+
+static bool has(const Decoder *decoder, uint32_t bit) { return (decoder->word >> bit & 1u) != 0; }
+
+static uint64_t load_word(const uint8_t *bytes) {
+  uint64_t word = 0;
+  for (uint32_t i = 0; i < WORD_BYTES; i++) word |= (uint64_t)bytes[i] << (8 * i);
+  return word;
+}
+
+static uint32_t header_field(const uint8_t *header, uint32_t bit, uint32_t bits) {
+  uint32_t value = 0;
+  for (uint32_t i = 0; i < bits; i++) {
+    value |= (uint32_t)(header[(bit + i) / 8] >> ((bit + i) % 8) & 1u) << i;
+  }
+  return value;
+}
+
+/* The next operation, already counted. Its room was checked before the
+ * instruction was looked at; no instruction makes two. */
+static Shader_Operation *append(Decoder *decoder, Shader_Op op) {
+  Shader_Operation *operation = &decoder->program->operations[decoder->program->operation_count++];
+  memset(operation, 0, sizeof(*operation));
+  operation->op = (uint8_t)op;
+  operation->destination = (uint8_t)field(decoder->word, DESTINATION_BIT, REGISTER_BITS);
+  operation->count = 1;
+  return operation;
+}
+
+static Shader_Operand register_operand(const Decoder *decoder, uint32_t bit) {
+  return (Shader_Operand){.kind = SHADER_OPERAND_REGISTER,
+                          .value = field(decoder->word, bit, REGISTER_BITS)};
+}
+
+/* Notes that `bytes` from the start of a constant buffer are read. */
+static bool use_constants(Shader_Program *program, uint32_t buffer, uint32_t bytes) {
+  if (buffer >= SHADER_CONSTANT_BUFFER_COUNT) return false;
+  program->constant_buffers |= 1u << buffer;
+  if (bytes > SHADER_CONSTANT_BUFFER_MAX_BYTES) bytes = SHADER_CONSTANT_BUFFER_MAX_BYTES;
+  if (bytes > program->constant_bytes[buffer]) program->constant_bytes[buffer] = bytes;
+  return true;
+}
+
+/* The source that can be a register, a constant or an immediate. */
+static bool flexible_operand(Decoder *decoder, Shader_Operand *out) {
+  const uint64_t word = decoder->word;
+  switch (decoder->form) {
+    case FORM_REGISTER:
+      *out = register_operand(decoder, SOURCE_B_BIT);
+      return true;
+    case FORM_CONSTANT:
+    case FORM_CONSTANT_ADD: {
+      const uint32_t buffer = field(word, CONSTANT_BUFFER_BIT, CONSTANT_BUFFER_BITS);
+      const uint32_t offset =
+          field(word, CONSTANT_OFFSET_BIT, CONSTANT_OFFSET_BITS) * (uint32_t)sizeof(uint32_t);
+      *out = (Shader_Operand){
+          .kind = SHADER_OPERAND_CONSTANT, .buffer = (uint8_t)buffer, .value = offset};
+      return use_constants(decoder->program, buffer, offset + (uint32_t)sizeof(uint32_t));
+    }
+    case FORM_SHORT:
+    case FORM_SHORT_FLOAT: {
+      uint32_t value = field(word, IMMEDIATE_BIT, IMMEDIATE_BITS);
+      const bool sign = has(decoder, IMMEDIATE_SIGN_BIT);
+      if (decoder->form == FORM_SHORT) {
+        if (sign) value |= UINT32_MAX << IMMEDIATE_BITS;
+      } else {
+        value = value << IMMEDIATE_FLOAT_SHIFT | (sign ? FLOAT_SIGN : 0);
+      }
+      *out = (Shader_Operand){.kind = SHADER_OPERAND_IMMEDIATE, .value = value};
+      return true;
+    }
+    case FORM_LONG:
+      *out = (Shader_Operand){.kind = SHADER_OPERAND_IMMEDIATE,
+                              .value = field(word, IMMEDIATE_BIT, LONG_IMMEDIATE_BITS)};
+      return true;
+  }
+  return false;
+}
+
+static void modify_float(Shader_Operand *operand, bool absolute, bool negate) {
+  if (operand->kind == SHADER_OPERAND_IMMEDIATE) {
+    if (absolute) operand->value &= ~FLOAT_SIGN;
+    if (negate) operand->value ^= FLOAT_SIGN;
+    return;
+  }
+  operand->absolute = absolute;
+  operand->negate = negate;
+}
+
+static void modify_integer(Shader_Operand *operand, bool negate) {
+  if (operand->kind == SHADER_OPERAND_IMMEDIATE) {
+    if (negate) operand->value = 0u - operand->value;
+    return;
+  }
+  operand->negate = negate;
+}
+
+/* The instructions. Each returns false for what is not supported; bits that
+ * rule an instruction out by themselves are in the table below. */
+
+static bool decode_move(Decoder *decoder) {
+  const uint32_t lanes_bit = decoder->form == FORM_LONG ? 12u : 39u;
+  Shader_Operand source;
+  if (field(decoder->word, lanes_bit, 4) != ALL_COMPONENTS) return false; /* bytes written */
+  if (!flexible_operand(decoder, &source)) return false;
+  append(decoder, SHADER_OP_MOVE)->sources[0] = source;
+  return true;
+}
+
+static bool decode_float_add(Decoder *decoder) {
+  const bool is_long = decoder->form == FORM_LONG;
+  Shader_Operand a = register_operand(decoder, SOURCE_A_BIT), b;
+  if (!flexible_operand(decoder, &b)) return false;
+  modify_float(&a, has(decoder, is_long ? 54 : 46), has(decoder, is_long ? 56 : 48));
+  modify_float(&b, has(decoder, is_long ? 57 : 49), has(decoder, is_long ? 53 : 45));
+  Shader_Operation *operation = append(decoder, SHADER_OP_FLOAT_ADD);
+  operation->saturate = !is_long && has(decoder, 50);
+  operation->sources[0] = a;
+  operation->sources[1] = b;
+  return true;
+}
+
+static bool decode_float_multiply(Decoder *decoder) {
+  const bool is_long = decoder->form == FORM_LONG;
+  Shader_Operand b;
+  if (!flexible_operand(decoder, &b)) return false;
+  modify_float(&b, false, !is_long && has(decoder, 48));
+  Shader_Operation *operation = append(decoder, SHADER_OP_FLOAT_MULTIPLY);
+  operation->saturate = has(decoder, is_long ? 55 : 50);
+  operation->sources[0] = register_operand(decoder, SOURCE_A_BIT);
+  operation->sources[1] = b;
+  return true;
+}
+
+static bool decode_float_fused(Decoder *decoder) {
+  const bool is_long = decoder->form == FORM_LONG;
+  Shader_Operand a = register_operand(decoder, SOURCE_A_BIT), b, c;
+  if (!flexible_operand(decoder, &b)) return false;
+  /* The long form adds what is in the destination. */
+  c = register_operand(decoder, is_long ? DESTINATION_BIT : SOURCE_C_BIT);
+  if (decoder->form == FORM_CONSTANT_ADD) {
+    const Shader_Operand constant = b;
+    b = c;
+    c = constant;
+  }
+  if (is_long) {
+    modify_float(&a, false, has(decoder, 56));
+    modify_float(&c, false, has(decoder, 57));
+  } else {
+    modify_float(&b, false, has(decoder, 48));
+    modify_float(&c, false, has(decoder, 49));
+  }
+  Shader_Operation *operation = append(decoder, SHADER_OP_FLOAT_FUSED);
+  operation->saturate = has(decoder, is_long ? 55 : 50);
+  operation->sources[0] = a;
+  operation->sources[1] = b;
+  operation->sources[2] = c;
+  return true;
+}
+
+static bool decode_float_function(Decoder *decoder) {
+  enum { FUNCTION_RECIPROCAL = 4, FUNCTION_INVERSE_ROOT = 5 };
+  const uint32_t function = field(decoder->word, 20, 4);
+  if (function != FUNCTION_RECIPROCAL && function != FUNCTION_INVERSE_ROOT) return false;
+  Shader_Operand a = register_operand(decoder, SOURCE_A_BIT);
+  modify_float(&a, has(decoder, 46), has(decoder, 48));
+  Shader_Operation *operation =
+      append(decoder, function == FUNCTION_RECIPROCAL ? SHADER_OP_FLOAT_RECIPROCAL
+                                                      : SHADER_OP_FLOAT_INVERSE_ROOT);
+  operation->saturate = has(decoder, 50);
+  operation->sources[0] = a;
+  return true;
+}
+
+/* An integer sum, with the first operand shifted or not. */
+static bool integer_sum(Decoder *decoder, bool negate_a, bool negate_b, uint32_t shift) {
+  Shader_Operand a = register_operand(decoder, SOURCE_A_BIT), b;
+  if (negate_a && negate_b) return false; /* means a + b + 1 */
+  if (!flexible_operand(decoder, &b)) return false;
+  modify_integer(&a, negate_a);
+  modify_integer(&b, negate_b);
+  Shader_Operation *operation =
+      append(decoder, shift != 0 ? SHADER_OP_INTEGER_SHIFT_ADD : SHADER_OP_INTEGER_ADD);
+  operation->shift = (uint8_t)shift;
+  operation->sources[0] = a;
+  operation->sources[1] = b;
+  return true;
+}
+
+static bool decode_integer_add(Decoder *decoder) {
+  if (decoder->form == FORM_LONG) return integer_sum(decoder, has(decoder, 56), false, 0);
+  return integer_sum(decoder, has(decoder, 49), has(decoder, 48), 0);
+}
+
+static bool decode_integer_shift_add(Decoder *decoder) {
+  if (decoder->form == FORM_LONG) {
+    return integer_sum(decoder, false, false, field(decoder->word, 53, 5));
+  }
+  return integer_sum(decoder, has(decoder, 49), has(decoder, 48), field(decoder->word, 39, 5));
+}
+
+static bool shift_by(Decoder *decoder, Shader_Op op) {
+  Shader_Operand amount;
+  if (!flexible_operand(decoder, &amount)) return false;
+  Shader_Operation *operation = append(decoder, op);
+  operation->wrap = has(decoder, 39);
+  operation->sources[0] = register_operand(decoder, SOURCE_A_BIT);
+  operation->sources[1] = amount;
+  return true;
+}
+
+static bool decode_shift_left(Decoder *decoder) { return shift_by(decoder, SHADER_OP_SHIFT_LEFT); }
+
+static bool decode_shift_right(Decoder *decoder) {
+  return shift_by(decoder,
+                  has(decoder, 48) ? SHADER_OP_SHIFT_RIGHT_SIGNED : SHADER_OP_SHIFT_RIGHT);
+}
+
+/* Whether registers from `first` on exist. Register 255 stands for itself
+ * alone: nothing is written, or zeros are read. */
+static bool registers_exist(uint32_t first, uint32_t count) {
+  return first == SHADER_REGISTER_ZERO || first + count <= SHADER_REGISTER_ZERO;
+}
+
+static bool decode_load_constant(Decoder *decoder) {
+  enum { SIZE_32 = 4, SIZE_64 = 5 };
+  const uint32_t size = field(decoder->word, 48, 3);
+  const uint32_t buffer = field(decoder->word, 36, 5);
+  const Shader_Operand base = register_operand(decoder, SOURCE_A_BIT);
+  uint32_t offset = field(decoder->word, 20, 16);
+  if (size != SIZE_32 && size != SIZE_64) return false;
+  const uint32_t count = size == SIZE_64 ? 2 : 1;
+  if (!registers_exist(field(decoder->word, DESTINATION_BIT, REGISTER_BITS), count)) return false;
+  const bool fixed = base.value == SHADER_REGISTER_ZERO;
+  const uint32_t end = offset + count * (uint32_t)sizeof(uint32_t);
+  if (!use_constants(decoder->program, buffer, fixed ? end : SHADER_CONSTANT_BUFFER_MAX_BYTES)) {
+    return false;
+  }
+  /* Next to a register the offset is signed. */
+  if (!fixed && offset > INT16_MAX) offset |= UINT32_MAX << 16;
+  Shader_Operation *operation = append(decoder, SHADER_OP_LOAD_CONSTANT);
+  operation->buffer = (uint8_t)buffer;
+  operation->offset = offset;
+  operation->count = (uint8_t)count;
+  operation->sources[0] = base;
+  return true;
+}
+
+/* An attribute access of `count` words that no register takes part in. */
+static bool attribute_range(const Decoder *decoder, uint32_t *offset, uint32_t *count) {
+  *offset = field(decoder->word, 20, 10);
+  *count = field(decoder->word, 47, 2) + 1;
+  return field(decoder->word, SOURCE_A_BIT, REGISTER_BITS) == SHADER_REGISTER_ZERO &&
+         field(decoder->word, SOURCE_C_BIT, REGISTER_BITS) == SHADER_REGISTER_ZERO &&
+         *offset % sizeof(uint32_t) == 0 &&
+         registers_exist(field(decoder->word, DESTINATION_BIT, REGISTER_BITS), *count);
+}
+
+static bool is_generic(uint32_t address) {
+  return address >= SHADER_ATTRIBUTE_GENERIC && address < ATTRIBUTE_GENERIC_END;
+}
+
+static void mark_component(uint8_t *masks, uint32_t address) {
+  const uint32_t component = (address - SHADER_ATTRIBUTE_GENERIC) / (uint32_t)sizeof(uint32_t);
+  masks[component / COMPONENTS] |= (uint8_t)(1u << component % COMPONENTS);
+}
+
+static bool decode_load_attribute(Decoder *decoder) {
+  Shader_Program *program = decoder->program;
+  uint32_t offset, count;
+  if (program->stage != SHADER_STAGE_VERTEX || !attribute_range(decoder, &offset, &count)) {
+    return false;
+  }
+  for (uint32_t i = 0; i < count; i++) {
+    const uint32_t address = offset + i * (uint32_t)sizeof(uint32_t);
+    if (is_generic(address)) {
+      mark_component(program->generic_inputs, address);
+    } else if (address == SHADER_ATTRIBUTE_VERTEX_INDEX) {
+      program->reads_vertex_index = true;
+    } else if (address == SHADER_ATTRIBUTE_INSTANCE_INDEX) {
+      program->reads_instance_index = true;
+    } else {
+      return false;
+    }
+  }
+  Shader_Operation *operation = append(decoder, SHADER_OP_LOAD_ATTRIBUTE);
+  operation->offset = offset;
+  operation->count = (uint8_t)count;
+  return true;
+}
+
+static bool decode_store_attribute(Decoder *decoder) {
+  Shader_Program *program = decoder->program;
+  uint32_t offset, count;
+  if (program->stage != SHADER_STAGE_VERTEX || !attribute_range(decoder, &offset, &count)) {
+    return false;
+  }
+  for (uint32_t i = 0; i < count; i++) {
+    const uint32_t address = offset + i * (uint32_t)sizeof(uint32_t);
+    if (is_generic(address)) {
+      mark_component(program->generic_outputs, address);
+    } else if (address < SHADER_ATTRIBUTE_POSITION || address >= SHADER_ATTRIBUTE_GENERIC) {
+      return false;
+    }
+  }
+  Shader_Operation *operation = append(decoder, SHADER_OP_STORE_ATTRIBUTE);
+  operation->offset = offset;
+  operation->count = (uint8_t)count;
+  return true;
+}
+
+static bool decode_interpolate(Decoder *decoder) {
+  enum { MODE_PASS = 0, MODE_MULTIPLY = 1, MODE_CONSTANT = 2 };
+  enum { SAMPLE_OFFSET = 2 };
+  Shader_Program *program = decoder->program;
+  const uint32_t address = field(decoder->word, 28, 10);
+  const uint32_t mode = field(decoder->word, 54, 2);
+  if (program->stage != SHADER_STAGE_FRAGMENT || address % sizeof(uint32_t) != 0) return false;
+  if (mode > MODE_CONSTANT || field(decoder->word, 52, 2) >= SAMPLE_OFFSET) return false;
+  if (field(decoder->word, 47, 4) != PREDICATE_ALWAYS) return false;
+  if (is_generic(address)) {
+    const uint32_t component = (address - SHADER_ATTRIBUTE_GENERIC) / (uint32_t)sizeof(uint32_t);
+    const uint32_t vector = component / COMPONENTS;
+    /* `interpolation` has the header's numbers for the whole vector, or
+     * NONE if its components differ. */
+    const uint8_t interpolation = program->interpolation[vector];
+    if (interpolation == SHADER_INTERPOLATION_NONE) return false;
+    if ((interpolation == SHADER_INTERPOLATION_FLAT) != (mode == MODE_CONSTANT)) return false;
+    program->generic_inputs[vector] |= (uint8_t)(1u << component % COMPONENTS);
+  } else if (address >= SHADER_ATTRIBUTE_POSITION && address < SHADER_ATTRIBUTE_GENERIC &&
+             mode != MODE_CONSTANT) {
+    program->reads_position = true;
+  } else {
+    return false;
+  }
+  Shader_Operation *operation = append(decoder, SHADER_OP_INTERPOLATE);
+  operation->offset = address;
+  operation->saturate = has(decoder, 51);
+  if (mode == MODE_MULTIPLY) operation->sources[0] = register_operand(decoder, SOURCE_B_BIT);
+  return true;
+}
+
+static bool decode_nothing(Decoder *decoder) {
+  (void)decoder;
+  return true;
+}
+
+static bool decode_exit(Decoder *decoder) {
+  if (field(decoder->word, 0, 5) != CONDITION_ALWAYS) return false;
+  append(decoder, SHADER_OP_EXIT)->destination = SHADER_REGISTER_ZERO;
+  decoder->ended = true;
+  return true;
+}
+
+typedef struct Instruction {
+  uint64_t match, mask;
+  uint64_t refused; /* not supported if any of these bits is set */
+  Form form;
+  bool (*decode)(Decoder *decoder);
+} Instruction;
+
+/* Bits that rule a form out: writing or reading condition codes, rounding
+ * other than to nearest, 0 * x = 0 for any x, a scaled product. */
+#define ADD_REFUSED (BIT(39) | BIT(40) | BIT(47))
+#define MULTIPLY_REFUSED (ADD_REFUSED | BIT(41) | BIT(42) | BIT(43) | BIT(45))
+#define FUSED_REFUSED (BIT(47) | BIT(51) | BIT(52) | BIT(54))
+#define INTEGER_ADD_REFUSED (BIT(43) | BIT(47) | BIT(50))
+#define SHIFT_LEFT_REFUSED (BIT(43) | BIT(47))
+#define SHIFT_RIGHT_REFUSED (BIT(40) | BIT(44) | BIT(47))
+#define ATTRIBUTE_REFUSED (BIT(31) | BIT(32)) /* per patch; an output read back */
+
+#define THREE_FORMS(opcode, refused, immediate, decode)                             \
+  {0x5C00000000000000u | (opcode), 0xFFF8000000000000u, refused, FORM_REGISTER, decode}, \
+  {0x4C00000000000000u | (opcode), 0xFFF8000000000000u, refused, FORM_CONSTANT, decode}, \
+  {0x3800000000000000u | (opcode), 0xFEF8000000000000u, refused, immediate, decode}
+
+static const Instruction INSTRUCTIONS[] = {
+    THREE_FORMS(0x0098000000000000u, 0, FORM_SHORT, decode_move),
+    THREE_FORMS(0x0058000000000000u, ADD_REFUSED, FORM_SHORT_FLOAT, decode_float_add),
+    THREE_FORMS(0x0068000000000000u, MULTIPLY_REFUSED, FORM_SHORT_FLOAT, decode_float_multiply),
+    THREE_FORMS(0x0010000000000000u, INTEGER_ADD_REFUSED, FORM_SHORT, decode_integer_add),
+    THREE_FORMS(0x0018000000000000u, BIT(47), FORM_SHORT, decode_integer_shift_add),
+    THREE_FORMS(0x0048000000000000u, SHIFT_LEFT_REFUSED, FORM_SHORT, decode_shift_left),
+    THREE_FORMS(0x0028000000000000u, SHIFT_RIGHT_REFUSED, FORM_SHORT, decode_shift_right),
+    {0x5980000000000000u, 0xFF80000000000000u, FUSED_REFUSED, FORM_REGISTER, decode_float_fused},
+    {0x4980000000000000u, 0xFF80000000000000u, FUSED_REFUSED, FORM_CONSTANT, decode_float_fused},
+    {0x5180000000000000u, 0xFF80000000000000u, FUSED_REFUSED, FORM_CONSTANT_ADD, decode_float_fused},
+    {0x3280000000000000u, 0xFE80000000000000u, FUSED_REFUSED, FORM_SHORT_FLOAT, decode_float_fused},
+    {0x0C00000000000000u, 0xFC00000000000000u, BIT(52) | BIT(54), FORM_LONG, decode_float_fused},
+    {0x0800000000000000u, 0xFC00000000000000u, BIT(52), FORM_LONG, decode_float_add},
+    {0x1E00000000000000u, 0xFF00000000000000u, BIT(52) | BIT(54), FORM_LONG, decode_float_multiply},
+    {0x1C00000000000000u, 0xFE80000000000000u, BIT(52) | BIT(53) | BIT(54), FORM_LONG, decode_integer_add},
+    {0x1400000000000000u, 0xFC00000000000000u, BIT(52), FORM_LONG, decode_integer_shift_add},
+    {0x0100000000000000u, 0xFFF0000000000000u, 0, FORM_LONG, decode_move},
+    {0x5080000000000000u, 0xFFF8000000000000u, 0, FORM_REGISTER, decode_float_function},
+    /* Bits 44 and 45: other ways to put the address together. */
+    {0xEF90000000000000u, 0xFFF8000000000000u, BIT(44) | BIT(45), FORM_REGISTER, decode_load_constant},
+    {0xEFD8000000000000u, 0xFFF8000000000000u, ATTRIBUTE_REFUSED, FORM_REGISTER, decode_load_attribute},
+    {0xEFF0000000000000u, 0xFFF8000000000000u, BIT(31), FORM_REGISTER, decode_store_attribute},
+    {0xE00000000000FF00u, 0xFF0000400000FF00u, 0, FORM_REGISTER, decode_interpolate},
+    /* No operation, and waiting for earlier results. */
+    {0x50B0000000000000u, 0xFFF8000000000000u, 0, FORM_REGISTER, decode_nothing},
+    {0xF0F0000000000000u, 0xFFF8000000000000u, 0, FORM_REGISTER, decode_nothing},
+    {0xE300000000000000u, 0xFFF0000000000000u, 0, FORM_REGISTER, decode_exit},
+};
+#define INSTRUCTION_COUNT (sizeof(INSTRUCTIONS) / sizeof(INSTRUCTIONS[0]))
+
+static bool decode_instruction(Decoder *decoder) {
+  const uint32_t predicate = field(decoder->word, PREDICATE_BIT, PREDICATE_BITS);
+  for (uint32_t i = 0; i < INSTRUCTION_COUNT; i++) {
+    const Instruction *instruction = &INSTRUCTIONS[i];
+    if ((decoder->word & instruction->mask) != instruction->match) continue;
+    if (predicate == PREDICATE_NEVER) return true;
+    if (predicate != PREDICATE_ALWAYS || (decoder->word & instruction->refused) != 0) return false;
+    decoder->form = instruction->form;
+    return instruction->decode(decoder);
+  }
+  return false;
+}
+
+/* What the header says: false if it is not one of `stage`. */
+static bool read_header(Shader_Stage stage, const uint8_t *header) {
+  const bool vertex = stage == SHADER_STAGE_VERTEX;
+  return header_field(header, HEADER_TYPE_BIT, HEADER_TYPE_BITS) ==
+             (vertex ? HEADER_TYPE_VERTEX : HEADER_TYPE_PIXEL) &&
+         header_field(header, HEADER_VERSION_BIT, HEADER_VERSION_BITS) == HEADER_VERSION &&
+         header_field(header, HEADER_STAGE_BIT, HEADER_STAGE_BITS) ==
+             (vertex ? HEADER_STAGE_VERTEX : HEADER_STAGE_PIXEL);
+}
+
+static bool read_pixel_header(const uint8_t *header, Shader_Program *program) {
+  _Static_assert(SHADER_INTERPOLATION_FLAT == 1 && SHADER_INTERPOLATION_PERSPECTIVE == 2 &&
+                     SHADER_INTERPOLATION_LINEAR == 3,
+                 "the header's numbers");
+  for (uint32_t vector = 0; vector < SHADER_GENERIC_COUNT; vector++) {
+    uint8_t common = SHADER_INTERPOLATION_NONE;
+    bool mixed = false;
+    for (uint32_t i = 0; i < COMPONENTS; i++) {
+      const uint8_t mode = (uint8_t)header_field(
+          header,
+          HEADER_PIXEL_INPUTS_BIT + (vector * COMPONENTS + i) * HEADER_PIXEL_INPUT_BITS,
+          HEADER_PIXEL_INPUT_BITS);
+      if (mode == SHADER_INTERPOLATION_NONE) continue;
+      if (common != SHADER_INTERPOLATION_NONE && mode != common) mixed = true;
+      common = mode;
+    }
+    program->interpolation[vector] = mixed ? SHADER_INTERPOLATION_NONE : common;
+  }
+  program->color_outputs =
+      (uint8_t)header_field(header, HEADER_PIXEL_COLORS_BIT, HEADER_PIXEL_COLORS_BITS);
+  /* Colors are in registers 0 to 3. Which ones if some are missing is not
+   * documented, and depth and sample mask would come behind them. */
+  return (program->color_outputs == 0 || program->color_outputs == ALL_COMPONENTS) &&
+         header_field(header, HEADER_PIXEL_MASK_AND_DEPTH_BIT, HEADER_PIXEL_MASK_AND_DEPTH_BITS) ==
+             0;
+}
+
+/* `interpolation` is for the inputs that are read. */
+static void forget_unread_inputs(Shader_Program *program) {
+  for (uint32_t i = 0; i < SHADER_GENERIC_COUNT; i++) {
+    if (program->generic_inputs[i] == 0) program->interpolation[i] = SHADER_INTERPOLATION_NONE;
+  }
+}
+
+Error shader_decompile(Shader_Stage stage, const uint8_t *bytes, uint32_t size,
+                       Shader_Program *out) {
+  if (bytes == NULL || out == NULL || stage >= SHADER_STAGE_COUNT) {
+    return ERR(RESULT_INVALID_ARGUMENT, "no shader program");
+  }
+  memset(out, 0, sizeof(*out));
+  out->stage = (uint32_t)stage;
+  if (size < SHADER_HEADER_BYTES || !read_header(stage, bytes)) {
+    return ERR(RESULT_INVALID_ARGUMENT, "not a shader program header");
+  }
+  if (size > SHADER_MAX_BYTES) size = SHADER_MAX_BYTES;
+  if (stage == SHADER_STAGE_FRAGMENT && !read_pixel_header(bytes, out)) {
+    return ERR(RESULT_NOT_IMPLEMENTED, "fragment outputs other than one whole color");
+  }
+
+  Decoder decoder = {.program = out};
+  uint32_t offset = SHADER_HEADER_BYTES;
+  for (uint32_t index = 0; !decoder.ended; index++, offset += WORD_BYTES) {
+    if (size - offset < WORD_BYTES) {
+      return ERR(RESULT_INVALID_ARGUMENT, "the shader program does not end");
+    }
+    if (index % GROUP_WORDS == 0) continue;
+    if (out->operation_count == SHADER_MAX_OPERATIONS) {
+      return ERR(RESULT_OUT_OF_MEMORY, "the shader program is too long");
+    }
+    decoder.word = load_word(bytes + offset);
+    if (!decode_instruction(&decoder)) {
+      out->failed_offset = offset;
+      out->failed_word = decoder.word;
+      return ERR(RESULT_NOT_IMPLEMENTED, "a shader instruction that is not supported");
+    }
+  }
+  out->bytes = offset;
+  forget_unread_inputs(out);
+  return OK;
+}

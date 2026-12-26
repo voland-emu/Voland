@@ -35,7 +35,8 @@ target_link_libraries(command_stream_test PRIVATE switch_core Threads::Threads)
 add_test(NAME command_stream_test COMMAND command_stream_test)
 
 # The GPU command decoder, its pieces, and the executor (§13).
-foreach(gpu_test gmmu_test push_buffer_test macro_test decoder_test executor_test)
+foreach(gpu_test gmmu_test push_buffer_test macro_test decoder_test executor_test
+        shader_test)
   add_executable(${gpu_test} ${gpu_test}.c)
   target_link_libraries(${gpu_test} PRIVATE switch_core)
   add_test(NAME ${gpu_test} COMMAND ${gpu_test})
@@ -98,6 +99,10 @@ if(GPU_BACKEND STREQUAL "webgpu")
   target_link_libraries(offscreen_test PRIVATE voland_cli)
   add_test(NAME offscreen_test COMMAND offscreen_test)
   set_tests_properties(offscreen_test PROPERTIES SKIP_RETURN_CODE 77)
+  add_executable(shader_wgsl_test shader_wgsl_test.c)
+  target_link_libraries(shader_wgsl_test PRIVATE switch_renderer)
+  add_test(NAME shader_wgsl_test COMMAND shader_wgsl_test)
+  set_tests_properties(shader_wgsl_test PROPERTIES SKIP_RETURN_CODE 77)
   # The program itself, against the golden hash; 8 is CLI_EXIT_NO_GPU.
   add_test(NAME voland_cli_webgpu COMMAND voland-cli test-frame --renderer webgpu
     --expect-hash 6056b7c29f70ea8661a50700a574faf45bb42d60bb44afe0ec64c90ba681b1e3)

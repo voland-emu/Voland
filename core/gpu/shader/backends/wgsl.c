@@ -1,0 +1,426 @@
+#include "gpu/shader/backends/wgsl.h"
+
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+
+#define REGISTER_COUNT 256u
+#define COMPONENTS 4u
+#define VECTOR_BYTES 16u
+#define FLOAT_EXPONENT 0x7F800000u
+#define SHIFT_LIMIT 32u
+/* The longest operand: "-abs(bitcast<f32>(c17[4095].w))", with room. */
+#define OPERAND_BYTES 64u
+
+static const char COMPONENT_NAMES[COMPONENTS + 1] = "xyzw";
+
+typedef struct Writer {
+  const Shader_Program *program;
+  const Wgsl_Interface *shape;
+  char *out;
+  uint32_t capacity, bytes;
+  bool full, invalid;
+} Writer;
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((format(printf, 2, 3)))
+#endif
+static void put(Writer *writer, const char *format, ...) {
+  if (writer->full) return;
+  const uint32_t room = writer->capacity - writer->bytes;
+  va_list arguments;
+  va_start(arguments, format);
+  const int length = vsnprintf(writer->out + writer->bytes, room, format, arguments);
+  va_end(arguments);
+  if (length < 0 || (uint32_t)length >= room) {
+    writer->full = true;
+    return;
+  }
+  writer->bytes += (uint32_t)length;
+}
+
+typedef struct Operand_Text {
+  char text[OPERAND_BYTES];
+} Operand_Text;
+
+/* A word of a constant buffer at a fixed offset; 0 past what is bound. */
+static Operand_Text constant_text(const Writer *writer, uint32_t buffer, uint32_t offset) {
+  Operand_Text result;
+  if (offset >= writer->shape->constant_bytes[buffer]) {
+    snprintf(result.text, sizeof(result.text), "rz");
+  } else {
+    snprintf(result.text, sizeof(result.text), "c%u[%u].%c", buffer, offset / VECTOR_BYTES,
+             COMPONENT_NAMES[offset / sizeof(uint32_t) % COMPONENTS]);
+  }
+  return result;
+}
+
+/* An operand's bits. "rz" is a variable that holds 0, not a literal: WGSL
+ * refuses constant expressions that overflow or divide by zero. */
+static Operand_Text bits_text(const Writer *writer, const Shader_Operand *operand) {
+  Operand_Text result;
+  switch ((Shader_Operand_Kind)operand->kind) {
+    case SHADER_OPERAND_REGISTER:
+      if (operand->value == SHADER_REGISTER_ZERO) break;
+      snprintf(result.text, sizeof(result.text), "r%u", operand->value);
+      return result;
+    case SHADER_OPERAND_IMMEDIATE:
+      snprintf(result.text, sizeof(result.text), "0x%xu", operand->value);
+      return result;
+    case SHADER_OPERAND_CONSTANT:
+      return constant_text(writer, operand->buffer, operand->value);
+    case SHADER_OPERAND_NONE:
+      break;
+  }
+  snprintf(result.text, sizeof(result.text), "rz");
+  return result;
+}
+
+static Operand_Text float_text(const Writer *writer, const Shader_Operand *operand) {
+  const Operand_Text bits = bits_text(writer, operand);
+  /* A literal infinity or NaN is an error too. */
+  const bool special = operand->kind == SHADER_OPERAND_IMMEDIATE &&
+                       (operand->value & FLOAT_EXPONENT) == FLOAT_EXPONENT;
+  Operand_Text result;
+  snprintf(result.text, sizeof(result.text), "%s%sbitcast<f32>(%s%.40s)%s",
+           operand->negate ? "-" : "", operand->absolute ? "abs(" : "", special ? "rz | " : "",
+           bits.text, operand->absolute ? ")" : "");
+  return result;
+}
+
+static Operand_Text integer_text(const Writer *writer, const Shader_Operand *operand) {
+  const Operand_Text bits = bits_text(writer, operand);
+  if (!operand->negate) return bits;
+  Operand_Text result;
+  snprintf(result.text, sizeof(result.text), "(0u - %.40s)", bits.text);
+  return result;
+}
+
+static void put_float_result(Writer *writer, const Shader_Operation *operation, const char *format,
+                             const char *a, const char *b, const char *c) {
+  put(writer, "  r%u = bitcast<u32>(%s", operation->destination,
+      operation->saturate ? "saturate(" : "");
+  for (const char *at = format; *at != '\0'; at++) {
+    if (*at == 'A') {
+      put(writer, "%s", a);
+    } else if (*at == 'B') {
+      put(writer, "%s", b);
+    } else if (*at == 'C') {
+      put(writer, "%s", c);
+    } else {
+      put(writer, "%c", *at);
+    }
+  }
+  put(writer, "%s);\n", operation->saturate ? ")" : "");
+}
+
+static void put_float_operation(Writer *writer, const Shader_Operation *operation,
+                                const char *format) {
+  const Operand_Text a = float_text(writer, &operation->sources[0]);
+  const Operand_Text b = float_text(writer, &operation->sources[1]);
+  const Operand_Text c = float_text(writer, &operation->sources[2]);
+  put_float_result(writer, operation, format, a.text, b.text, c.text);
+}
+
+static void put_shift(Writer *writer, const Shader_Operation *operation) {
+  const Shader_Operand *amount = &operation->sources[1];
+  const Operand_Text a = bits_text(writer, &operation->sources[0]);
+  const Operand_Text b = bits_text(writer, amount);
+  const bool is_signed = operation->op == SHADER_OP_SHIFT_RIGHT_SIGNED;
+  const char *arrow = operation->op == SHADER_OP_SHIFT_LEFT ? "<<" : ">>";
+  put(writer, "  r%u = ", operation->destination);
+  if (is_signed) {
+    put(writer, operation->wrap ? "bitcast<u32>(bitcast<i32>(%s) >> (%s & 31u));\n"
+                                : "bitcast<u32>(bitcast<i32>(%s) >> min(%s, 31u));\n",
+        a.text, b.text);
+  } else if (operation->wrap) {
+    put(writer, "%s %s (%s & 31u);\n", a.text, arrow, b.text);
+  } else if (amount->kind == SHADER_OPERAND_IMMEDIATE) {
+    if (amount->value >= SHIFT_LIMIT) {
+      put(writer, "0u;\n");
+    } else {
+      put(writer, "%s %s %s;\n", a.text, arrow, b.text);
+    }
+  } else {
+    put(writer, "select(%s %s (%s & 31u), 0u, %s > 31u);\n", a.text, arrow, b.text, b.text);
+  }
+}
+
+static void put_load_constant(Writer *writer, const Shader_Operation *operation) {
+  const uint32_t base = operation->sources[0].value;
+  const uint32_t buffer = operation->buffer;
+  if (base == SHADER_REGISTER_ZERO) {
+    for (uint32_t i = 0; i < operation->count; i++) {
+      const Operand_Text word =
+          constant_text(writer, buffer, operation->offset + i * (uint32_t)sizeof(uint32_t));
+      put(writer, "  r%u = %s;\n", operation->destination + i, word.text);
+    }
+    return;
+  }
+  if (writer->shape->constant_bytes[buffer] == 0) {
+    for (uint32_t i = 0; i < operation->count; i++) {
+      put(writer, "  r%u = 0u;\n", operation->destination + i);
+    }
+    return;
+  }
+  /* The address may be in a register that the first word overwrites. */
+  put(writer, "  at = r%u + 0x%xu;\n", base, operation->offset);
+  for (uint32_t i = 0; i < operation->count; i++) {
+    put(writer, "  r%u = read_c%u(at + %uu);\n", operation->destination + i, buffer,
+        i * (uint32_t)sizeof(uint32_t));
+  }
+}
+
+static void put_load_attribute(Writer *writer, const Shader_Operation *operation) {
+  for (uint32_t i = 0; i < operation->count; i++) {
+    const uint32_t address = operation->offset + i * (uint32_t)sizeof(uint32_t);
+    put(writer, "  r%u = ", operation->destination + i);
+    if (address == SHADER_ATTRIBUTE_VERTEX_INDEX) {
+      put(writer, "in.vertex_index;\n");
+      continue;
+    }
+    if (address == SHADER_ATTRIBUTE_INSTANCE_INDEX) {
+      put(writer, "in.instance_index;\n");
+      continue;
+    }
+    const uint32_t vector = (address - SHADER_ATTRIBUTE_GENERIC) / VECTOR_BYTES;
+    const uint32_t component = address / (uint32_t)sizeof(uint32_t) % COMPONENTS;
+    if ((writer->shape->inputs >> vector & 1u) == 0) {
+      put(writer, component == COMPONENTS - 1 ? "0x3f800000u;\n" : "0u;\n");
+    } else {
+      put(writer, "bitcast<u32>(in.a%u.%c);\n", vector, COMPONENT_NAMES[component]);
+    }
+  }
+}
+
+static void put_store_attribute(Writer *writer, const Shader_Operation *operation) {
+  for (uint32_t i = 0; i < operation->count; i++) {
+    const uint32_t address = operation->offset + i * (uint32_t)sizeof(uint32_t);
+    const char component = COMPONENT_NAMES[address / sizeof(uint32_t) % COMPONENTS];
+    /* All registers from 255 on are 255: they read as 0. */
+    const Shader_Operand source = {
+        .kind = SHADER_OPERAND_REGISTER,
+        .value = operation->destination == SHADER_REGISTER_ZERO ? SHADER_REGISTER_ZERO
+                                                                : operation->destination + i};
+    const Operand_Text value = bits_text(writer, &source);
+    if (address < SHADER_ATTRIBUTE_GENERIC) {
+      put(writer, "  position.%c = %s;\n", component, value.text);
+      continue;
+    }
+    const uint32_t vector = (address - SHADER_ATTRIBUTE_GENERIC) / VECTOR_BYTES;
+    if (writer->shape->varyings[vector] == SHADER_INTERPOLATION_NONE) continue; /* unread */
+    put(writer, "  o%u.%c = %s;\n", vector, component, value.text);
+  }
+}
+
+static void put_interpolate(Writer *writer, const Shader_Operation *operation) {
+  const uint32_t address = operation->offset;
+  const char component = COMPONENT_NAMES[address / sizeof(uint32_t) % COMPONENTS];
+  const Operand_Text factor = float_text(writer, &operation->sources[0]);
+  const bool multiplied = operation->sources[0].kind != SHADER_OPERAND_NONE;
+  char input[OPERAND_BYTES];
+  if (address < SHADER_ATTRIBUTE_GENERIC) {
+    /* WGSL's position has 1 / w in w, as the hardware does. */
+    snprintf(input, sizeof(input), "in.position.%c", component);
+  } else {
+    const uint32_t vector = (address - SHADER_ATTRIBUTE_GENERIC) / VECTOR_BYTES;
+    const uint8_t interpolation = writer->shape->varyings[vector];
+    if (interpolation == SHADER_INTERPOLATION_NONE) writer->invalid = true;
+    if (interpolation == SHADER_INTERPOLATION_FLAT) {
+      snprintf(input, sizeof(input), "bitcast<f32>(in.v%u.%c)", vector, component);
+      if (!operation->saturate) { /* any 32 bits, not only a float */
+        put(writer, "  r%u = in.v%u.%c;\n", operation->destination, vector, component);
+        return;
+      }
+    } else {
+      /* The hardware gives v / w, and programs multiply by w themselves. */
+      snprintf(input, sizeof(input), "in.v%u.%c%s", vector, component,
+               interpolation == SHADER_INTERPOLATION_PERSPECTIVE ? " * in.position.w" : "");
+    }
+  }
+  put_float_result(writer, operation, multiplied ? "A * B" : "A", input, factor.text, "");
+}
+
+static void put_operation(Writer *writer, const Shader_Operation *operation) {
+  /* Without an effect, but for a store, which reads its "destination". */
+  if (operation->destination == SHADER_REGISTER_ZERO && operation->op != SHADER_OP_STORE_ATTRIBUTE) {
+    return;
+  }
+  const Operand_Text a = integer_text(writer, &operation->sources[0]);
+  const Operand_Text b = integer_text(writer, &operation->sources[1]);
+  switch ((Shader_Op)operation->op) {
+    case SHADER_OP_MOVE:
+      put(writer, "  r%u = %s;\n", operation->destination, a.text);
+      break;
+    case SHADER_OP_FLOAT_ADD: put_float_operation(writer, operation, "A + B"); break;
+    case SHADER_OP_FLOAT_MULTIPLY: put_float_operation(writer, operation, "A * B"); break;
+    case SHADER_OP_FLOAT_FUSED: put_float_operation(writer, operation, "fma(A, B, C)"); break;
+    case SHADER_OP_FLOAT_RECIPROCAL: put_float_operation(writer, operation, "1.0 / A"); break;
+    case SHADER_OP_FLOAT_INVERSE_ROOT:
+      put_float_operation(writer, operation, "inverseSqrt(A)");
+      break;
+    case SHADER_OP_INTEGER_ADD:
+      put(writer, "  r%u = %s + %s;\n", operation->destination, a.text, b.text);
+      break;
+    case SHADER_OP_INTEGER_SHIFT_ADD:
+      put(writer, "  r%u = (%s << %uu) + %s;\n", operation->destination, a.text, operation->shift,
+          b.text);
+      break;
+    case SHADER_OP_SHIFT_LEFT:
+    case SHADER_OP_SHIFT_RIGHT:
+    case SHADER_OP_SHIFT_RIGHT_SIGNED: put_shift(writer, operation); break;
+    case SHADER_OP_LOAD_CONSTANT: put_load_constant(writer, operation); break;
+    case SHADER_OP_LOAD_ATTRIBUTE: put_load_attribute(writer, operation); break;
+    case SHADER_OP_STORE_ATTRIBUTE: put_store_attribute(writer, operation); break;
+    case SHADER_OP_INTERPOLATE: put_interpolate(writer, operation); break;
+    case SHADER_OP_EXIT: break;
+  }
+}
+
+static void put_registers(Writer *writer) {
+  const Shader_Program *program = writer->program;
+  bool used[REGISTER_COUNT] = {false};
+  for (uint32_t i = 0; i < program->operation_count; i++) {
+    const Shader_Operation *operation = &program->operations[i];
+    for (uint32_t k = 0; k < operation->count && operation->destination + k < REGISTER_COUNT; k++) {
+      used[operation->destination + k] = true;
+    }
+    for (uint32_t k = 0; k < sizeof(operation->sources) / sizeof(operation->sources[0]); k++) {
+      const Shader_Operand *source = &operation->sources[k];
+      if (source->kind == SHADER_OPERAND_REGISTER) used[source->value % REGISTER_COUNT] = true;
+    }
+  }
+  for (uint32_t i = 0; i < COMPONENTS && program->color_outputs != 0; i++) used[i] = true;
+  put(writer, "  var rz = 0u;\n  var at = 0u;\n");
+  for (uint32_t i = 0; i < SHADER_REGISTER_ZERO; i++) {
+    if (used[i]) put(writer, "  var r%u = 0u;\n", i);
+  }
+}
+
+static void put_constant_buffers(Writer *writer) {
+  const Shader_Program *program = writer->program;
+  for (uint32_t i = 0; i < SHADER_CONSTANT_BUFFER_COUNT; i++) {
+    const uint32_t bytes = writer->shape->constant_bytes[i];
+    if ((program->constant_buffers >> i & 1u) == 0 || bytes == 0) continue;
+    put(writer, "@group(%u) @binding(%u) var<uniform> c%u: array<vec4<u32>, %u>;\n",
+        program->stage == SHADER_STAGE_VERTEX ? 1u : 2u, i, i, bytes / VECTOR_BYTES);
+    put(writer,
+        "fn read_c%u(at: u32) -> u32 {\n  if (at >= %uu) { return 0u; }\n"
+        "  return c%u[at >> 4u][(at >> 2u) & 3u];\n}\n",
+        i, bytes, i);
+  }
+}
+
+static void put_varyings(Writer *writer) {
+  put(writer, "struct Varyings {\n  @builtin(position) position: vec4<f32>,\n");
+  uint32_t location = 0;
+  for (uint32_t i = 0; i < SHADER_GENERIC_COUNT; i++) {
+    const uint8_t interpolation = writer->shape->varyings[i];
+    if (interpolation == SHADER_INTERPOLATION_NONE) continue;
+    put(writer, "  @location(%u) ", location++);
+    switch ((Shader_Interpolation)interpolation) {
+      case SHADER_INTERPOLATION_FLAT: put(writer, "@interpolate(flat) v%u: vec4<u32>,\n", i); break;
+      case SHADER_INTERPOLATION_LINEAR:
+        put(writer, "@interpolate(linear) v%u: vec4<f32>,\n", i);
+        break;
+      default: put(writer, "v%u: vec4<f32>,\n", i); break;
+    }
+  }
+  put(writer, "}\n");
+}
+
+static void put_vertex_inputs(Writer *writer) {
+  static const char *const TYPES[] = {
+      [WGSL_INPUT_FLOAT] = "f32", [WGSL_INPUT_SIGNED] = "i32", [WGSL_INPUT_UNSIGNED] = "u32"};
+  put(writer, "struct Inputs {\n  @builtin(vertex_index) vertex_index: u32,\n"
+              "  @builtin(instance_index) instance_index: u32,\n");
+  uint32_t location = 0;
+  for (uint32_t i = 0; i < SHADER_GENERIC_COUNT; i++) {
+    if ((writer->shape->inputs >> i & 1u) == 0) continue;
+    put(writer, "  @location(%u) a%u: vec4<%s>,\n", location++, i,
+        TYPES[writer->shape->input_types[i]]);
+  }
+  put(writer, "}\n");
+}
+
+static void put_body(Writer *writer) {
+  put_registers(writer);
+  for (uint32_t i = 0; i < writer->program->operation_count; i++) {
+    put_operation(writer, &writer->program->operations[i]);
+  }
+}
+
+static void put_vertex_program(Writer *writer) {
+  put(writer, "struct Environment { scale: vec4<f32>, offset: vec4<f32> }\n"
+              "@group(0) @binding(0) var<uniform> environment: Environment;\n");
+  put_vertex_inputs(writer);
+  put(writer, "@vertex fn vertex(in: Inputs) -> Varyings {\n"
+              "  var position = vec4<u32>(0u, 0u, 0u, 0x3f800000u);\n");
+  for (uint32_t i = 0; i < SHADER_GENERIC_COUNT; i++) {
+    if (writer->shape->varyings[i] != SHADER_INTERPOLATION_NONE) {
+      put(writer, "  var o%u = vec4<u32>(0u, 0u, 0u, 0x3f800000u);\n", i);
+    }
+  }
+  put_body(writer);
+  put(writer, "  let clip = bitcast<vec4<f32>>(position);\n  var out: Varyings;\n"
+              "  out.position = clip * environment.scale + clip.w * environment.offset;\n");
+  for (uint32_t i = 0; i < SHADER_GENERIC_COUNT; i++) {
+    const uint8_t interpolation = writer->shape->varyings[i];
+    if (interpolation == SHADER_INTERPOLATION_NONE) continue;
+    put(writer, interpolation == SHADER_INTERPOLATION_FLAT ? "  out.v%u = o%u;\n"
+                                                           : "  out.v%u = bitcast<vec4<f32>>(o%u);\n",
+        i, i);
+  }
+  put(writer, "  return out;\n}\n");
+}
+
+static void put_fragment_program(Writer *writer) {
+  const bool colored = writer->program->color_outputs != 0;
+  put(writer, "@fragment fn fragment(in: Varyings)%s {\n",
+      colored ? " -> @location(0) vec4<f32>" : "");
+  put_body(writer);
+  if (colored) put(writer, "  return bitcast<vec4<f32>>(vec4<u32>(r0, r1, r2, r3));\n");
+  put(writer, "}\n");
+}
+
+static bool shape_is_valid(const Wgsl_Interface *shape, bool *too_many) {
+  uint32_t inputs = 0, varyings = 0;
+  for (uint32_t i = 0; i < SHADER_GENERIC_COUNT; i++) {
+    if (shape->input_types[i] > WGSL_INPUT_UNSIGNED ||
+        shape->varyings[i] > SHADER_INTERPOLATION_LINEAR) {
+      return false;
+    }
+    inputs += shape->inputs >> i & 1u;
+    varyings += shape->varyings[i] != SHADER_INTERPOLATION_NONE;
+  }
+  for (uint32_t i = 0; i < SHADER_CONSTANT_BUFFER_COUNT; i++) {
+    if (shape->constant_bytes[i] % VECTOR_BYTES != 0 ||
+        shape->constant_bytes[i] > SHADER_CONSTANT_BUFFER_MAX_BYTES) {
+      return false;
+    }
+  }
+  *too_many = inputs > WGSL_MAX_LOCATIONS || varyings > WGSL_MAX_LOCATIONS;
+  return true;
+}
+
+Error wgsl_write(const Shader_Program *program, const Wgsl_Interface *shape, char *out,
+                 uint32_t capacity, uint32_t *out_bytes) {
+  bool too_many = false;
+  if (program == NULL || shape == NULL || out == NULL || out_bytes == NULL || capacity == 0 ||
+      !shape_is_valid(shape, &too_many)) {
+    return ERR(RESULT_INVALID_ARGUMENT, "no program or no interface to write a shader for");
+  }
+  if (too_many) return ERR(RESULT_NOT_IMPLEMENTED, "more shader locations than WebGPU promises");
+  Writer writer = {.program = program, .shape = shape, .out = out, .capacity = capacity};
+  put_constant_buffers(&writer);
+  put_varyings(&writer);
+  if (program->stage == SHADER_STAGE_VERTEX) {
+    put_vertex_program(&writer);
+  } else {
+    put_fragment_program(&writer);
+  }
+  if (writer.invalid) return ERR(RESULT_INVALID_ARGUMENT, "a varying that no one writes");
+  if (writer.full) return ERR(RESULT_OUT_OF_MEMORY, "the shader's text is too long");
+  *out_bytes = writer.bytes;
+  return OK;
+}

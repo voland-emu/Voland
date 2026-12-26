@@ -21,6 +21,8 @@ set(SWITCH_CORE_SOURCES
   gpu/macro.c
   gpu/memory/gmmu.c
   gpu/push_buffer.c
+  gpu/shader/decompiler.c
+  gpu/shader/backends/wgsl.c
   hle/hle.c
   hle/kernel/page_allocator.c
   hle/kernel/address_space.c
@@ -117,6 +119,8 @@ set(SWITCH_CORE_PUBLIC_HEADERS
   gpu/maxwell.h
   gpu/memory/gmmu.h
   gpu/push_buffer.h
+  gpu/shader/decompiler.h
+  gpu/shader/backends/wgsl.h
   hle/hle.h
   hle/kernel/page_allocator.h
   hle/kernel/address_space.h

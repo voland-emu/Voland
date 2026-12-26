@@ -277,7 +277,7 @@ voland/
       shader/
         decompiler.{h,c}     # Maxwell SASS/NVN microcode → IR
         backends/
-          wgsl.c                 # primary: web drainer + Dawn/wgpu-native (§13)
+          wgsl.{h,c}             # primary: web drainer + Dawn/wgpu-native (§13)
           spirv.c                # tier-2 native Vulkan only
       texture/
         decode.{h,c}  transcode.c   # ASTC → BC7/ETC2 via compute shader
@@ -1733,7 +1733,7 @@ Native backends mirror the audio-drainer pattern: shared C reconstruction, then 
 
 **Fallback policy:** unsupported codec → the syncpoint-signalling black-frame stub plus a per-title compatibility note. No FFmpeg-WASM software decoder — a multi-MB core dependency for a near-empty case (H.264/VP9/VP8 hardware decode is universal on Voland's targets).
 
-**Shader decompilation runs in the GPU Worker.** It owns the device and the pipeline cache; the CPU worker ships microcode by content hash (deduplicated — a hash it has already shipped is not re-sent).
+**Shader decompilation runs in the GPU Worker.** It owns the device and the pipeline cache. *Deviation (v3.73):* the CPU worker does not ship microcode by content hash, as this section first asked. The renderer reads it from guest memory, like everything else a draw needs, and knows by its bytes whether it has compiled it before.
 
 The Phase 3 framebuffer-blit path (§6) bypasses the ring; it dies in Phase 4 when the ring carries real rendering.
 
@@ -1751,6 +1751,13 @@ The real pipeline:
 4. **AOT pre-translation** (Phase 7, opt-in per game) walks known shaders up front.
 
 Terminology fix carried through the codebase: games contain **Maxwell SASS / NVN-compiled microcode**, not PTX. `core/gpu/shader/decompiler.{h,c}` inputs are named accordingly.
+
+*As landed (v3.73), the translator, for programs that run from top to bottom.* Nothing calls it yet: the draws do.
+
+- **`shader/decompiler.{h,c}`**: microcode to a flat list of operations, plus what the program reads and writes. It knows moves, float and integer arithmetic, shifts, constant buffers, attributes and interpolation. Predicates, branches, textures, discard and everything else are refused with the instruction's offset and word, so that a draw is skipped rather than drawn wrongly. Encodings are from envytools and NVIDIA's `cla097sph.h`.
+- **`shader/backends/wgsl.{h,c}`**: that list as WGSL. Registers are `u32` variables. The guest's viewport is applied in the vertex shader. Attributes and varyings get counted locations, because WebGPU promises 16 and Maxwell has 32.
+- **Differences from the hardware:** NaN payloads, denormals, and the last bit of a reciprocal or a fused multiply-add are the host GPU's. A flat varying takes the first vertex's value, WebGPU's only choice; the draws must refuse the other convention.
+- **Checked** against instructions assembled by hand from the published encodings, and by drawing with the result on a real adapter. No shader from a real compiler has been tried.
 
 ### ASTC texture transcoding
 
@@ -2997,9 +3004,13 @@ The format of this register is "what could go wrong," not "what will go wrong." 
 
 ---
 
-*Document version: 3.72.0*
+*Document version: 3.73.0*
 *Last updated: December 2026*
 *Maintained by: proxy-alt and Null6598*
+
+### Changelog v3.72 → v3.73 (summary)
+
+- **§13: the first part of the shader pipeline,** a translator from Maxwell microcode to WGSL for programs without branches or textures. Nothing draws with it yet, so §25's box stays open. *Deviation:* the renderer reads microcode from guest memory; the CPU worker does not ship it by content hash.
 
 ### Changelog v3.71 → v3.72 (summary)
 

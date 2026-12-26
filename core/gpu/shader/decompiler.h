@@ -1,0 +1,136 @@
+/**
+ * Maxwell shader programs: microcode in, a flat list of operations out. See
+ * docs/DESIGN.md section 13 ("Shader pipeline"). backends/wgsl.h turns the
+ * list into a shader the renderer can compile.
+ *
+ * A program is an 80-byte header (NVIDIA's Shader Program Header, version 3)
+ * and 64-bit instructions, three after each word of scheduling hints, which
+ * do not matter here. The header says what the program reads and writes.
+ *
+ * So far: vertex and fragment programs that run from top to bottom. That is
+ * enough for vertices from a buffer or a constant table, a matrix, and
+ * interpolated colors. Predicates, branches, textures, discard and
+ * everything not in Shader_Op are RESULT_NOT_IMPLEMENTED: the draw is then skipped, never
+ * drawn wrongly.
+ *
+ * Encodings are from envytools (envydis/gm107.c, MIT) and NVIDIA's
+ * open-gpu-doc (cla097sph.h, MIT). Pure: bytes in, structs out, no guest
+ * memory and no allocation. Any bytes are safe input.
+ */
+#ifndef SWITCH_GPU_SHADER_DECOMPILER_H
+#define SWITCH_GPU_SHADER_DECOMPILER_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "common/result.h"
+
+/* Part of any cache's key: bumped when the output can change. */
+#define SHADER_DECOMPILER_VERSION 1u
+
+#define SHADER_HEADER_BYTES 80u
+/* The most of a program that is looked at, header included. */
+#define SHADER_MAX_BYTES (64u * 1024u)
+#define SHADER_MAX_OPERATIONS 2048u
+#define SHADER_REGISTER_ZERO 255u /* reads 0, writes go nowhere */
+#define SHADER_GENERIC_COUNT 32u /* four-component inputs and outputs */
+#define SHADER_CONSTANT_BUFFER_COUNT 18u
+/* Where inputs and outputs are, in bytes: four words each, a word for the
+ * two indices. A fragment program reads 1 / w as the position's w. */
+#define SHADER_ATTRIBUTE_POSITION 0x70u
+#define SHADER_ATTRIBUTE_GENERIC 0x80u
+#define SHADER_ATTRIBUTE_INSTANCE_INDEX 0x2F8u
+#define SHADER_ATTRIBUTE_VERTEX_INDEX 0x2FCu
+#define SHADER_CONSTANT_BUFFER_MAX_BYTES (64u * 1024u)
+
+typedef enum Shader_Stage {
+  SHADER_STAGE_VERTEX = 0,
+  SHADER_STAGE_FRAGMENT = 1,
+  SHADER_STAGE_COUNT = 2,
+} Shader_Stage;
+
+typedef enum Shader_Op {
+  SHADER_OP_MOVE = 0,        /* d = a */
+  SHADER_OP_FLOAT_ADD,       /* d = a + b */
+  SHADER_OP_FLOAT_MULTIPLY,  /* d = a * b */
+  SHADER_OP_FLOAT_FUSED,     /* d = a * b + c */
+  SHADER_OP_FLOAT_RECIPROCAL,
+  SHADER_OP_FLOAT_INVERSE_ROOT,
+  SHADER_OP_INTEGER_ADD,         /* d = a + b */
+  SHADER_OP_INTEGER_SHIFT_ADD,   /* d = (a << shift) + b */
+  SHADER_OP_SHIFT_LEFT,          /* d = a << b; 32 and above give 0 */
+  SHADER_OP_SHIFT_RIGHT,         /* the same */
+  SHADER_OP_SHIFT_RIGHT_SIGNED,  /* 32 and above give the sign */
+  SHADER_OP_LOAD_CONSTANT,       /* `count` words of buffer `buffer`, from a + offset */
+  SHADER_OP_LOAD_ATTRIBUTE,      /* `count` words, from byte `offset` of the inputs */
+  SHADER_OP_STORE_ATTRIBUTE,     /* `count` words from register `destination` on */
+  SHADER_OP_INTERPOLATE,         /* d = input at `offset`; times a for perspective */
+  SHADER_OP_EXIT,
+} Shader_Op;
+
+typedef enum Shader_Operand_Kind {
+  SHADER_OPERAND_NONE = 0,
+  SHADER_OPERAND_REGISTER,
+  SHADER_OPERAND_IMMEDIATE, /* 32 bits, as they are after `absolute` and `negate` */
+  SHADER_OPERAND_CONSTANT,  /* a word of a constant buffer */
+} Shader_Operand_Kind;
+
+typedef struct Shader_Operand {
+  uint8_t kind;   /* Shader_Operand_Kind */
+  uint8_t buffer; /* CONSTANT */
+  bool absolute;  /* taken before `negate` */
+  bool negate;    /* as the operation's type has it */
+  uint32_t value; /* register number, bits, or byte offset */
+} Shader_Operand;
+
+typedef struct Shader_Operation {
+  uint8_t op; /* Shader_Op */
+  uint8_t destination;
+  bool saturate; /* clamp the result to [0, 1] */
+  bool wrap;     /* a shift's amount counts modulo 32 */
+  uint8_t count; /* registers, 1 to 4 */
+  uint8_t buffer;
+  uint8_t shift;
+  uint32_t offset;
+  Shader_Operand sources[3];
+} Shader_Operation;
+
+typedef enum Shader_Interpolation {
+  SHADER_INTERPOLATION_NONE = 0, /* not read */
+  SHADER_INTERPOLATION_FLAT,
+  SHADER_INTERPOLATION_PERSPECTIVE,
+  SHADER_INTERPOLATION_LINEAR, /* in screen space */
+} Shader_Interpolation;
+
+typedef struct Shader_Program {
+  uint32_t stage; /* Shader_Stage */
+  uint32_t bytes; /* of the program, header included: what a cache compares */
+  uint32_t operation_count;
+  Shader_Operation operations[SHADER_MAX_OPERATIONS];
+
+  /* What it uses. Component masks: bit 0 is x. */
+  uint8_t generic_inputs[SHADER_GENERIC_COUNT];
+  uint8_t generic_outputs[SHADER_GENERIC_COUNT];     /* vertex */
+  uint8_t interpolation[SHADER_GENERIC_COUNT];       /* fragment: Shader_Interpolation */
+  uint8_t color_outputs;                             /* fragment, target 0 */
+  bool reads_vertex_index, reads_instance_index;
+  bool reads_position;                               /* fragment */
+  uint32_t constant_buffers;                         /* bit per buffer */
+  /* Bytes needed of each: up to the last one read, or all that is bound
+   * (SHADER_CONSTANT_BUFFER_MAX_BYTES) if a register picks the offset. */
+  uint32_t constant_bytes[SHADER_CONSTANT_BUFFER_COUNT];
+
+  /* After RESULT_NOT_IMPLEMENTED, for the log. */
+  uint32_t failed_offset;
+  uint64_t failed_word;
+} Shader_Program;
+
+/* Decodes the program at the start of `bytes`, which is a multiple of 8 and
+ * may run on past the program's end. `out` is large: not for the stack.
+ *   RESULT_INVALID_ARGUMENT  not a header of `stage`, or no end in `size`
+ *   RESULT_NOT_IMPLEMENTED   it uses what is not supported: failed_*
+ *   RESULT_OUT_OF_MEMORY     more than SHADER_MAX_OPERATIONS */
+Error shader_decompile(Shader_Stage stage, const uint8_t *bytes, uint32_t size,
+                       Shader_Program *out);
+
+#endif /* SWITCH_GPU_SHADER_DECOMPILER_H */

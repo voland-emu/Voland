@@ -1,0 +1,207 @@
+/**
+ * Maxwell instructions and programs for tests. The words are put together
+ * from envytools' table (envydis/gm107.c), not from decompiler.c's names:
+ * each macro has the opcode as in the table's row and its fields' positions.
+ */
+#ifndef VOLAND_TESTS_SHADER_ASSEMBLER_H
+#define VOLAND_TESTS_SHADER_ASSEMBLER_H
+
+#include <stdint.h>
+#include <string.h>
+
+#define SA_RZ 255u
+#define SA_AT(value, bit) ((uint64_t)(value) << (bit))
+#define SA_PT SA_AT(7, 16)
+#define SA_NEVER SA_AT(15, 16)
+#define SA_R0(r) SA_AT(r, 0)
+#define SA_R8(r) SA_AT(r, 8)
+#define SA_R20(r) SA_AT(r, 20)
+#define SA_R39(r) SA_AT(r, 39)
+/* c<buffer>[offset], for arithmetic; the 20-bit immediates; the 32-bit one */
+#define SA_C(buffer, offset) (SA_AT(buffer, 34) | SA_AT((offset) / 4, 20))
+#define SA_I20(value) (SA_AT((uint32_t)(value) & 0x7FFFFu, 20) | SA_AT((uint32_t)(value) >> 31, 56))
+#define SA_F20(bits) (SA_AT((uint32_t)(bits) >> 12 & 0x7FFFFu, 20) | SA_AT((uint32_t)(bits) >> 31, 56))
+#define SA_I32(value) SA_AT((uint32_t)(value), 20)
+
+#define SA_OP(high, low) (SA_AT(high, 48) | SA_PT | (low))
+#define SA_MOV(d, a) SA_OP(0x5C98, SA_R0(d) | SA_R20(a) | SA_AT(15, 39))
+#define SA_MOV_C(d, c) SA_OP(0x4C98, SA_R0(d) | (c) | SA_AT(15, 39))
+#define SA_MOV_I(d, i) SA_OP(0x3898, SA_R0(d) | SA_I20(i) | SA_AT(15, 39))
+#define SA_MOV32I(d, i) SA_OP(0x0100, SA_R0(d) | SA_I32(i) | SA_AT(15, 12))
+#define SA_FADD(d, a, b) SA_OP(0x5C58, SA_R0(d) | SA_R8(a) | SA_R20(b))
+#define SA_FADD_C(d, a, c) SA_OP(0x4C58, SA_R0(d) | SA_R8(a) | (c))
+#define SA_FADD_I(d, a, f) SA_OP(0x3858, SA_R0(d) | SA_R8(a) | SA_F20(f))
+#define SA_FADD32I(d, a, f) SA_OP(0x0800, SA_R0(d) | SA_R8(a) | SA_I32(f))
+#define SA_FMUL(d, a, b) SA_OP(0x5C68, SA_R0(d) | SA_R8(a) | SA_R20(b))
+#define SA_FMUL_C(d, a, c) SA_OP(0x4C68, SA_R0(d) | SA_R8(a) | (c))
+#define SA_FMUL_I(d, a, f) SA_OP(0x3868, SA_R0(d) | SA_R8(a) | SA_F20(f))
+#define SA_FMUL32I(d, a, f) SA_OP(0x1E00, SA_R0(d) | SA_R8(a) | SA_I32(f))
+#define SA_FFMA(d, a, b, c) SA_OP(0x5980, SA_R0(d) | SA_R8(a) | SA_R20(b) | SA_R39(c))
+#define SA_FFMA_RC(d, a, b, c) SA_OP(0x5180, SA_R0(d) | SA_R8(a) | SA_R39(b) | (c))
+#define SA_FFMA_CR(d, a, b, c) SA_OP(0x4980, SA_R0(d) | SA_R8(a) | (b) | SA_R39(c))
+#define SA_FFMA_I(d, a, f, c) SA_OP(0x3280, SA_R0(d) | SA_R8(a) | SA_F20(f) | SA_R39(c))
+#define SA_FFMA32I(d, a, f) SA_OP(0x0C00, SA_R0(d) | SA_R8(a) | SA_I32(f))
+#define SA_RCP(d, a) SA_OP(0x5080, SA_R0(d) | SA_R8(a) | SA_AT(4, 20))
+#define SA_RSQ(d, a) SA_OP(0x5080, SA_R0(d) | SA_R8(a) | SA_AT(5, 20))
+#define SA_IADD(d, a, b) SA_OP(0x5C10, SA_R0(d) | SA_R8(a) | SA_R20(b))
+#define SA_IADD_C(d, a, c) SA_OP(0x4C10, SA_R0(d) | SA_R8(a) | (c))
+#define SA_IADD_I(d, a, i) SA_OP(0x3810, SA_R0(d) | SA_R8(a) | SA_I20(i))
+#define SA_IADD32I(d, a, i) SA_OP(0x1C00, SA_R0(d) | SA_R8(a) | SA_I32(i))
+#define SA_ISCADD(d, a, b, s) SA_OP(0x5C18, SA_R0(d) | SA_R8(a) | SA_R20(b) | SA_AT(s, 39))
+#define SA_ISCADD_I(d, a, i, s) SA_OP(0x3818, SA_R0(d) | SA_R8(a) | SA_I20(i) | SA_AT(s, 39))
+#define SA_ISCADD32I(d, a, i, s) SA_OP(0x1400, SA_R0(d) | SA_R8(a) | SA_I32(i) | SA_AT(s, 53))
+#define SA_SHL(d, a, b) SA_OP(0x5C48, SA_R0(d) | SA_R8(a) | SA_R20(b))
+#define SA_SHL_I(d, a, i) SA_OP(0x3848, SA_R0(d) | SA_R8(a) | SA_I20(i))
+#define SA_SHR(d, a, b) SA_OP(0x5C28, SA_R0(d) | SA_R8(a) | SA_R20(b))
+#define SA_SHR_I(d, a, i) SA_OP(0x3828, SA_R0(d) | SA_R8(a) | SA_I20(i))
+#define SA_SHIFT_WRAP SA_AT(1, 39)
+#define SA_SHR_SIGNED SA_AT(1, 48)
+/* Modifiers of FADD's register, constant and short forms, and saturation. */
+#define SA_NEGATE_A SA_AT(1, 48)
+#define SA_ABSOLUTE_A SA_AT(1, 46)
+#define SA_NEGATE_B SA_AT(1, 45)
+#define SA_ABSOLUTE_B SA_AT(1, 49)
+#define SA_SATURATE SA_AT(1, 50)
+/* ld b32/b64 d, c<buffer>[a + offset] */
+#define SA_LDC(d, buffer, a, offset) \
+  SA_OP(0xEF90, SA_AT(4, 48) | SA_R0(d) | SA_R8(a) | SA_AT((uint32_t)(offset) & 0xFFFFu, 20) | SA_AT(buffer, 36))
+#define SA_LDC64(d, buffer, a, offset) (SA_LDC(d, buffer, a, offset) ^ SA_AT(1, 48))
+/* ld/st a[offset], `words` registers */
+#define SA_ALD(d, offset, words) \
+  SA_OP(0xEFD8, SA_R0(d) | SA_R8(SA_RZ) | SA_AT(offset, 20) | SA_R39(SA_RZ) | SA_AT((words)-1, 47))
+#define SA_AST(offset, s, words) \
+  SA_OP(0xEFF0, SA_R0(s) | SA_R8(SA_RZ) | SA_AT(offset, 20) | SA_R39(SA_RZ) | SA_AT((words)-1, 47))
+#define SA_IPA(d, offset, mode, factor)                                                        \
+  SA_OP(0xE000, SA_R0(d) | SA_R8(SA_RZ) | SA_R20(factor) | SA_AT(offset, 28) | SA_R39(SA_RZ) | \
+                    SA_AT(7, 47) | SA_AT(mode, 54))
+#define SA_IPA_PASS(d, offset) SA_IPA(d, offset, 0, SA_RZ)
+#define SA_IPA_MULTIPLY(d, offset, factor) SA_IPA(d, offset, 1, factor)
+#define SA_IPA_CONSTANT(d, offset) SA_IPA(d, offset, 2, SA_RZ)
+#define SA_NOP SA_OP(0x50B0, SA_AT(15, 8))
+#define SA_DEPBAR SA_OP(0xF0F0, 0)
+#define SA_EXIT SA_OP(0xE300, 15)
+
+#define SA_POSITION 0x70u
+#define SA_GENERIC(n) (0x80u + 16u * (n))
+#define SA_INSTANCE_INDEX 0x2F8u
+#define SA_VERTEX_INDEX 0x2FCu
+
+#define SA_HEADER_BYTES 80u
+#define SA_MAX_PROGRAM_BYTES 8192u
+
+typedef struct Assembled {
+  uint8_t bytes[SA_MAX_PROGRAM_BYTES];
+  uint32_t size;
+  uint32_t instructions;
+} Assembled;
+
+static inline void sa_header_bits(Assembled *program, uint32_t bit, uint32_t bits, uint32_t value) {
+  for (uint32_t i = 0; i < bits; i++) {
+    uint8_t *byte = &program->bytes[(bit + i) / 8];
+    *byte = (uint8_t)((*byte & ~(1u << (bit + i) % 8)) | (value >> i & 1u) << (bit + i) % 8);
+  }
+}
+
+static inline void sa_word(Assembled *program, uint64_t word) {
+  for (uint32_t i = 0; i < 8; i++) program->bytes[program->size + i] = (uint8_t)(word >> (8 * i));
+  program->size += 8;
+}
+
+static inline void sa_begin_vertex(Assembled *program) {
+  memset(program, 0, sizeof *program);
+  program->size = SA_HEADER_BYTES;
+  sa_header_bits(program, 0, 5, 1);  /* SphType: VTG */
+  sa_header_bits(program, 5, 5, 3);  /* Version */
+  sa_header_bits(program, 10, 4, 1); /* ShaderType: vertex */
+}
+
+/* Writes one whole color, from registers 0 to 3. */
+static inline void sa_begin_fragment(Assembled *program) {
+  memset(program, 0, sizeof *program);
+  program->size = SA_HEADER_BYTES;
+  sa_header_bits(program, 0, 5, 2); /* SphType: PS */
+  sa_header_bits(program, 5, 5, 3);
+  sa_header_bits(program, 10, 4, 5);    /* ShaderType: pixel */
+  sa_header_bits(program, 576, 4, 0xF); /* OmapTarget[0] */
+}
+
+/* ImapGenericVector[n] of a pixel program: 1 flat, 2 perspective, 3 linear */
+static inline void sa_interpolate(Assembled *program, uint32_t n, uint32_t mode) {
+  for (uint32_t i = 0; i < 4; i++) sa_header_bits(program, 192 + n * 8 + i * 2, 2, mode);
+}
+
+static inline void sa_op(Assembled *program, uint64_t word) {
+  if (program->instructions++ % 3 == 0) sa_word(program, 0x001F8000FC0007E0ull); /* hints */
+  sa_word(program, word);
+}
+
+/* deko3d's first example: positions and colors, vec4[3] each, are in c1 and
+ * the vertex number picks them. Color is attribute 0. */
+static inline void sa_table_vertex_program(Assembled *program) {
+  sa_begin_vertex(program);
+  sa_op(program, SA_ALD(0, SA_VERTEX_INDEX, 1));
+  sa_op(program, SA_SHL_I(8, 0, 4));
+  sa_op(program, SA_LDC64(0, 1, 8, 0x00));
+  sa_op(program, SA_LDC64(2, 1, 8, 0x08));
+  sa_op(program, SA_LDC64(4, 1, 8, 0x30));
+  sa_op(program, SA_LDC64(6, 1, 8, 0x38));
+  sa_op(program, SA_AST(SA_POSITION, 0, 4));
+  sa_op(program, SA_AST(SA_GENERIC(0), 4, 4));
+  sa_op(program, SA_EXIT);
+}
+
+/* Its second example: attribute 0 is the position, 1 the color, vec3 both. */
+static inline void sa_buffer_vertex_program(Assembled *program) {
+  sa_begin_vertex(program);
+  sa_op(program, SA_ALD(0, SA_GENERIC(0), 3));
+  sa_op(program, SA_ALD(4, SA_GENERIC(1), 3));
+  sa_op(program, SA_MOV32I(3, 0x3F800000));
+  sa_op(program, SA_MOV(7, 3));
+  sa_op(program, SA_AST(SA_POSITION, 0, 4));
+  sa_op(program, SA_AST(SA_GENERIC(0), 4, 4));
+  sa_op(program, SA_EXIT);
+}
+
+/* Both examples' fragment program: attribute 0 is the color. */
+static inline void sa_color_fragment_program(Assembled *program) {
+  sa_begin_fragment(program);
+  sa_interpolate(program, 0, 2);
+  sa_op(program, SA_IPA_PASS(4, SA_POSITION + 12));
+  sa_op(program, SA_RCP(4, 4));
+  sa_op(program, SA_IPA_MULTIPLY(0, SA_GENERIC(0) + 0, 4));
+  sa_op(program, SA_IPA_MULTIPLY(1, SA_GENERIC(0) + 4, 4));
+  sa_op(program, SA_IPA_MULTIPLY(2, SA_GENERIC(0) + 8, 4));
+  sa_op(program, SA_IPA_MULTIPLY(3, SA_GENERIC(0) + 12, 4));
+  sa_op(program, SA_EXIT);
+}
+
+/* What gives accepted instructions: opcodes, for programs made at random. */
+static const uint64_t SA_OPCODES[] = {
+    SA_MOV(0, 0),        SA_MOV_C(0, 0),       SA_MOV_I(0, 0),         SA_MOV32I(0, 0),
+    SA_FADD(0, 0, 0),    SA_FADD_C(0, 0, 0),   SA_FADD_I(0, 0, 0),     SA_FADD32I(0, 0, 0),
+    SA_FMUL(0, 0, 0),    SA_FMUL_C(0, 0, 0),   SA_FMUL_I(0, 0, 0),     SA_FMUL32I(0, 0, 0),
+    SA_FFMA(0, 0, 0, 0), SA_FFMA_RC(0, 0, 0, 0), SA_FFMA_CR(0, 0, 0, 0), SA_FFMA_I(0, 0, 0, 0),
+    SA_FFMA32I(0, 0, 0), SA_RCP(0, 0),         SA_RSQ(0, 0),           SA_IADD(0, 0, 0),
+    SA_IADD_C(0, 0, 0),  SA_IADD_I(0, 0, 0),   SA_IADD32I(0, 0, 0),    SA_ISCADD(0, 0, 0, 0),
+    SA_ISCADD_I(0, 0, 0, 0), SA_ISCADD32I(0, 0, 0, 0), SA_SHL(0, 0, 0), SA_SHL_I(0, 0, 0),
+    SA_SHR(0, 0, 0),     SA_SHR_I(0, 0, 0),    SA_LDC(0, 0, 0, 0),     SA_LDC64(0, 0, 0, 0),
+    SA_NOP,
+};
+
+static inline uint64_t sa_random(uint64_t *state) {
+  *state ^= *state << 13;
+  *state ^= *state >> 7;
+  *state ^= *state << 17;
+  return *state;
+}
+
+/* A random instruction: a known opcode with random fields. Most get only
+ * registers and an offset, so that a good part of them is accepted. */
+static inline uint64_t sa_random_instruction(uint64_t *state) {
+  const uint64_t opcode = SA_OPCODES[sa_random(state) % (sizeof SA_OPCODES / sizeof SA_OPCODES[0])];
+  uint64_t fields = SA_R0(0xFF) | SA_R8(0xFF) | SA_AT(0x3FFF, 20);
+  if (sa_random(state) % 4 == 0) fields |= SA_AT(0x3FFFFF, 34);
+  return opcode | (sa_random(state) & fields);
+}
+
+#endif /* VOLAND_TESTS_SHADER_ASSEMBLER_H */
