@@ -90,11 +90,12 @@
 #define LAYOUT_FRAMEBUFFER_REGION_SIZE \
   (LAYOUT_FRAMEBUFFER_HEADER_BYTES + 2 * LAYOUT_FRAMEBUFFER_SLOT_BYTES)
 
-/* Audio ring: write/read index + capacity_frames x stereo x f32 (§14).
- * capacity_frames=4096 is the default (~85ms at 48kHz stereo). */
+/* Audio ring: a header of indices and counters + capacity_frames x stereo x
+ * f32 (§14); offsets are in audio/audio_ring.h. 4096 frames are ~85ms at
+ * 48kHz. layout_create() zeroes the header. */
 #define LAYOUT_AUDIO_RING_CAPACITY_FRAMES ((uint64_t)4096)
 #define LAYOUT_AUDIO_RING_CHANNELS ((uint64_t)2)
-#define LAYOUT_AUDIO_RING_HEADER_BYTES ((uint64_t)8) /* write index + read index */
+#define LAYOUT_AUDIO_RING_HEADER_BYTES ((uint64_t)64)
 #define LAYOUT_AUDIO_RING_SIZE \
   (LAYOUT_AUDIO_RING_HEADER_BYTES + LAYOUT_AUDIO_RING_CAPACITY_FRAMES * LAYOUT_AUDIO_RING_CHANNELS * sizeof(float))
 

@@ -39,6 +39,14 @@ static void run_gpu(const Runner_Config *config, Frame_Watch *watch, Runner_Resu
   out->handler_error = error;
 }
 
+static void take_audio(const Runner_Config *config, Frame_Watch *watch, Runner_Result *out) {
+  if (!config->audio_handler || watch->handler_failed) return;
+  const Error error = config->audio_handler(config->audio_userdata);
+  if (error_is_ok(error)) return;
+  watch->handler_failed = true;
+  out->handler_error = error;
+}
+
 static void record_stop(const Emulator *emulator, const Scheduler_Slice *slice, Runner_Result *out) {
   if (slice->stop_reason == SCHEDULER_STOP_ALL_EXITED) {
     out->outcome = RUNNER_EXITED;
@@ -90,6 +98,7 @@ Error runner_run(Emulator *emulator, const Runner_Config *config, Runner_Result 
     const Scheduler_Slice slice = emulator_run_slice(emulator, RUNNER_SLICE_MS, 0);
     take_frame(config, &watch, out);
     run_gpu(config, &watch, out);
+    take_audio(config, &watch, out);
     const uint64_t passed = emulator->scheduler.vt - start;
     out->virtual_ms = passed / VT_CYCLES_PER_MILLISECOND;
     if (finished(emulator, config, &watch, &slice, passed, out)) return OK;

@@ -9,9 +9,11 @@
  *
  *   outcome=frame-goal frames=3 virtual_ms=50 hash=<64 hex digits>
  *   outcome=stopped frames=0 virtual_ms=12 reason=fault pc=0x8004120 thread=1
+ *   outcome=exited frames=0 virtual_ms=275 audio_ms=175 audio_hash=<64 hex digits>
  *   outcome=test-frame frames=1 hash=<64 hex digits>
  *
- * `hash` is the last frame's (frame_image.h), after drawing when a renderer
+ * `audio_ms` and `audio_hash` are there when an option asks for the sound
+ * (audio_capture.h). `hash` is the last frame's (frame_image.h), after drawing when a renderer
  * is on. With a renderer the drawn frame must also equal the published one
  * (offscreen.h); a difference is CLI_EXIT_RENDER_FAILED. Every message for
  * people, usage errors and logs included, goes to `err` or the core's log

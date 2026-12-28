@@ -293,8 +293,10 @@ voland/
         backends/              # native only: videotoolbox / mediacodec / ffmpeg
                                # (web: WebCodecs in gpu.worker.ts, no C vtable)
     audio/
-      audio.h  audio.c
-      dsp/dsp.{h,c}
+      audio_ring.{h,c}       # the audio ring (§14)
+      audio_dsp.{h,c}        # integer mixing, resampling
+      audio_output.{h,c}     # 5 ms ticks: the ring's one producer
+      audio.h                # native drainers' interface (planned)
       backends/  wasapi/ coreaudio/ pipewire/
       ## No webaudio backend directory: on web, the AudioWorkletProcessor
       ## reads the ring directly (§14); the C side only writes the ring.
@@ -305,7 +307,6 @@ voland/
                              # out (§12, §26)
     common/
       arena.{h,c}            # arena allocator, no malloc in hot paths
-      ring_buffer.{h,c}      # SPSC ring buffer (audio ring)
       log.{h,c}              # structured logging to trace buffer
       assert.h
       result.h               # Result/Error types (§3)
@@ -1651,7 +1652,12 @@ Games will not boot past the first frame without these, in order:
    - Notification switches, screenshots, idle detection, auto sleep and CPU boost are accepted without effect.
    - The audio, display, library applet and debug interfaces open, but every command on them is NotImplemented, logged.
 9. **`hid:`** — shared-memory writer + npad activation (see "hid: is a shared-memory service" above, which also says what landed in v3.66)
-10. **`audio:`** — IAudioDevice, IAudioRenderer
+10. **`audio:`** — `audout:u` (plain playback), then `audren:u` (IAudioDevice, IAudioRenderer)
+
+    *As landed (v3.81).* `services/audio/audout.{h,c}`: `audout:u` with `IAudioOut`, all commands, up to four outputs of 32 buffers each. 48 kHz 16-bit samples in 1, 2 or 6 channels, mixed to stereo. Samples are read through `vmm` in the 5 ms tick that plays them (§14), and a buffer is released, with its event, at the end of the tick that plays its last sample. Deviations:
+    - Samples that cannot be read are silence, logged once.
+    - Stop releases every queued buffer. The console's own behavior is not confirmed; this one never leaves a program waiting.
+    - `audout:a` and `audout:d` went away with 11.0.0 and are not registered. `audren:u` comes next.
 11. **`time:`** — IStaticService (backed by virtual time, §7)
 
     *As landed (v3.65).* `services/time/`: `time:u` with its clocks, `ITimeZoneService` and the shared memory libnx reads the time from since 6.0. The steady clock counts virtual seconds since the program was loaded. The user, network and local clocks are that plus one offset. The core reads no host clock (§3), so the platform passes the wall clock in: the web's CPU worker does after every load and resume, because virtual time stands still while paused. Without it the clocks start at 2020-01-01, which keeps the CLI and the tests repeatable. Deviations:
@@ -1945,9 +1951,11 @@ flowchart LR
 Rules:
 
 - The worklet **never waits** — no `Atomics.wait` on the audio thread. `process()` is invoked on the audio device's schedule; the worklet reads whatever frames are available.
-- **Dynamic rate control (the drift mechanism):** the host DAC crystal and virtual-time-paced production are free-running clocks; ppm-scale drift monotonically fills or drains the ring over a session, so a fixed-rate consumer guarantees periodic failure. The worklet resamples by a ratio adjusted from ring-fill error (PI controller, setpoint = half capacity, bounded ±1%) — RetroArch/Dolphin-proven, pitch deviation inaudible, drift absorbed continuously. Native drainers implement the same controller (§3 conformance contract).
-- **Underrun policy (backstop, not mechanism):** output silence for the shortfall and increment an underrun counter in the trace buffer. Never block, never stretch. With rate control in place, underruns indicate production stalls, not clock drift.
-- The worklet receives the `WebAssembly.Memory` and ring offsets via `processorOptions` at construction.
+- **Dynamic rate control (the drift mechanism):** the host DAC crystal and virtual-time-paced production are free-running clocks; ppm-scale drift monotonically fills or drains the ring over a session, so a fixed-rate consumer guarantees periodic failure. The worklet resamples by a ratio adjusted from ring-fill error (PI controller, setpoint = half capacity, bounded ±1%; `src/audio-rate.ts`) — RetroArch/Dolphin-proven, pitch deviation inaudible, drift absorbed continuously. Native drainers implement the same controller (§3 conformance contract).
+- **Underrun policy (backstop, not mechanism):** output silence for the shortfall and increment the underrun counter in the ring's header (through v3.80 this said the trace buffer, which nothing writes yet). Never block, never stretch. An underrun is counted only while a program is playing. With rate control in place, underruns indicate production stalls, not clock drift.
+- **Priming:** the worklet starts once the ring is half full (43 ms), and again after it ran dry, so a stall is one gap rather than a crackle. If more has piled up, as before the page may play sound, it starts with the newest half. A sound that has ended is played to its end, however short.
+- The worklet receives the memory's buffer and the ring's offset via `processorOptions` at construction.
+- **A full ring drops new frames** and counts them. That is the normal state while nobody listens: browsers allow sound only after the user has clicked, typed or touched. The guest never notices, so a run is the same with and without sound.
 
 ### Ring layout — specified in frames
 
@@ -1959,11 +1967,27 @@ The Switch audio renderer is **48kHz native**. The web side opens `new AudioCont
 AUDIO_RING_BASE:
   +0   write index (Int32, atomic; in frames, written by DSP)
   +4   read index  (Int32, atomic; in frames, written by worklet)
-  +8   Float32 data: capacity_frames × channel_count, interleaved L R L R …
+  +8   active      (Int32, atomic; 1 while a program is playing something)
+  +12  dropped     (Int32, atomic; frames lost because the ring was full)
+  +16  underruns   (Int32, atomic; written by worklet)
+  +20  reserved, 0
+  +64  Float32 data: capacity_frames × channel_count, interleaved L R L R …
+
+Both indices count up and wrap at 2^32; frame n is in slot n % capacity.
 
 capacity_frames default: 4096  → ~85ms at 48kHz stereo
 low-latency target:      2048  → ~43ms; raise if underrun counter climbs
 ```
+
+### The core's side
+
+*As landed (v3.81).* `core/audio/`:
+
+- **`audio_output.{h,c}`** is the ring's one producer. Every 5 ms of virtual time (the console's renderer period), on a fixed grid, each playing service adds 240 stereo frames to one mix, which is clamped to 16 bits and written as float. The scheduler's deadline (§7) includes the next tick while something plays, so a program that sleeps through its music is not a deadlock. While nothing plays there are no ticks.
+- **`audio_dsp.{h,c}`** mixes in integers: samples as int32 in 16-bit scale, gains in Q15, changes of gain ramped over a tick. The console's audio processor is fixed-point too, and integers give the same bytes on every host and compiler, which `voland-cli --expect-audio-hash` (§17) relies on. 5.1 becomes stereo with the center and rear at -3 dB and without the LFE channel.
+- **`audio_ring.{h,c}`** has the layout above. The consumer's index is not trusted: a bad one costs sound, never a write outside the region.
+
+On the web, `src/audio.ts` opens the 48 kHz context, `worklets/audio-output.worklet.ts` takes the frames, and the context is suspended while the page is hidden (§16). There is no native drainer yet: `voland-cli` records sound and does not play it.
 
 ### Native backends: drainers, not sinks
 
@@ -2232,7 +2256,7 @@ async function boot(): Promise<void> {
   const audioContext = new AudioContext({ sampleRate: 48000 }); // Switch-native rate (§14)
   await audioContext.audioWorklet.addModule("worklets/audio-output.worklet.ts");
   const node = new AudioWorkletNode(audioContext, "voland-audio-output", {
-    processorOptions: { memory, audioRingBase: layout.audioRingBase },
+    processorOptions: { buffer: memory.buffer, audioRingBase: layout.audioRingBase },
   });
   node.connect(audioContext.destination);
 
@@ -2418,6 +2442,7 @@ The desktop core ships first as a CLI with **zero Qt dependency** — because th
 - **`run <file>`** loads a decrypted NCA or an NRO and calls `emulator_run_slice` one quantum at a time in deterministic mode, until the frame goal, the program's end, a stop, a deadlock or the virtual time limit (`runner.h`). The same file and options give the same result on every host.
 - **`test-frame`** publishes the core's diagnostic frame (§6) and takes it down the same path. `run --frames` has only synthesized programs in its tests; since v3.64 one of them shows its frame the way homebrew does, through `sm:`, `nvdrv` and `vi:` (`tests/frame_program.h`).
 - **Hash:** SHA-256 over the frame as a binary PPM, alpha left out. `--dump-frame` writes those exact bytes, so `sha256sum` on the dump gives the reported hash.
+- **Sound** (v3.81): `run --dump-audio` writes what was played as a WAV file, and `--expect-audio-hash` checks the SHA-256 of its samples (`audio_capture.h`). Time in which nothing plays is not recorded.
 - **`--renderer webgpu`** draws the frame into a texture and reads it back (`offscreen.h`). The colours must equal the published frame's exactly, on every adapter. Since v3.71 the drawing is the shared renderer's (§13), fed through the framebuffer slots as on the web; the CLI makes the device and reads the result back. Since v3.75 `run` also has it carry out the program's GPU commands; without the option draws are skipped.
 - **Dawn** is one release of `github.com/google/dawn`, pinned by tag, commit and SHA-256 in `cmake/Dawn.cmake`, used unmodified and downloaded only by the `native-cli` preset (§24). The code uses the standard `webgpu.h` and waits only with `wgpuInstanceProcessEvents`, to keep wgpu-native viable; it has not been built against wgpu-native.
 - **No binary linked with Dawn is distributed yet.** Voland's licence is GPL-2.0 without "or later". Dawn is BSD, but it contains Apache-2.0 code (Abseil, SPIRV-Tools), which the FSF considers incompatible with GPLv2 alone. The maintainers settle this before any such binary ships; the native apps above have the same question.
@@ -2949,7 +2974,7 @@ Build-verified: both the `native-noop` and `web` presets configure, compile, and
 - [ ] Black output from the NVDEC/VIC stub: read the command buffers far enough to find the output surface (§13; zeroed NV12 shows as green)
 - [x] **vi: + buffer queue (nvnflinger)** — the present contract; without it Phase 4 has no screen. *v3.64: §12 item 7 and §13, as landed. Frames are copied by the CPU; composition of several layers is not done.*
 - [x] fsp-srv (RomFS on decrypted input), hid: **shared-memory writer (N independent npads + style bits — enables same-console multiplayer, §20)**, applet, time (virtual-time-backed). *v3.65: applet and time have landed, with the `set:sys` and `apm` commands and the shared memory SVCs libnx needs (§12 items 8 and 11, as landed). v3.66: fsp-srv and hid complete the box (§12 item 5 and "hid: is a shared-memory service"). Motion, an SD card and saves are not in it.*
-- [ ] Audio ring + AudioWorkletProcessor output (§14)
+- [x] Audio ring + AudioWorkletProcessor output (§14). *v3.81, with `audout:u` (§12 item 10) and sound capture in voland-cli (§17). The audio renderer, `audren:u`, is next.*
 - [ ] Cycles-per-instruction ratio, measured on the first titles that boot (§7)
 
 ### Phase 5 — Playable Core (+ Compatibility Database)
@@ -3081,9 +3106,14 @@ The format of this register is "what could go wrong," not "what will go wrong." 
 
 ---
 
-*Document version: 3.80.0*
+*Document version: 3.81.0*
 *Last updated: December 2026*
 *Maintained by: proxy-alt and Null6598*
+
+### Changelog v3.80 → v3.81 (summary)
+
+- **§14: sound output.** The ring's header is 64 bytes, with the underrun counter in it instead of in the trace buffer. Mixing is in integers. The worklet waits for half a ring before it starts.
+- **§12: `audout:u`.** **§17:** `voland-cli` records sound.
 
 ### Changelog v3.79 → v3.80 (summary)
 

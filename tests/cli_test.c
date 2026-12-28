@@ -9,12 +9,14 @@
 #include "gpu_draw_program.h"
 #include "gpu_loop_program.h"
 #include "startup_program.h"
+#include "tone_program.h"
 #include "cpu/cpu.h"
 #include "frame_image.h"
 #include "offscreen.h"
 
 #define PROGRAM_PATH "cli_test.nro"
 #define DUMP_PATH "cli_test.ppm"
+#define SOUND_PATH "cli_test.wav"
 #define OUT_PATH "cli_test.out"
 #define ERR_PATH "cli_test.err"
 #define TEXT_BYTES 4096
@@ -25,6 +27,8 @@
 #define WRONG "0056b7c29f70ea8661a50700a574faf45bb42d60bb44afe0ec64c90ba681b1e3"
 /* gpu_draw_program_pixel's picture, hashed the same way. */
 #define DRAW_GOLDEN "5f3d2fcdb7c8673d75a2a5411214f778c586b8983a9eeef54349edb68ea8d036"
+/* tone_program.h's samples, hashed the same way. */
+#define TONE_GOLDEN "99aff49ab1ccccc6579f0303ba5b5c17b505ebe20c62d36b7d2f72b3bb8ddf84"
 #define TEST_FRAME_LINE "outcome=test-frame frames=1 hash=" GOLDEN "\n"
 
 static char g_out[TEXT_BYTES];
@@ -301,6 +305,54 @@ static void test_gpu_draw(void) {
   CHECK(reports("outcome=exited frames=1 virtual_ms="));
 }
 
+static void test_sound(void) {
+  Fixture_Buffer image;
+  build_tone_program(&image);
+  save(image.bytes, image.size);
+  fixture_buffer_free(&image);
+
+  /* Nobody listens: nothing about sound in the report. */
+  CHECK(RUN("run", PROGRAM_PATH) == CLI_EXIT_OK);
+  CHECK(reports("outcome=exited frames=0 virtual_ms=") && !strstr(g_out, "audio"));
+  char silent[TEXT_BYTES];
+  memcpy(silent, g_out, sizeof silent);
+  *strchr(silent, '\n') = '\0';
+
+  /* The same time passes for the program when somebody does. */
+  CHECK(RUN("run", PROGRAM_PATH, "--dump-audio", SOUND_PATH, "--expect-audio-hash", TONE_GOLDEN) ==
+        CLI_EXIT_OK);
+  CHECK(reports(silent) && strstr(g_out, " audio_ms=175 audio_hash=" TONE_GOLDEN "\n"));
+  static uint8_t wav[44 + 4 * TONE_PLAYED_FRAMES + 1];
+  FILE *file = fopen(SOUND_PATH, "rb");
+  CHECK(file != NULL && fread(wav, 1, sizeof wav, file) == sizeof wav - 1 && fclose(file) == 0);
+  CHECK(remove(SOUND_PATH) == 0);
+  static const char k_header[45] = "RIFF\x64\x83\0\0WAVEfmt \x10\0\0\0\1\0\2\0"
+                                      "\x80\xBB\0\0\0\xEE\2\0\4\0\x10\0data\x40\x83\0";
+  CHECK(memcmp(wav, k_header, 44) == 0);
+  for (uint32_t i = 0; i < TONE_PLAYED_FRAMES; i++) {
+    for (uint32_t c = 0; c < 2; c++) {
+      const int16_t expected = i < TONE_FRAMES ? tone_program_sample(i, c) : 0;
+      const uint8_t *at = wav + 44 + 4 * i + 2 * c;
+      CHECK((int16_t)(at[0] | at[1] << 8) == expected);
+    }
+  }
+
+  CHECK(RUN("run", PROGRAM_PATH, "--expect-audio-hash", WRONG) == CLI_EXIT_HASH_MISMATCH);
+  CHECK(strstr(g_out, TONE_GOLDEN) && strstr(g_err, "audio hash mismatch, expected " WRONG));
+  CHECK(RUN("run", PROGRAM_PATH, "--frames", "1", "--expect-audio-hash", WRONG) ==
+        CLI_EXIT_GOAL_MISSED);
+  CHECK(RUN("run", PROGRAM_PATH, "--dump-audio", "no-such-folder/s.wav") == CLI_EXIT_HOST_ERROR);
+  CHECK(g_out[0] == '\0' && strstr(g_err, "no-such-folder/s.wav"));
+
+  /* A tone without an end is not taken for a deadlock. */
+  build_tone_loop_program(&image);
+  save(image.bytes, image.size);
+  fixture_buffer_free(&image);
+  CHECK(RUN("run", PROGRAM_PATH, "--max-ms", "2000", "--dump-audio", SOUND_PATH) ==
+        CLI_EXIT_TIME_LIMIT);
+  CHECK(strstr(g_out, " virtual_ms=2000 audio_ms=2000 ") && remove(SOUND_PATH) == 0);
+}
+
 int main(void) {
   test_usage();
   test_test_frame();
@@ -312,6 +364,7 @@ int main(void) {
     test_gpu_frame();
     test_gpu_loop();
     test_gpu_draw();
+    test_sound();
   } else {
     printf("[" CHECK_NAME "] this backend does not execute; the runs are skipped\n");
   }

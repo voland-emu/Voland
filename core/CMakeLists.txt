@@ -12,6 +12,9 @@ set(SWITCH_CORE_SOURCES
   cpu/a64/gen/a64_decode.c
   cpu/a64/fp.c
   cpu/a64/crypto_ext.c
+  audio/audio_ring.c
+  audio/audio_dsp.c
+  audio/audio_output.c
   gpu/framebuffer.c
   gpu/completion.c
   gpu/block_linear.c
@@ -53,6 +56,7 @@ set(SWITCH_CORE_SOURCES
   hle/services/hid/npad.c
   hle/services/hid/hid_shared_memory.c
   hle/services/hid/hid.c
+  hle/services/audio/audout.c
   hle/services/fsp/fsp_srv.c
   hle/services/nvdrv/nvdrv.c
   hle/services/nvdrv/syncpoint.c
@@ -112,6 +116,9 @@ set(SWITCH_CORE_PUBLIC_HEADERS
   cpu/a64/crypto_ext.h
   cpu/a64/gen/a64_op.h
   common/virtual_time.h
+  audio/audio_ring.h
+  audio/audio_dsp.h
+  audio/audio_output.h
   gpu/framebuffer.h
   gpu/completion.h
   gpu/block_linear.h
@@ -149,6 +156,8 @@ set(SWITCH_CORE_PUBLIC_HEADERS
   hle/services/hid/npad.h
   hle/services/hid/hid_shared_memory.h
   hle/services/hid/hid.h
+  hle/services/audio/audio_result.h
+  hle/services/audio/audout.h
   hle/services/fsp/fsp_srv.h
   hle/services/nvdrv/nvdrv.h
   hle/services/nvdrv/nv_device.h

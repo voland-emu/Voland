@@ -38,7 +38,7 @@ typedef enum Runner_Outcome {
   RUNNER_STOPPED,      /* fault, halt or breakpoint: see stop_reason */
   RUNNER_DEADLOCK,     /* every thread waits, with no timeout, and the GPU is idle */
   RUNNER_TIME_LIMIT,   /* max_ms of virtual time have passed */
-  RUNNER_HANDLER_FAILED, /* the frame or GPU handler returned an error */
+  RUNNER_HANDLER_FAILED, /* a handler returned an error */
 } Runner_Outcome;
 
 /* `number` counts from 1. The pixels are the framebuffer slot's and are
@@ -50,6 +50,10 @@ typedef Error (*Runner_Frame_Handler)(void *userdata, uint32_t number,
  * how many. An error ends the run. */
 typedef Error (*Runner_Gpu_Handler)(void *userdata, uint32_t *out_records);
 
+/* Takes the sound out of the audio ring (audio/audio_ring.h). An error ends
+ * the run. */
+typedef Error (*Runner_Audio_Handler)(void *userdata);
+
 typedef struct Runner_Config {
   uint32_t frames;                    /* 0: no goal */
   uint32_t max_ms;                    /* virtual time from the call; at least 1 */
@@ -60,6 +64,10 @@ typedef struct Runner_Config {
    * when a fence is reached depends on virtual time only. */
   Runner_Gpu_Handler gpu_handler;
   void *gpu_userdata;
+  /* NULL: nobody listens, which the guest cannot tell. Called after every
+   * slice. */
+  Runner_Audio_Handler audio_handler;
+  void *audio_userdata;
 } Runner_Config;
 
 typedef struct Runner_Result {

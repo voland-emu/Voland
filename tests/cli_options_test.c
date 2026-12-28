@@ -50,7 +50,10 @@ static void test_every_option(void) {
   char error[CLI_ERROR_BYTES];
   CHECK(PARSE(&o, "run", "--frames", "3", "--max-ms", "86400000", "a b", "--aslr-seed",
               "0xFFFFFFFFFFFFFFFF", "--renderer", "webgpu", "--adapter", "software",
-              "--expect-hash", HASH_TEXT, "--dump-frame", "out.ppm", "--log", "trace"));
+              "--expect-hash", HASH_TEXT, "--dump-frame", "out.ppm", "--log", "trace",
+              "--dump-audio", "out.wav", "--expect-audio-hash", HASH_TEXT));
+  CHECK(strcmp(o.audio_dump_path, "out.wav") == 0 && o.has_expected_audio_hash);
+  CHECK(frame_hash_equal(&o.expected_audio_hash, &o.expected_hash));
   CHECK(o.frames == 3 && o.max_ms == 86400000 && o.aslr_seed == UINT64_MAX);
   CHECK(strcmp(o.input_path, "a b") == 0 && strcmp(o.dump_path, "out.ppm") == 0);
   CHECK(o.renderer == CLI_RENDERER_WEBGPU && o.adapter == CLI_ADAPTER_SOFTWARE);
@@ -102,6 +105,9 @@ static void test_refusals(void) {
   REFUSED("--log", "test-frame", "--log", "WARN");
   REFUSED("--dump-frame", "test-frame", "--dump-frame", "");
   REFUSED("--expect-hash", "test-frame", "--expect-hash", "00112233");
+  REFUSED("--dump-audio", "run", "a", "--dump-audio", "");
+  REFUSED("--expect-audio-hash", "run", "a", "--expect-audio-hash", "00112233");
+  REFUSED("--dump-audio is for 'run' only", "test-frame", "--dump-audio", "a.wav");
   REFUSED("--expect-hash", "test-frame", "--expect-hash", HASH_TEXT "0");
   REFUSED("--expect-hash", "test-frame", "--expect-hash",
           "g0112233445566778899aabbccddeeff0123456789abcdeffedcba9876543210");

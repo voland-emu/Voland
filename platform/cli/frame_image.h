@@ -39,6 +39,20 @@ typedef struct Frame_Image {
 /* SHA-256 of a byte string. */
 Frame_Hash frame_hash_bytes(const void *data, size_t size);
 
+/* The same for a string that comes in pieces: begin, any number of adds, one
+ * end. */
+#define FRAME_HASH_STATE_WORDS 8u
+#define FRAME_HASH_BLOCK_BYTES 64u
+typedef struct Frame_Hasher {
+  uint32_t state[FRAME_HASH_STATE_WORDS];
+  uint8_t block[FRAME_HASH_BLOCK_BYTES];
+  uint32_t used;   /* bytes of `block` filled */
+  uint64_t length; /* bytes so far */
+} Frame_Hasher;
+void frame_hasher_begin(Frame_Hasher *hasher);
+void frame_hasher_add(Frame_Hasher *hasher, const void *data, size_t size);
+Frame_Hash frame_hasher_end(Frame_Hasher *hasher);
+
 /* The hash of the canonical image, without building it in memory. A zero
  * size or NULL pixels is a caller bug (asserted). */
 Frame_Hash frame_image_hash(const Frame_Image *image);
