@@ -21,8 +21,11 @@ int32_t audio_gain_from_float(float gain) {
   const float limit = (float)(AUDIO_GAIN_MAX / AUDIO_GAIN_ONE);
   if (gain >= limit) return AUDIO_GAIN_MAX;
   if (gain <= -limit) return -AUDIO_GAIN_MAX;
-  /* Exact in double, so the rounding is the only one. */
-  return (int32_t)floor((double)gain * AUDIO_GAIN_ONE + 0.5);
+  /* Exact in double, so the rounding is the only one. The cast rounds toward
+   * zero; on a value made positive that is down, as floor() would, without
+   * making the core need libm. */
+  const double positive = (double)gain * AUDIO_GAIN_ONE + 0.5 + AUDIO_GAIN_MAX;
+  return (int32_t)positive - AUDIO_GAIN_MAX;
 }
 
 static int32_t add_scaled(int32_t sum, int32_t sample, int32_t gain) {
