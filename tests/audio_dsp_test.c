@@ -100,6 +100,71 @@ static void test_resample(void) {
   CHECK(out[3] == INT32_MAX);
 }
 
+typedef struct Biquad_Case {
+  Audio_Biquad filter;
+  int32_t out[16];
+} Biquad_Case;
+static const Biquad_Case k_biquads[] = {
+    {{{1200, 2400, 1200}, {-18000, 6500}},
+     {73, 80, 2036, 4053, 3442, 4573, 6058, 5744, 4810, 2130, -414, -1264, -1218, -844, -450,
+      -157}},
+    {{{-32768, 32767, 16384}, {16384, -8192}},
+     {-2000, 7999, -71999, 199532, -336600, 469120, -604630, 814491, -1067434, 1461535, -2006798,
+      2737765, -3740765, 5109533, -6980020, 9534789}},
+};
+
+static void test_biquad(void) {
+  for (size_t i = 0; i < COUNT(k_biquads); i++) {
+    const Biquad_Case *c = &k_biquads[i];
+    Audio_Biquad_State state = {{0}, {0}};
+    int32_t samples[16];
+    memcpy(samples, k_input, sizeof samples);
+    /* The state carries over from call to call. */
+    audio_biquad(&state, &c->filter, samples, 5);
+    audio_biquad(&state, &c->filter, samples + 5, 11);
+    CHECK(memcmp(samples, c->out, sizeof samples) == 0);
+  }
+  /* One that grows without end stays at the largest value. */
+  const Audio_Biquad growing = {{16384, 0, 0}, {-32768, 0}};
+  Audio_Biquad_State state = {{0}, {0}};
+  int32_t samples[20];
+  for (uint32_t i = 0; i < 20; i++) samples[i] = 30000;
+  audio_biquad(&state, &growing, samples, 20);
+  CHECK(samples[19] == INT32_MAX);
+}
+
+/* One stream: each frame goes on from the one before. */
+static const int16_t k_coefficients[16] = {0,     0, 2048,  0,     3900, -1900, 1000, -500,
+                                           -2048, 0, 32767, 32767, -300, 900,   4096, -2048};
+typedef struct Adpcm_Frame {
+  uint8_t bytes[8];
+  int16_t out[14];
+} Adpcm_Frame;
+static const Adpcm_Frame k_adpcm[] = {
+    {{0x08, 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE},
+     {256, 512, 768, 1024, 1280, 1536, 1792, -2048, -1792, -1536, -1280, -1024, -768, -512}},
+    {{0x26, 0xF1, 0x2E, 0x70, 0x81, 0x35, 0x00, 0x9C},
+     {-326, -82, 274, 470, 1089, 1638, 1597, 1586, 1731, 2145, 2479, 2731, 2453, 1882}},
+    {{0x3B, 0x77, 0x88, 0x10, 0xFF, 0x4D, 0xA2, 0x61},
+     {14656, 21033, -9692, -26251, -8404, 2305, 1129, -2059, 6911, -2267, -15082, -2715, 14644,
+      9861}},
+    /* Coefficients that run away: at the limit. The top bit of the header is
+     * not part of the pair. */
+    {{0xDF, 0x78, 0x87, 0x11, 0x00, 0xF0, 0x0F, 0x3C},
+     {32767, 32767, 32767, 32767, 32767, 32767, 32767, 32767, 32767, 32767, 32767, 32767, 32767,
+      32767}},
+};
+
+static void test_adpcm(void) {
+  Audio_Adpcm_State state = {{0, 0}};
+  for (size_t i = 0; i < COUNT(k_adpcm); i++) {
+    int16_t out[AUDIO_ADPCM_FRAME_SAMPLES];
+    audio_adpcm_decode(&state, k_coefficients, k_adpcm[i].bytes, out);
+    CHECK(memcmp(out, k_adpcm[i].out, sizeof out) == 0);
+    CHECK(state.history[0] == out[13] && state.history[1] == out[12]);
+  }
+}
+
 static void test_channels(void) {
   const int32_t mono[2] = {100, -200};
   int32_t stereo[4] = {1, 2, 3, 4};
@@ -124,6 +189,8 @@ int main(void) {
   test_gain();
   test_mix();
   test_resample();
+  test_biquad();
+  test_adpcm();
   test_channels();
   printf("[" CHECK_NAME "] ok\n");
   return 0;

@@ -57,6 +57,8 @@ set(SWITCH_CORE_SOURCES
   hle/services/hid/hid_shared_memory.c
   hle/services/hid/hid.c
   hle/services/audio/audout.c
+  hle/services/audio/audio_renderer.c
+  hle/services/audio/audren.c
   hle/services/fsp/fsp_srv.c
   hle/services/nvdrv/nvdrv.c
   hle/services/nvdrv/syncpoint.c
@@ -158,6 +160,9 @@ set(SWITCH_CORE_PUBLIC_HEADERS
   hle/services/hid/hid.h
   hle/services/audio/audio_result.h
   hle/services/audio/audout.h
+  hle/services/audio/audren_wire.h
+  hle/services/audio/audio_renderer.h
+  hle/services/audio/audren.h
   hle/services/fsp/fsp_srv.h
   hle/services/nvdrv/nvdrv.h
   hle/services/nvdrv/nv_device.h

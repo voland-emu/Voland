@@ -1657,7 +1657,14 @@ Games will not boot past the first frame without these, in order:
     *As landed (v3.81).* `services/audio/audout.{h,c}`: `audout:u` with `IAudioOut`, all commands, up to four outputs of 32 buffers each. 48 kHz 16-bit samples in 1, 2 or 6 channels, mixed to stereo. Samples are read through `vmm` in the 5 ms tick that plays them (§14), and a buffer is released, with its event, at the end of the tick that plays its last sample. Deviations:
     - Samples that cannot be read are silence, logged once.
     - Stop releases every queued buffer. The console's own behavior is not confirmed; this one never leaves a program waiting.
-    - `audout:a` and `audout:d` went away with 11.0.0 and are not registered. `audren:u` comes next.
+    - `audout:a` and `audout:d` went away with 11.0.0 and are not registered.
+
+    *As landed (v3.82).* `services/audio/audren.{h,c}`: `audren:u` with `IAudioRenderer` and `IAudioDevice`, for clients of revisions 1 to 4 (libnx uses 4). `audio_renderer.{h,c}` takes RequestUpdate's description and renders a tick from it: up to 256 voices of 16-bit PCM or ADPCM, resampled, with their biquad filters, through submixes and the final mix to one device sink; `audren_wire.h` has the layouts. An update is checked whole before anything changes. The event is signaled at every tick while the renderer is started, which is what paces a program's audio thread. Deviations, each logged once:
+    - Later revisions are refused, so programs built for newer firmware than 4.x may get no sound. They change the layouts and are a later change.
+    - Effects do nothing: sound passes through unchanged. Sound that goes to a splitter is silent, circular buffer sinks are ignored.
+    - Resampling is a cubic through four samples (§14) and not the console's filter, whose tables are firmware data.
+    - Memory pools are answered and not enforced, no voice is dropped, and performance data is empty.
+    - The names of the three audio devices are not confirmed on a console.
 11. **`time:`** — IStaticService (backed by virtual time, §7)
 
     *As landed (v3.65).* `services/time/`: `time:u` with its clocks, `ITimeZoneService` and the shared memory libnx reads the time from since 6.0. The steady clock counts virtual seconds since the program was loaded. The user, network and local clocks are that plus one offset. The core reads no host clock (§3), so the platform passes the wall clock in: the web's CPU worker does after every load and resume, because virtual time stands still while paused. Without it the clocks start at 2020-01-01, which keeps the CLI and the tests repeatable. Deviations:
@@ -2974,7 +2981,7 @@ Build-verified: both the `native-noop` and `web` presets configure, compile, and
 - [ ] Black output from the NVDEC/VIC stub: read the command buffers far enough to find the output surface (§13; zeroed NV12 shows as green)
 - [x] **vi: + buffer queue (nvnflinger)** — the present contract; without it Phase 4 has no screen. *v3.64: §12 item 7 and §13, as landed. Frames are copied by the CPU; composition of several layers is not done.*
 - [x] fsp-srv (RomFS on decrypted input), hid: **shared-memory writer (N independent npads + style bits — enables same-console multiplayer, §20)**, applet, time (virtual-time-backed). *v3.65: applet and time have landed, with the `set:sys` and `apm` commands and the shared memory SVCs libnx needs (§12 items 8 and 11, as landed). v3.66: fsp-srv and hid complete the box (§12 item 5 and "hid: is a shared-memory service"). Motion, an SD card and saves are not in it.*
-- [x] Audio ring + AudioWorkletProcessor output (§14). *v3.81, with `audout:u` (§12 item 10) and sound capture in voland-cli (§17). The audio renderer, `audren:u`, is next.*
+- [x] Audio ring + AudioWorkletProcessor output (§14). *v3.81, with `audout:u` (§12 item 10) and sound capture in voland-cli (§17). v3.82: the audio renderer, `audren:u`.*
 - [ ] Cycles-per-instruction ratio, measured on the first titles that boot (§7)
 
 ### Phase 5 — Playable Core (+ Compatibility Database)
@@ -3106,9 +3113,13 @@ The format of this register is "what could go wrong," not "what will go wrong." 
 
 ---
 
-*Document version: 3.81.0*
+*Document version: 3.82.0*
 *Last updated: December 2026*
 *Maintained by: proxy-alt and Null6598*
+
+### Changelog v3.81 → v3.82 (summary)
+
+- **§12: `audren:u`**, the audio renderer: voices, submixes and a device sink, for revisions 1 to 4. *Deviations:* no effects, splitters or circular buffer sinks; Voland's own resampling filter.
 
 ### Changelog v3.80 → v3.81 (summary)
 

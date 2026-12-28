@@ -232,7 +232,7 @@ endforeach()
 
 # The services libnx opens before main (§12), and shared memory (§4).
 foreach(startup_test shared_memory_test set_sys_test apm_test applet_test time_test
-        fsp_test hid_test audout_test)
+        fsp_test hid_test audout_test audio_renderer_test audren_test)
   add_executable(${startup_test} ${startup_test}.c)
   target_link_libraries(${startup_test} PRIVATE switch_core loader_fixtures)
   add_test(NAME ${startup_test} COMMAND ${startup_test})
