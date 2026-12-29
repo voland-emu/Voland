@@ -35,6 +35,7 @@
     "src/**/*",
     "bindings/**/*",
     "workers/**/*",
+    "worklets/**/*",
     "shared-workers/**/*",
     "sw.ts"
   ]

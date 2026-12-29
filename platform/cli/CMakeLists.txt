@@ -2,6 +2,7 @@
 # that the tests can drive the program in process, and a main().
 
 add_library(voland_cli STATIC
+  audio_capture.c
   cli.c
   file_source.c
   frame_image.c

@@ -68,6 +68,9 @@ typedef struct Cli_Options {
   bool has_expected_hash;
   Frame_Hash expected_hash;
   const char *dump_path; /* points into argv; NULL if not given */
+  bool has_expected_audio_hash;
+  Frame_Hash expected_audio_hash;
+  const char *audio_dump_path; /* as dump_path */
   Log_Level log_level;
 } Cli_Options;
 

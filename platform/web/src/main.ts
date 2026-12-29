@@ -6,17 +6,18 @@
  * path means the black screen appears immediately and the UI chunk only
  * loads once the core has actually come up.
  *
- * There is no Audio Worker (§14) - the audio ring is drained directly by
- * an AudioWorkletProcessor once DSP HLE exists (Phase 4). Phase 0 only
- * needs the CPU and GPU workers to validate the boot path end to end.
+ * There is no Audio Worker (§14): an AudioWorkletProcessor takes the sound
+ * out of the audio ring itself (audio.ts).
  */
 
 import type { CPUToMainMessage, GPUToMainMessage, MainToCPUMessage, MainToGPUMessage } from "@bindings/protocol";
+import { audioRingStatus, audioRingViews } from "@bindings/audio_ring";
 import { CONTROL_VT_MS_WORD, controlRegionView, type MemoryLayout } from "@bindings/layout";
 import { FRAMEBUFFER_CONSUME_WORD, FRAMEBUFFER_PUBLISH_WORD, framebufferWords } from "@bindings/framebuffer";
+import { startAudio, type AudioOutput } from "./audio";
 import { detectCapabilities, type PlatformCapabilities } from "./capabilities";
 import { STOP_REASON_NAMES, StopReason } from "./driver";
-import { publishBootMilestone, publishDriverEnd, publishDriverHooks, publishFrameHooks, publishGpuCommands, publishLayoutMilestone } from "./e2e-hooks";
+import { publishAudioHook, publishBootMilestone, publishDriverEnd, publishDriverHooks, publishFrameHooks, publishGpuCommands, publishLayoutMilestone } from "./e2e-hooks";
 import { startInputCapture, type InputCapture } from "./input-capture";
 import { RESULT_OK, type LoadResult } from "./load-error";
 import { appendLogLine, setStatus } from "./log";
@@ -166,6 +167,7 @@ async function boot(): Promise<BootResult | null> {
   let layout:       MemoryLayout | null = null;
   let hasPresented = false;
   let input: InputCapture | null = null;
+  let audio: Promise<AudioOutput | null> | null = null;
   const pendingLoads: Array<(result: LoadResult) => void> = [];
 
   function slotGlyph(slot: Slot): string {
@@ -183,6 +185,9 @@ async function boot(): Promise<BootResult | null> {
         appendLogLine("info", `layout handshake: guestRamBase=0x${layout.guestRamBase.toString(16)}`);
         publishLayoutMilestone(layout.guestRamSize);
         input = startInputCapture(memory, layout);
+        audio = startAudio(memory.buffer, layout);
+        const ring = audioRingViews(memory.buffer, layout.audioRingBase);
+        publishAudioHook(() => audioRingStatus(ring));
         const control = controlRegionView(memory, layout);
         publishDriverHooks(
           () => Atomics.load(control, CONTROL_VT_MS_WORD) >>> 0,
@@ -273,6 +278,7 @@ async function boot(): Promise<BootResult | null> {
   document.addEventListener("visibilitychange", () => {
     const msg: MainToCPUMessage = { type: document.hidden ? "pause" : "resume" };
     cpuWorker.postMessage(msg);
+    void audio?.then((output) => (document.hidden ? output?.suspend() : output?.resume()));
   });
 
   // TypeScript's control flow analysis doesn't see assignments made inside

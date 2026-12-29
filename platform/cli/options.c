@@ -17,6 +17,9 @@ static const char k_usage[] =
     "  --frames N         stop once the guest has shown N frames\n"
     "  --max-ms N         limit in virtual milliseconds (default 60000)\n"
     "  --aslr-seed N      randomize the address space from this seed (default 0: off)\n"
+    "  --dump-audio PATH  write the sound as a WAV file\n"
+    "  --expect-audio-hash HEX\n"
+    "                     the sound's samples must have this SHA-256\n"
     "\n"
     "both:\n"
     "  --renderer NAME    none (default) or webgpu\n"
@@ -36,6 +39,8 @@ typedef enum Option_Id {
   OPTION_EXPECT_HASH,
   OPTION_DUMP_FRAME,
   OPTION_LOG,
+  OPTION_DUMP_AUDIO,
+  OPTION_EXPECT_AUDIO_HASH,
   OPTION_COUNT,
 } Option_Id;
 
@@ -53,6 +58,8 @@ static const Option_Spec k_options[OPTION_COUNT] = {
     [OPTION_EXPECT_HASH] = {"--expect-hash", false},
     [OPTION_DUMP_FRAME] = {"--dump-frame", false},
     [OPTION_LOG] = {"--log", false},
+    [OPTION_DUMP_AUDIO] = {"--dump-audio", true},
+    [OPTION_EXPECT_AUDIO_HASH] = {"--expect-audio-hash", true},
 };
 
 /* Index is the enum value. */
@@ -138,6 +145,12 @@ static bool set_option(Cli_Options *options, Option_Id id, const char *value) {
       if (!parse_name(value, k_log_levels, COUNT_OF(k_log_levels), &name)) return false;
       options->log_level = (Log_Level)name;
       return true;
+    case OPTION_DUMP_AUDIO:
+      options->audio_dump_path = value;
+      return value[0] != '\0';
+    case OPTION_EXPECT_AUDIO_HASH:
+      options->has_expected_audio_hash = frame_hash_parse(value, &options->expected_audio_hash);
+      return options->has_expected_audio_hash;
     case OPTION_COUNT: break;
   }
   return false;

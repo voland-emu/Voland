@@ -24,6 +24,13 @@ add_executable(framebuffer_test framebuffer_test.c)
 target_link_libraries(framebuffer_test PRIVATE switch_core Threads::Threads)
 add_test(NAME framebuffer_test COMMAND framebuffer_test)
 
+# core/audio (§14): the ring, the sample arithmetic, the 5 ms ticks.
+foreach(audio_test audio_ring_test audio_dsp_test audio_output_test)
+  add_executable(${audio_test} ${audio_test}.c)
+  target_link_libraries(${audio_test} PRIVATE switch_core Threads::Threads)
+  add_test(NAME ${audio_test} COMMAND ${audio_test})
+endforeach()
+
 # GPU completion ring (§13): the stress test runs a producer thread.
 add_executable(completion_test completion_test.c)
 target_link_libraries(completion_test PRIVATE switch_core Threads::Threads)
@@ -78,14 +85,15 @@ foreach(cli_unit_test cli_options_test frame_image_test file_source_test runner_
   add_test(NAME ${cli_unit_test} COMMAND ${cli_unit_test})
 endforeach()
 
-# The programs of gpu_program.h, gpu_loop_program.h and gpu_draw_program.h as
-# the browser test reads them (§13). After changing one: gpu_program_test --write
+# The programs of gpu_program.h, gpu_loop_program.h, gpu_draw_program.h and
+# tone_program.h as the browser tests read them (§13, §14). After changing one: gpu_program_test --write
 add_executable(gpu_program_test gpu_program_test.c)
 target_link_libraries(gpu_program_test PRIVATE switch_core loader_fixtures)
 target_compile_definitions(gpu_program_test PRIVATE
   GPU_PROGRAM_TEXT="${CMAKE_CURRENT_SOURCE_DIR}/gpu_program.txt"
   GPU_LOOP_PROGRAM_TEXT="${CMAKE_CURRENT_SOURCE_DIR}/gpu_loop_program.txt"
   GPU_DRAW_PROGRAM_TEXT="${CMAKE_CURRENT_SOURCE_DIR}/gpu_draw_program.txt"
+  TONE_LOOP_PROGRAM_TEXT="${CMAKE_CURRENT_SOURCE_DIR}/tone_loop_program.txt"
   $<$<C_COMPILER_ID:MSVC>:_CRT_SECURE_NO_WARNINGS>)
 add_test(NAME gpu_program_test COMMAND gpu_program_test)
 
@@ -224,7 +232,7 @@ endforeach()
 
 # The services libnx opens before main (§12), and shared memory (§4).
 foreach(startup_test shared_memory_test set_sys_test apm_test applet_test time_test
-        fsp_test hid_test)
+        fsp_test hid_test audout_test)
   add_executable(${startup_test} ${startup_test}.c)
   target_link_libraries(${startup_test} PRIVATE switch_core loader_fixtures)
   add_test(NAME ${startup_test} COMMAND ${startup_test})

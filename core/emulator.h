@@ -9,6 +9,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "audio/audio_output.h"
 #include "common/arena.h"
 #include "common/layout.h"
 #include "common/result.h"
@@ -23,6 +24,7 @@
 #include "hle/loader/nca_parse.h"
 #include "hle/services/apm/apm.h"
 #include "hle/services/applet/applet.h"
+#include "hle/services/audio/audout.h"
 #include "hle/services/fsp/fsp_srv.h"
 #include "hle/services/hid/hid.h"
 #include "hle/services/nvdrv/nvdrv.h"
@@ -70,14 +72,16 @@ typedef struct Emulator
    * Several hundred KiB, so they live in an arena made at emulator_create()
    * rather than in this struct, which callers put on the stack. Reset on
    * unload. The scheduler's round handler drains nvdrv's completions, runs
-   * vi's vsync, then takes hid's samples; its deadline handler answers the
-   * earlier of vi's and hid's deadlines. */
+   * vi's vsync, takes hid's samples, then makes a tick of sound; its deadline
+   * handler answers the earliest of their deadlines. */
   Arena service_arena;
   Nvdrv_Context *nvdrv;
   VI_Context *vi;
   APM_Context *apm;
   Applet_Context *applet;
   Hid_Context *hid;
+  Audio_Output *audio_output; /* the audio ring's producer (§14) */
+  Audout_Context *audout;
   Time_Context *time;
   FSP_Context *fsp;
 

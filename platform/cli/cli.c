@@ -5,6 +5,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "audio/audio_ring.h"
+#include "audio_capture.h"
 #include "common/layout.h"
 #include "emulator.h"
 #include "file_source.h"
@@ -14,6 +16,8 @@
 #include "options.h"
 #include "runner.h"
 
+#define MS_PER_SECOND 1000u
+
 /* What one command holds while it runs. */
 typedef struct Session {
   const Cli_Options *options;
@@ -22,6 +26,7 @@ typedef struct Session {
   Offscreen *offscreen; /* NULL without a renderer */
   uint8_t *pixels;      /* the last frame, room for the largest one */
   Frame_Image image;    /* over `pixels`; pixels NULL while there is none */
+  Audio_Capture *audio; /* NULL unless an option asks for the sound */
   bool gpu_failed;
 } Session;
 
@@ -98,6 +103,27 @@ static Cli_Exit finish_frame(Session *session, Cli_Exit code) {
   return CLI_EXIT_OK;
 }
 
+/* Goes on with the report line. */
+static void report_audio(Session *session, uint64_t frames, const Frame_Hash *hash) {
+  char text[FRAME_HASH_HEX_BYTES];
+  frame_hash_format(hash, text);
+  fprintf(session->out, " audio_ms=%" PRIu64 " audio_hash=%s",
+          frames * MS_PER_SECOND / AUDIO_RING_SAMPLE_RATE_HZ, text);
+}
+
+/* As for the frame, the run's own verdict wins. */
+static Cli_Exit check_audio(const Session *session, Cli_Exit code, const Frame_Hash *hash) {
+  const Cli_Options *options = session->options;
+  if (code != CLI_EXIT_OK || !options->has_expected_audio_hash ||
+      frame_hash_equal(hash, &options->expected_audio_hash)) {
+    return code;
+  }
+  char text[FRAME_HASH_HEX_BYTES];
+  frame_hash_format(&options->expected_audio_hash, text);
+  fprintf(session->err, "voland-cli: audio hash mismatch, expected %s\n", text);
+  return CLI_EXIT_HASH_MISMATCH;
+}
+
 static const char *stop_reason_name(Scheduler_Stop_Reason reason) {
   switch (reason) {
     case SCHEDULER_STOP_FAULT: return "fault";
@@ -129,12 +155,25 @@ static Cli_Exit run_loaded(Session *session, Emulator *emulator) {
                                 .frame_handler = keep_frame,
                                 .frame_userdata = session,
                                 .gpu_handler = session->offscreen ? run_gpu : NULL,
-                                .gpu_userdata = session};
+                                .gpu_userdata = session,
+                                .audio_handler = session->audio ? audio_capture_drain : NULL,
+                                .audio_userdata = session->audio};
   Runner_Result result;
   const Error error = runner_run(emulator, &config, &result);
   if (!error_is_ok(error)) return fail(session, CLI_EXIT_HOST_ERROR, "run", error.message);
   if (session->gpu_failed) {
     return fail(session, CLI_EXIT_RENDER_FAILED, "GPU commands", result.handler_error.message);
+  }
+  if (result.outcome == RUNNER_HANDLER_FAILED) {
+    return fail(session, CLI_EXIT_HOST_ERROR, "recording the sound", result.handler_error.message);
+  }
+  uint64_t audio_frames = 0;
+  Frame_Hash audio_hash = {{0}};
+  if (session->audio) {
+    const Error finished = audio_capture_finish(session->audio, &audio_frames, &audio_hash);
+    if (!error_is_ok(finished)) {
+      return fail(session, CLI_EXIT_HOST_ERROR, "recording the sound", finished.message);
+    }
   }
   fprintf(session->out, "outcome=%s frames=%" PRIu32 " virtual_ms=%" PRIu64,
           runner_outcome_name(result.outcome), result.frames, result.virtual_ms);
@@ -142,7 +181,24 @@ static Cli_Exit run_loaded(Session *session, Emulator *emulator) {
     fprintf(session->out, " reason=%s pc=0x%" PRIx64 " thread=%" PRIu64,
             stop_reason_name(result.stop_reason), result.stop_pc, result.stop_thread_id);
   }
-  return finish_frame(session, run_verdict(options, result.outcome));
+  if (session->audio) report_audio(session, audio_frames, &audio_hash);
+  const Cli_Exit code = finish_frame(session, run_verdict(options, result.outcome));
+  return session->audio ? check_audio(session, code, &audio_hash) : code;
+}
+
+static Cli_Exit run_with_audio(Session *session, Emulator *emulator) {
+  const Cli_Options *options = session->options;
+  if (options->audio_dump_path || options->has_expected_audio_hash) {
+    const Error error = audio_capture_create(options->audio_dump_path, &session->audio);
+    if (!error_is_ok(error)) {
+      return fail(session, CLI_EXIT_HOST_ERROR,
+                  options->audio_dump_path ? options->audio_dump_path : "sound", error.message);
+    }
+  }
+  const Cli_Exit code = run_loaded(session, emulator);
+  audio_capture_destroy(session->audio);
+  session->audio = NULL;
+  return code;
 }
 
 static Cli_Exit command_run(Session *session) {
@@ -163,7 +219,7 @@ static Cli_Exit command_run(Session *session) {
   if (session->offscreen) error = emulator_set_external_gpu(&emulator, true);
   if (error_is_ok(error)) error = emulator_load_program(&emulator, &file.source, options->aslr_seed);
   const Cli_Exit code =
-      error_is_ok(error) ? run_loaded(session, &emulator)
+      error_is_ok(error) ? run_with_audio(session, &emulator)
                          : fail(session, CLI_EXIT_LOAD_FAILED, options->input_path, error.message);
   emulator_destroy(&emulator);
   file_source_close(&file); /* the program read it while it ran */

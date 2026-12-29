@@ -6,8 +6,6 @@
 #include "common/assert.h"
 
 /* FIPS 180-4 sections 4.1.2, 4.2.2, 5.3.3 and 6.2. */
-#define SHA_BLOCK_BYTES 64u
-#define SHA_STATE_WORDS 8u
 #define SHA_ROUNDS 64u
 #define SHA_LENGTH_OFFSET 56u /* the message length in bits ends the last block */
 #define SHA_PAD_BYTE 0x80u
@@ -24,13 +22,6 @@ static const uint32_t k_round[SHA_ROUNDS] = {
     0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u,
     0xc67178f2u};
 
-typedef struct Sha {
-  uint32_t state[SHA_STATE_WORDS];
-  uint8_t block[SHA_BLOCK_BYTES];
-  uint32_t used;   /* bytes of `block` filled */
-  uint64_t length; /* bytes so far */
-} Sha;
-
 static uint32_t rotr(uint32_t x, uint32_t n) { return x >> n | x << (32u - n); }
 
 static uint32_t load_be32(const uint8_t *p) {
@@ -44,7 +35,7 @@ static void store_be32(uint8_t *p, uint32_t v) {
   p[3] = (uint8_t)v;
 }
 
-static void sha_block(uint32_t state[SHA_STATE_WORDS], const uint8_t *block) {
+static void sha_block(uint32_t state[FRAME_HASH_STATE_WORDS], const uint8_t *block) {
   uint32_t w[SHA_ROUNDS];
   for (uint32_t t = 0; t < 16u; t++) w[t] = load_be32(block + 4u * t);
   for (uint32_t t = 16u; t < SHA_ROUNDS; t++) {
@@ -78,51 +69,51 @@ static void sha_block(uint32_t state[SHA_STATE_WORDS], const uint8_t *block) {
   state[7] += h;
 }
 
-static void sha_begin(Sha *sha) {
-  static const uint32_t initial[SHA_STATE_WORDS] = {0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u,
+void frame_hasher_begin(Frame_Hasher *sha) {
+  static const uint32_t initial[FRAME_HASH_STATE_WORDS] = {0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u,
                                                     0xa54ff53au, 0x510e527fu, 0x9b05688cu,
                                                     0x1f83d9abu, 0x5be0cd19u};
   memset(sha, 0, sizeof *sha);
   memcpy(sha->state, initial, sizeof initial);
 }
 
-static void sha_update(Sha *sha, const void *data, size_t size) {
+void frame_hasher_add(Frame_Hasher *sha, const void *data, size_t size) {
   const uint8_t *bytes = data;
   sha->length += size;
   while (size > 0) {
-    const size_t space = SHA_BLOCK_BYTES - sha->used;
+    const size_t space = FRAME_HASH_BLOCK_BYTES - sha->used;
     const size_t take = size < space ? size : space;
     memcpy(sha->block + sha->used, bytes, take);
     sha->used += (uint32_t)take;
     bytes += take;
     size -= take;
-    if (sha->used == SHA_BLOCK_BYTES) {
+    if (sha->used == FRAME_HASH_BLOCK_BYTES) {
       sha_block(sha->state, sha->block);
       sha->used = 0;
     }
   }
 }
 
-static Frame_Hash sha_end(Sha *sha) {
+Frame_Hash frame_hasher_end(Frame_Hasher *sha) {
   const uint64_t bits = sha->length * 8u;
-  static const uint8_t padding[SHA_BLOCK_BYTES] = {SHA_PAD_BYTE};
+  static const uint8_t padding[FRAME_HASH_BLOCK_BYTES] = {SHA_PAD_BYTE};
   const uint32_t target = sha->used < SHA_LENGTH_OFFSET ? SHA_LENGTH_OFFSET
-                                                        : SHA_BLOCK_BYTES + SHA_LENGTH_OFFSET;
-  sha_update(sha, padding, target - sha->used);
+                                                        : FRAME_HASH_BLOCK_BYTES + SHA_LENGTH_OFFSET;
+  frame_hasher_add(sha, padding, target - sha->used);
   uint8_t length[8];
   store_be32(length, (uint32_t)(bits >> 32));
   store_be32(length + 4, (uint32_t)bits);
-  sha_update(sha, length, sizeof length);
+  frame_hasher_add(sha, length, sizeof length);
   Frame_Hash hash;
-  for (uint32_t i = 0; i < SHA_STATE_WORDS; i++) store_be32(hash.bytes + 4u * i, sha->state[i]);
+  for (uint32_t i = 0; i < FRAME_HASH_STATE_WORDS; i++) store_be32(hash.bytes + 4u * i, sha->state[i]);
   return hash;
 }
 
 Frame_Hash frame_hash_bytes(const void *data, size_t size) {
-  Sha sha;
-  sha_begin(&sha);
-  if (size > 0) sha_update(&sha, data, size);
-  return sha_end(&sha);
+  Frame_Hasher sha;
+  frame_hasher_begin(&sha);
+  if (size > 0) frame_hasher_add(&sha, data, size);
+  return frame_hasher_end(&sha);
 }
 
 #define PPM_HEADER_BYTES 40u /* "P6\n", two u32, "\n255\n" */
@@ -154,7 +145,7 @@ static bool emit_image(const Frame_Image *image, Emit emit, void *sink) {
 }
 
 static bool emit_to_hash(void *sink, const void *data, size_t size) {
-  sha_update(sink, data, size);
+  frame_hasher_add(sink, data, size);
   return true;
 }
 
@@ -169,10 +160,10 @@ static void check_image(const Frame_Image *image) {
 
 Frame_Hash frame_image_hash(const Frame_Image *image) {
   check_image(image);
-  Sha sha;
-  sha_begin(&sha);
+  Frame_Hasher sha;
+  frame_hasher_begin(&sha);
   (void)emit_image(image, emit_to_hash, &sha);
-  return sha_end(&sha);
+  return frame_hasher_end(&sha);
 }
 
 Error frame_image_write_ppm(const Frame_Image *image, const char *path) {

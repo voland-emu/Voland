@@ -8,6 +8,8 @@
  * window.__VOLAND_MEMORY__ / __VOLAND_TRACE_METADATA__).
  */
 
+import type { AudioRingStatus } from "@bindings/audio_ring";
+
 export interface VolandE2EBootMilestone {
   readonly crossOriginIsolated: boolean;
   readonly allocatedMemoryBytes: number;
@@ -22,6 +24,8 @@ export interface VolandE2EBootMilestone {
   readonly frameCounters?: () => { readonly published: number; readonly consumed: number };
   /** Asks the core for one diagnostic frame. */
   readonly publishTestFrame?: () => void;
+  /** §14 audio ring: its header, read from shared memory. */
+  readonly audioRing?: () => AudioRingStatus;
   /** How the driver last ended: "halted", or "stopped:<reason>". */
   readonly driverEnd?: string;
   /** "renderer" once the GPU worker carries out the GPU commands (§13); the
@@ -61,6 +65,12 @@ export function publishFrameHooks(
   const boot = window.__VOLAND_E2E__;
   if (!boot) return;
   window.__VOLAND_E2E__ = { ...boot, frameCounters, publishTestFrame };
+}
+
+export function publishAudioHook(audioRing: () => AudioRingStatus): void {
+  const boot = window.__VOLAND_E2E__;
+  if (!boot) return;
+  window.__VOLAND_E2E__ = { ...boot, audioRing };
 }
 
 export function publishGpuCommands(gpuCommands: "renderer"): void {

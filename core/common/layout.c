@@ -175,6 +175,7 @@ Error layout_create(void) {
 
   /* No frame pending: publish == consume, and no stale slot metadata (§6). */
   memset(framebuffer, 0, LAYOUT_FRAMEBUFFER_HEADER_BYTES);
+  memset(audio_ring, 0, LAYOUT_AUDIO_RING_HEADER_BYTES);
   /* No GPU commands, and no version until gpu_ring_reset (gpu/command_stream.h). */
   memset(gpu_ring, 0, LAYOUT_GPU_RING_HEADER_BYTES);
   /* An empty completion ring (gpu/completion.h). */

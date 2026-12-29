@@ -20,6 +20,8 @@ typedef struct Service_Contexts {
   Applet_Context applet;
   Time_Context time;
   Hid_Context hid;
+  Audio_Output audio_output;
+  Audout_Context audout;
   FSP_Context fsp;
 } Service_Contexts;
 
@@ -32,9 +34,11 @@ static bool create_services(Emulator* out) {
   out->applet = ARENA_ALLOC(&out->service_arena, Applet_Context);
   out->time = ARENA_ALLOC(&out->service_arena, Time_Context);
   out->hid = ARENA_ALLOC(&out->service_arena, Hid_Context);
+  out->audio_output = ARENA_ALLOC(&out->service_arena, Audio_Output);
+  out->audout = ARENA_ALLOC(&out->service_arena, Audout_Context);
   out->fsp = ARENA_ALLOC(&out->service_arena, FSP_Context);
   if (!out->nvdrv || !out->vi || !out->apm || !out->applet || !out->time || !out->hid ||
-      !out->fsp) {
+      !out->audio_output || !out->audout || !out->fsp) {
     return false;
   }
 
@@ -44,12 +48,15 @@ static bool create_services(Emulator* out) {
   applet_init(out->applet, &out->hle, out->vi);
   time_service_init(out->time, &out->hle);
   hid_init(out->hid, &out->hle);
+  audio_output_init(out->audio_output);
+  audout_init(out->audout, &out->hle);
   fsp_init(out->fsp, &out->hle);
   const Error registered[] = {
       nvdrv_register(out->nvdrv, &out->sm),         vi_register(out->vi, &out->sm),
       apm_register(out->apm, &out->sm),             applet_register(out->applet, &out->sm),
       time_service_register(out->time, &out->sm),   set_sys_register(&out->sm),
       hid_register(out->hid, &out->sm),             fsp_register(out->fsp, &out->sm),
+      audout_register(out->audout, &out->sm, out->audio_output),
   };
   for (size_t i = 0; i < sizeof(registered) / sizeof(registered[0]); i++) {
     SWITCH_ASSERT_ALWAYS(error_is_ok(registered[i]), "a service did not register with a new sm");
@@ -159,24 +166,33 @@ static uint64_t program_core_mask(const NPDM* npdm) {
 }
 
 /* Scheduler_Round_Handler (§13): GPU work is done and reaches the guest, then
- * the vsync, which may be waiting for that work, then the controllers. */
+ * the vsync, which may be waiting for that work, then the controllers, then
+ * sound. */
 static void run_devices(Scheduler* sched, void* userdata) {
   Emulator* emulator = userdata;
   nvdrv_update(emulator->nvdrv, scheduler_now(sched));
   vi_update(emulator->vi, scheduler_now(sched));
   hid_update(emulator->hid, scheduler_now(sched));
+  audio_output_update(emulator->audio_output, scheduler_now(sched));
 }
 
 /* Scheduler_Deadline_Handler: idle time is not skipped past a vsync, nor
- * past a controller sample that something waits for, nor while pushbuffers
- * are left to decode. */
+ * past a controller sample that something waits for, a tick of sound while
+ * something plays, nor while pushbuffers are left to decode. */
 static uint64_t next_device_deadline(const Scheduler* sched, void* userdata) {
   const Emulator* emulator = userdata;
-  const uint64_t vsync = vi_next_deadline(emulator->vi, scheduler_now(sched));
-  const uint64_t sample = hid_next_deadline(emulator->hid, scheduler_now(sched));
-  const uint64_t decoding = nvdrv_next_deadline(emulator->nvdrv, scheduler_now(sched));
-  const uint64_t device = vsync < sample ? vsync : sample;
-  return decoding < device ? decoding : device;
+  const uint64_t now = scheduler_now(sched);
+  const uint64_t deadlines[] = {
+      vi_next_deadline(emulator->vi, now),
+      hid_next_deadline(emulator->hid, now),
+      nvdrv_next_deadline(emulator->nvdrv, now),
+      audio_output_next_deadline(emulator->audio_output, now),
+  };
+  uint64_t earliest = SCHEDULER_NO_DEADLINE;
+  for (size_t i = 0; i < sizeof(deadlines) / sizeof(deadlines[0]); i++) {
+    if (deadlines[i] < earliest) earliest = deadlines[i];
+  }
+  return earliest;
 }
 
 /* §7: a scheduler for the program's cores, with the main thread (the
@@ -248,6 +264,8 @@ static void reset_threads(Emulator* emulator) {
   apm_reset(emulator->apm);
   time_service_reset(emulator->time);
   hid_reset(emulator->hid);
+  audout_reset(emulator->audout);
+  audio_output_reset(emulator->audio_output);
   hle_reset_process_state(&emulator->hle);
   fsp_reset(emulator->fsp);
   memset(&emulator->main_thread, 0, sizeof(emulator->main_thread));
