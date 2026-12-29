@@ -22,6 +22,7 @@ typedef struct Service_Contexts {
   Hid_Context hid;
   Audio_Output audio_output;
   Audout_Context audout;
+  Audren_Context audren;
   FSP_Context fsp;
 } Service_Contexts;
 
@@ -36,9 +37,10 @@ static bool create_services(Emulator* out) {
   out->hid = ARENA_ALLOC(&out->service_arena, Hid_Context);
   out->audio_output = ARENA_ALLOC(&out->service_arena, Audio_Output);
   out->audout = ARENA_ALLOC(&out->service_arena, Audout_Context);
+  out->audren = ARENA_ALLOC(&out->service_arena, Audren_Context);
   out->fsp = ARENA_ALLOC(&out->service_arena, FSP_Context);
   if (!out->nvdrv || !out->vi || !out->apm || !out->applet || !out->time || !out->hid ||
-      !out->audio_output || !out->audout || !out->fsp) {
+      !out->audio_output || !out->audout || !out->audren || !out->fsp) {
     return false;
   }
 
@@ -50,6 +52,7 @@ static bool create_services(Emulator* out) {
   hid_init(out->hid, &out->hle);
   audio_output_init(out->audio_output);
   audout_init(out->audout, &out->hle);
+  audren_init(out->audren, &out->hle);
   fsp_init(out->fsp, &out->hle);
   const Error registered[] = {
       nvdrv_register(out->nvdrv, &out->sm),         vi_register(out->vi, &out->sm),
@@ -57,6 +60,7 @@ static bool create_services(Emulator* out) {
       time_service_register(out->time, &out->sm),   set_sys_register(&out->sm),
       hid_register(out->hid, &out->sm),             fsp_register(out->fsp, &out->sm),
       audout_register(out->audout, &out->sm, out->audio_output),
+      audren_register(out->audren, &out->sm, out->audio_output),
   };
   for (size_t i = 0; i < sizeof(registered) / sizeof(registered[0]); i++) {
     SWITCH_ASSERT_ALWAYS(error_is_ok(registered[i]), "a service did not register with a new sm");
@@ -265,6 +269,7 @@ static void reset_threads(Emulator* emulator) {
   time_service_reset(emulator->time);
   hid_reset(emulator->hid);
   audout_reset(emulator->audout);
+  audren_reset(emulator->audren);
   audio_output_reset(emulator->audio_output);
   hle_reset_process_state(&emulator->hle);
   fsp_reset(emulator->fsp);

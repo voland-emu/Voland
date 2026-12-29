@@ -25,6 +25,7 @@
 #include "hle/services/apm/apm.h"
 #include "hle/services/applet/applet.h"
 #include "hle/services/audio/audout.h"
+#include "hle/services/audio/audren.h"
 #include "hle/services/fsp/fsp_srv.h"
 #include "hle/services/hid/hid.h"
 #include "hle/services/nvdrv/nvdrv.h"
@@ -82,6 +83,7 @@ typedef struct Emulator
   Hid_Context *hid;
   Audio_Output *audio_output; /* the audio ring's producer (§14) */
   Audout_Context *audout;
+  Audren_Context *audren;
   Time_Context *time;
   FSP_Context *fsp;
 

@@ -4,6 +4,9 @@
 
 #define Q15_BITS 15
 #define Q15_MASK (AUDIO_RESAMPLE_STEP_ONE - 1u)
+#define BIQUAD_BITS 14
+#define ADPCM_BITS 11
+#define ADPCM_ONE (1 << ADPCM_BITS)
 #define GAIN_MINUS_3_DB 23170 /* 2^15 / sqrt(2) */
 
 /* A right shift of a negative value rounds toward minus infinity on every
@@ -73,6 +76,45 @@ void audio_resample(Audio_Resampler *state, uint32_t step, const int32_t *in, in
     }
     state->fraction = (uint32_t)position & Q15_MASK;
     out[i] = interpolate(h, state->fraction);
+  }
+}
+
+void audio_biquad(Audio_Biquad_State *state, const Audio_Biquad *filter, int32_t *samples,
+                  uint32_t count) {
+  int32_t *in = state->in;
+  int32_t *out = state->out;
+  for (uint32_t i = 0; i < count; i++) {
+    const int64_t sum = (int64_t)filter->numerator[0] * samples[i] +
+                        (int64_t)filter->numerator[1] * in[0] +
+                        (int64_t)filter->numerator[2] * in[1] -
+                        (int64_t)filter->denominator[0] * out[0] -
+                        (int64_t)filter->denominator[1] * out[1];
+    in[1] = in[0];
+    in[0] = samples[i];
+    out[1] = out[0];
+    out[0] = saturate_i32(sum >> BIQUAD_BITS);
+    samples[i] = out[0];
+  }
+}
+
+void audio_adpcm_decode(Audio_Adpcm_State *state,
+                        const int16_t coefficients[AUDIO_ADPCM_COEFFICIENTS],
+                        const uint8_t frame[AUDIO_ADPCM_FRAME_BYTES],
+                        int16_t out[AUDIO_ADPCM_FRAME_SAMPLES]) {
+  const uint32_t pair = (uint32_t)(frame[0] >> 4) & (AUDIO_ADPCM_COEFFICIENTS / 2u - 1u);
+  const int32_t scale = 1 << (frame[0] & 0xFu);
+  const int64_t c0 = coefficients[2u * pair];
+  const int64_t c1 = coefficients[2u * pair + 1u];
+  for (uint32_t i = 0; i < AUDIO_ADPCM_FRAME_SAMPLES; i++) {
+    const uint8_t byte = frame[1u + i / 2u];
+    const int32_t nibble = i % 2u == 0 ? byte >> 4 : byte & 0xF;
+    const int32_t delta = (nibble ^ 8) - 8; /* signed */
+    const int64_t sum = (int64_t)delta * scale * ADPCM_ONE + ADPCM_ONE / 2 +
+                        c0 * state->history[0] + c1 * state->history[1];
+    const int64_t sample = sum >> ADPCM_BITS;
+    out[i] = (int16_t)(sample > INT16_MAX ? INT16_MAX : sample < INT16_MIN ? INT16_MIN : sample);
+    state->history[1] = state->history[0];
+    state->history[0] = out[i];
   }
 }
 

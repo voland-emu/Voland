@@ -4,7 +4,7 @@
  * 5 ms of sound to one stereo mix, which is clamped to 16 bits and written to
  * the ring as float.
  *
- * Sources are the audio services: audout, and audren when it lands. The core
+ * Sources are the audio services: audout and audren. The core
  * makes sound in virtual time only. The host's sound clock never reaches the
  * guest: the consumer adapts to the ring (§14, rate control), and a run is
  * the same whether anybody listens or not.

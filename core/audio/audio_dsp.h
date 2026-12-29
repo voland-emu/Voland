@@ -57,6 +57,42 @@ void audio_resample(Audio_Resampler *state, uint32_t step, const int32_t *in, in
                     uint32_t out_count);
 
 /* ------------------------------------------------------------------ */
+/* Biquad filter.                                                      */
+/* ------------------------------------------------------------------ */
+
+typedef struct Audio_Biquad {
+  int16_t numerator[3];   /* Q14 */
+  int16_t denominator[2]; /* Q14, of y[n-1] and y[n-2], a0 being 1 */
+} Audio_Biquad;
+
+typedef struct Audio_Biquad_State {
+  int32_t in[2], out[2]; /* newest first */
+} Audio_Biquad_State;
+
+/* In place; y = (b0 x0 + b1 x1 + b2 x2 - a1 y1 - a2 y2) >> 14, saturated. */
+void audio_biquad(Audio_Biquad_State *state, const Audio_Biquad *filter, int32_t *samples,
+                  uint32_t count);
+
+/* ------------------------------------------------------------------ */
+/* ADPCM: 8-byte frames of 14 samples, a header byte (coefficient pair, */
+/* scale) and 14 signed 4-bit values.                                   */
+/* ------------------------------------------------------------------ */
+
+#define AUDIO_ADPCM_FRAME_BYTES 8u
+#define AUDIO_ADPCM_FRAME_SAMPLES 14u
+#define AUDIO_ADPCM_COEFFICIENTS 16u /* 8 pairs, Q11 */
+
+typedef struct Audio_Adpcm_State {
+  int16_t history[2]; /* newest first */
+} Audio_Adpcm_State;
+
+/* Decodes one frame. */
+void audio_adpcm_decode(Audio_Adpcm_State *state,
+                        const int16_t coefficients[AUDIO_ADPCM_COEFFICIENTS],
+                        const uint8_t frame[AUDIO_ADPCM_FRAME_BYTES],
+                        int16_t out[AUDIO_ADPCM_FRAME_SAMPLES]);
+
+/* ------------------------------------------------------------------ */
 /* Channels.                                                           */
 /* ------------------------------------------------------------------ */
 
