@@ -629,6 +629,39 @@ static void test_depth_compare(void) {
   }
 }
 
+/* A discarded pixel leaves color and depth alone, and one that a loop had to
+ * decide about does, too: 2 is taken from x until it is 1 or less, and what is
+ * below 0 then is discarded. */
+static void test_discard(void) {
+  enum { LOOP = 1 }; /* the instruction */
+  restart();
+  Assembled program;
+  sa_begin_fragment(&program);
+  sa_may_discard(&program);
+  sa_op(&program, SA_IPA_PASS(0, SA_POSITION + 0));
+  sa_op(&program, SA_FADD_I(0, 0, 0xC0000000)); /* - 2 */
+  sa_op(&program, SA_FSETP_I(0, 1, 0, SA_GT, 0x3F800000));
+  sa_op(&program, SA_IF(0, SA_BRA | sa_to(&program, LOOP)));
+  sa_op(&program, SA_FSETP(2, 7, 0, SA_LT, SA_RZ));
+  sa_op(&program, SA_IF(2, SA_KIL));
+  for (uint32_t i = 0; i < 4; i++) sa_op(&program, SA_MOV32I(i, 0x3F800000));
+  sa_op(&program, SA_EXIT);
+  put_program(FRAGMENT_PROGRAM, &program);
+  const float far_away = 0.75f;
+  for (uint32_t p = 0; p < SIZE * SIZE; p++) memcpy(at(DEPTH) + p * 4, &far_away, 4);
+  Draw draw = flat_draw(0.5f);
+  set_depth(&draw, DEPTH, GPU_DRAW_COMPARE_LESS, true);
+  CHECK(draw_alone(&draw));
+  for (uint32_t p = 0; p < SIZE * SIZE; p++) {
+    const uint32_t x = p % SIZE, y = p / SIZE;
+    const bool kept = x > 0 && x % 2 == 0; /* 2.5, 4.5 and so on end at 0.5 */
+    if ((pixel(x, y) != BACKGROUND) != kept || depth_at(DEPTH, x, y) != (kept ? 0.5f : 0.75f)) {
+      fprintf(stderr, "pixel %u, %u is %08x, %f\n", x, y, pixel(x, y), (double)depth_at(DEPTH, x, y));
+      CHECK(false);
+    }
+  }
+}
+
 /* What a depth becomes in memory, and what is compared. */
 static void test_depth_range(void) {
   static const struct {
@@ -3023,6 +3056,7 @@ int main(void) {
   test_viewport_and_scissor();
   test_depth_clip();
   test_depth_compare();
+  test_discard();
   test_depth_range();
   test_depth_memory();
   test_depth_passes();

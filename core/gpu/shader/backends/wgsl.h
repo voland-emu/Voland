@@ -6,7 +6,10 @@
  * its end gives 0. Arithmetic is the host GPU's: NaN payloads, denormals and
  * the last bit of a reciprocal can differ from the Tegra X1's.
  *
- * Comparisons find NaN by its bits, because WGSL may assume that there is none.
+ * Jumps set `next`, the block to go on at. A guarded block k is inside
+ * `if (next <= k)`. A backward jump sets `next` above every block, so that all
+ * pixels reach the loop's one tail, which goes round or leaves. Comparisons
+ * find NaN by its bits, because WGSL may assume that there is none.
  *
  * WGSL refuses textureSample where neighboring pixels may have parted ways.
  * The hardware does not; its mip level is then undefined, as in GLSL. A program

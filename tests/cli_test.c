@@ -26,7 +26,7 @@
 #define GOLDEN "6056b7c29f70ea8661a50700a574faf45bb42d60bb44afe0ec64c90ba681b1e3"
 #define WRONG "0056b7c29f70ea8661a50700a574faf45bb42d60bb44afe0ec64c90ba681b1e3"
 /* gpu_draw_program_pixel's picture, hashed the same way. */
-#define DRAW_GOLDEN "5f3d2fcdb7c8673d75a2a5411214f778c586b8983a9eeef54349edb68ea8d036"
+#define DRAW_GOLDEN "53dbe36ff41d740531025d1c358ba954612e4fcdb849e423eee91e896e912c0a"
 /* tone_program.h's samples, hashed the same way. */
 #define TONE_GOLDEN "99aff49ab1ccccc6579f0303ba5b5c17b505ebe20c62d36b7d2f72b3bb8ddf84"
 #define TEST_FRAME_LINE "outcome=test-frame frames=1 hash=" GOLDEN "\n"

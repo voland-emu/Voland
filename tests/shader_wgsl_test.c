@@ -16,9 +16,12 @@
 #include "gpu/shader/backends/wgsl.h"
 #include "gpu/shader/decompiler.h"
 #include "shader_assembler.h"
+#include "shader_flow.h"
 
 #define SKIP_EXIT_CODE 77
 #define RANDOM_PROGRAMS 400u
+#define FLOW_PROGRAMS 150u
+#define FLOW_LIMIT 300u /* steps, so that none takes long */
 #define CONSTANT_BYTES 256u
 #define READBACK_BYTES 256u
 #define FORMAT WGPUTextureFormat_RGBA32Float
@@ -181,7 +184,12 @@ static WGPUShaderModule compile_text(const Gpu *gpu, uint32_t bytes) {
 static WGPUShaderModule translate(const Gpu *gpu, Shader_Stage stage, const Assembled *program,
                                   const Wgsl_Interface *shape) {
   uint32_t bytes = 0;
-  CHECK_OK(shader_decompile(stage, program->bytes, program->size, &g_program));
+  const Error error = shader_decompile(stage, program->bytes, program->size, &g_program);
+  if (!error_is_ok(error)) {
+    fprintf(stderr, "%s, at 0x%x: 0x%016llx\n", error.message, g_program.failed_offset,
+            (unsigned long long)g_program.failed_word);
+  }
+  CHECK_OK(error);
   CHECK_OK(wgsl_write(&g_program, shape, g_text, sizeof g_text, &bytes));
   WGPUShaderModule module = compile_text(gpu, bytes);
   wgpuInstanceProcessEvents(gpu->instance);
@@ -637,6 +645,101 @@ static void test_conditional_sample(Gpu *gpu) {
   }
 }
 
+/* Loops, early exits and samples by hand. */
+static void test_flow(Gpu *gpu) {
+  static const uint8_t VARYINGS[SHADER_GENERIC_COUNT] = {0};
+  Assembled vertex, fragment;
+  float pixel[4];
+  sa_table_vertex_program(&vertex);
+  for (uint32_t i = 0; i < 2; i++) { /* r0 + 1.5 three times, or with an exit after two */
+    sa_begin_fragment(&fragment);
+    sa_op(&fragment, SA_PBK | sa_to(&fragment, 8));
+    sa_op(&fragment, SA_FADD_C(0, 0, C(0)));
+    sa_op(&fragment, SA_IADD_I(4, 4, 1));
+    sa_op(&fragment, SA_ISETP_I(1, 7, 4, SA_GE, 2)); /* only looked at if i is 1 */
+    sa_op(&fragment, i ? SA_IF(1, SA_EXIT) : SA_NOP);
+    sa_op(&fragment, SA_ISETP_C(0, 7, 4, SA_GE, C(3)));
+    sa_op(&fragment, SA_IF(0, SA_BRK));
+    sa_op(&fragment, SA_BRA | sa_to(&fragment, 1));
+    sa_op(&fragment, SA_MOV_C(1, C(2)));
+    sa_op(&fragment, SA_EXIT);
+    draw_pixel(gpu, &vertex, &fragment, VARYINGS, VERTEX_CONSTANTS, INPUTS, pixel);
+    expect_pixel("loop", pixel, i ? (const float[4]){3, 0, 0, 0} : (const float[4]){4.5f, 4, 0, 0});
+  }
+  for (uint32_t i = 0; i < 2; i++) { /* in a branch, a loop, and where all have met */
+    const uint32_t skips = i ? 0 : 1;
+    sa_begin_fragment(&fragment);
+    sa_op(&fragment, SA_MOV32I(4, 0x3E800000));
+    sa_op(&fragment, SA_MOV32I(5, 0x3E800000));
+    sa_op(&fragment, SA_FSETP_C(0, 1, SA_RZ, SA_LT, C(0))); /* true */
+    sa_op(&fragment, SA_IF(skips, SA_BRA | sa_to(&fragment, 5)));
+    sa_op(&fragment, SA_TEX(0, 4, 6, 0, 1));
+    sa_op(&fragment, SA_TEX(1, 4, 6, 0, 2));
+    sa_op(&fragment, SA_TEX(2, 4, 6, 0, 4));
+    sa_op(&fragment, SA_IADD_I(7, 7, 1));
+    sa_op(&fragment, SA_ISETP_I(2, 7, 7, SA_LT, 3));
+    sa_op(&fragment, SA_IF(2, SA_BRA | sa_to(&fragment, 6)));
+    sa_op(&fragment, SA_TEX(3, 4, 6, 0, 8));
+    sa_op(&fragment, SA_EXIT);
+    draw_pixel(gpu, &vertex, &fragment, VARYINGS, VERTEX_CONSTANTS, INPUTS, pixel);
+    expect_pixel("samples", pixel, (const float[4]){i ? 0.0f : 0.2f, 0.4f, 0.6f, 0.8f});
+  }
+}
+
+/* Random jumps give what flow_run says. Every program ends by turning 15 bits
+ * of its registers into floats, so none may leave early. */
+static void test_random_flow(Gpu *gpu) {
+  static const uint8_t VARYINGS[SHADER_GENERIC_COUNT] = {0};
+  static Flow_Program program;
+  Assembled vertex, fragment;
+  uint64_t random = 0xA0761D6478BD642Full;
+  uint32_t drawn = 0, loops = 0;
+  sa_table_vertex_program(&vertex);
+  for (uint32_t i = 0; drawn < FLOW_PROGRAMS; i++) {
+    if (i % 2 == 0) {
+      flow_make_structured(&program, &random);
+    } else {
+      flow_make_tangle(&program, &random);
+    }
+    for (uint32_t k = 0; k < program.count; k++) {
+      Flow_Instruction *at = &program.code[k];
+      if (at->op != FLOW_EXIT) continue;
+      /* A jump out of a branch would take its address on the stack along. */
+      const bool stays = i % 2 == 0 && k + 1 < program.count;
+      *at = (Flow_Instruction){.op = stays ? FLOW_ADD : FLOW_BRA, .only_if = at->only_if, .to = program.count};
+    }
+    program.code[program.count] = (Flow_Instruction){.op = FLOW_EXIT, .only_if = FLOW_ALWAYS};
+    uint32_t constants[CONSTANT_BYTES / sizeof(uint32_t)] = {0};
+    Flow_State state = {{0}, {0}};
+    for (uint32_t k = 0; k < 3; k++) state.r[k] = (int32_t)(constants[k] = flow_pick(&random, 40));
+    uint64_t hash;
+    if (flow_run(&program, &state, FLOW_LIMIT, &hash) >= FLOW_LIMIT) continue;
+    sa_begin_fragment(&fragment);
+    for (uint32_t k = 0; k < 3; k++) sa_op(&fragment, SA_MOV_C(k, C(k)));
+    flow_assemble(&program, &fragment);
+    for (uint32_t k = 0; k < 4; k++) {
+      sa_op(&fragment, SA_SHL_I(k, k, 17));
+      sa_op(&fragment, SA_SHR_I(k, k, 9));
+      sa_op(&fragment, SA_IADD32I(k, k, 0x3F800000));
+    }
+    sa_op(&fragment, SA_EXIT);
+    const Error error = shader_decompile(SHADER_STAGE_FRAGMENT, fragment.bytes, fragment.size, &g_program);
+    if (i % 2 != 0 && error.code == RESULT_NOT_IMPLEMENTED) continue; /* a loop without an end, not taken */
+    float pixel[4];
+    draw_pixel(gpu, &vertex, &fragment, VARYINGS, VERTEX_CONSTANTS, constants, pixel);
+    for (uint32_t k = 0; k < 4; k++) {
+      uint32_t bits;
+      memcpy(&bits, &pixel[k], sizeof bits);
+      const uint32_t expected = ((uint32_t)state.r[k] << 17 >> 9) + 0x3F800000u;
+      if (bits != expected) fprintf(stderr, "flow %u, r%u: %08x, not %08x\n%s\n", i, k, bits, expected, g_text);
+      CHECK(bits == expected);
+    }
+    loops += strstr(g_text, "loop {") != NULL;
+    drawn++;
+  }
+  printf("[" CHECK_NAME "] %u random programs with jumps drawn, %u with loops\n", drawn, loops);
+}
+
 static void test_random(Gpu *gpu) {
   Assembled program;
   uint64_t state = 0xD1B54A32D192ED03ull;
@@ -690,6 +793,8 @@ int main(void) {
   test_discard(&gpu);
   test_sampling(&gpu);
   test_conditional_sample(&gpu);
+  test_flow(&gpu);
+  test_random_flow(&gpu);
   test_random(&gpu);
   wgpuPipelineLayoutRelease(gpu.layout);
   for (uint32_t i = 0; i < 4; i++) wgpuBindGroupLayoutRelease(gpu.groups[i]);
