@@ -1791,10 +1791,18 @@ Terminology fix carried through the codebase: games contain **Maxwell SASS / NVN
 
 *As landed (v3.73), the translator, for programs that run from top to bottom.* The draws call it (v3.75, under the renderer below).
 
-- **`shader/decompiler.{h,c}`**: microcode to a flat list of operations, plus what the program reads and writes. It knows moves, float and integer arithmetic, shifts, constant buffers, attributes and interpolation. Predicates, branches, discard and everything else but texture sampling (v3.79, below) are refused with the instruction's offset and word, so that a draw is skipped rather than drawn wrongly. Encodings are from envytools and NVIDIA's `cla097sph.h`.
+- **`shader/decompiler.{h,c}`**: microcode to a flat list of operations, plus what the program reads and writes. It knows moves, float and integer arithmetic, shifts, constant buffers, attributes and interpolation. Branches and everything else but texture sampling (v3.79, below), predicates and discard (v3.83, below) are refused with the instruction's offset and word, so that a draw is skipped rather than drawn wrongly. Encodings are from envytools and NVIDIA's `cla097sph.h`.
 - **`shader/backends/wgsl.{h,c}`**: that list as WGSL. Registers are `u32` variables. The guest's viewport is applied in the vertex shader. Attributes and varyings get counted locations, because WebGPU promises 16 and Maxwell has 32.
 - **Differences from the hardware:** NaN payloads, denormals, and the last bit of a reciprocal or a fused multiply-add are the host GPU's. A flat varying takes the first vertex's value, WebGPU's only choice; the draws must refuse the other convention.
 - **Checked** against instructions assembled by hand from the published encodings, and by drawing with the result on a real adapter. No shader from a real compiler has been tried.
+
+*As landed (v3.83), predicates and discard.*
+
+- **Predicates:** FSETP, ISETP and PSETP set them, SEL chooses by one, and any instruction but EXIT can run under one. They are `bool` variables in the WGSL.
+- **NaN** is found by its bits. WGSL may assume that there is none, so its own comparisons cannot be trusted with one.
+- **Discard:** KIL drops the pixel, and the program runs on, as WGSL's `discard` does. That it runs on is how Mesa's compiler uses KIL. A KIL that the program header does not announce is refused.
+- **Sampling under a predicate:** WGSL refuses `textureSample` where neighboring pixels may differ in what they run. The hardware takes it, with an undefined mip level. Such a program turns the check off with `diagnostic(off, derivative_uniformity)`.
+- **Checked** on a real adapter: every comparison code with ordered, equal, infinite and NaN operands, and every way to combine three predicates. No program from a real compiler that uses them has been tried.
 
 ### ASTC texture transcoding
 
@@ -2977,7 +2985,7 @@ Build-verified: both the `native-noop` and `web` presets configure, compile, and
 ### Phase 4 — First Boot
 
 - [x] **GPU command ring** (§13): versioned records, CPU-side decode, GPU-side drain. *v3.69 to v3.72. Draws are recorded since v3.74.*
-- [x] Minimal shader path (stall-on-compile, no cache yet). *v3.73 to v3.75: translator, draw records, renderer (§13, as landed). Programs with branches are still refused, and some blending is skipped. Depth: v3.77. Blending: v3.78. Textures: v3.79 and v3.80.*
+- [x] Minimal shader path (stall-on-compile, no cache yet). *v3.73 to v3.75: translator, draw records, renderer (§13, as landed). Programs with branches are still refused, and some blending is skipped. Depth: v3.77. Blending: v3.78. Textures: v3.79 and v3.80. Predicates and discard: v3.83.*
 - [ ] Black output from the NVDEC/VIC stub: read the command buffers far enough to find the output surface (§13; zeroed NV12 shows as green)
 - [x] **vi: + buffer queue (nvnflinger)** — the present contract; without it Phase 4 has no screen. *v3.64: §12 item 7 and §13, as landed. Frames are copied by the CPU; composition of several layers is not done.*
 - [x] fsp-srv (RomFS on decrypted input), hid: **shared-memory writer (N independent npads + style bits — enables same-console multiplayer, §20)**, applet, time (virtual-time-backed). *v3.65: applet and time have landed, with the `set:sys` and `apm` commands and the shared memory SVCs libnx needs (§12 items 8 and 11, as landed). v3.66: fsp-srv and hid complete the box (§12 item 5 and "hid: is a shared-memory service"). Motion, an SD card and saves are not in it.*
@@ -3113,9 +3121,13 @@ The format of this register is "what could go wrong," not "what will go wrong." 
 
 ---
 
-*Document version: 3.82.0*
+*Document version: 3.83.0*
 *Last updated: December 2026*
 *Maintained by: proxy-alt and Null6598*
+
+### Changelog v3.82 → v3.83 (summary)
+
+- **§13: shaders can compare and discard.** Predicates, FSETP, ISETP, PSETP, SEL and KIL. Branches are still refused.
 
 ### Changelog v3.81 → v3.82 (summary)
 

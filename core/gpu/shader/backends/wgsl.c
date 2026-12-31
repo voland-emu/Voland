@@ -11,6 +11,7 @@
 #define SHIFT_LIMIT 32u
 /* The longest operand: "-abs(bitcast<f32>(c17[4095].w))", with room. */
 #define OPERAND_BYTES 64u
+#define PREDICATE_BYTES 8u /* "false" */
 #define LOD_UNITS 256.0        /* in one level */
 #define MAX_LOD_BIAS (32 * 256) /* a texture's and a sampler's together */
 
@@ -295,13 +296,119 @@ static void put_sample(Writer *writer, const Shader_Operation *operation) {
   }
 }
 
-static void put_operation(Writer *writer, const Shader_Operation *operation) {
-  /* Without an effect, but for a store, which reads its "destination", and a
-   * sample, which has another one. */
-  if (operation->destination == SHADER_REGISTER_ZERO &&
-      operation->op != SHADER_OP_STORE_ATTRIBUTE && operation->op != SHADER_OP_SAMPLE) {
+typedef struct Predicate_Text {
+  char text[PREDICATE_BYTES];
+} Predicate_Text;
+
+static bool is_always(Shader_Predicate predicate) {
+  return predicate.number == SHADER_PREDICATE_TRUE && !predicate.negate;
+}
+
+static Predicate_Text predicate_text(Shader_Predicate predicate) {
+  Predicate_Text result;
+  if (predicate.number == SHADER_PREDICATE_TRUE) {
+    snprintf(result.text, sizeof(result.text), "%s", predicate.negate ? "false" : "true");
+  } else {
+    snprintf(result.text, sizeof(result.text), "%sp%u", predicate.negate ? "!" : "",
+             predicate.number);
+  }
+  return result;
+}
+
+static const char *logic_text(uint8_t logic) {
+  switch ((Shader_Logic)logic) {
+    case SHADER_LOGIC_OR: return "||";
+    case SHADER_LOGIC_XOR: return "!=";
+    default: return "&&";
+  }
+}
+
+/* By a comparison's three ordered bits, without never and always. */
+static const char *const COMPARE_TEXT[] = {
+    [SHADER_COMPARE_LESS] = "<",
+    [SHADER_COMPARE_EQUAL] = "==",
+    [SHADER_COMPARE_LESS | SHADER_COMPARE_EQUAL] = "<=",
+    [SHADER_COMPARE_GREATER] = ">",
+    [SHADER_COMPARE_LESS | SHADER_COMPARE_GREATER] = "!=",
+    [SHADER_COMPARE_EQUAL | SHADER_COMPARE_GREATER] = ">=",
+};
+#define COMPARE_ORDERED (SHADER_COMPARE_LESS | SHADER_COMPARE_EQUAL | SHADER_COMPARE_GREATER)
+
+static void put_float_compare(Writer *writer, const Shader_Operation *operation) {
+  const uint32_t ordered = operation->compare & COMPARE_ORDERED;
+  const bool or_unordered = (operation->compare & SHADER_COMPARE_UNORDERED) != 0;
+  if (ordered == (or_unordered ? COMPARE_ORDERED : 0u)) {
+    put(writer, "%s", or_unordered ? "true" : "false");
     return;
   }
+  /* A sign makes no difference to what is NaN. */
+  const Operand_Text a_bits = bits_text(writer, &operation->sources[0]);
+  const Operand_Text b_bits = bits_text(writer, &operation->sources[1]);
+  put(writer, or_unordered ? "is_nan(%s) || is_nan(%s)" : "!(is_nan(%s) || is_nan(%s))",
+      a_bits.text, b_bits.text);
+  if (ordered == 0 || ordered == COMPARE_ORDERED) return;
+  const Operand_Text a = float_text(writer, &operation->sources[0]);
+  const Operand_Text b = float_text(writer, &operation->sources[1]);
+  put(writer, " %s (%s %s %s)", or_unordered ? "||" : "&&", a.text, COMPARE_TEXT[ordered], b.text);
+}
+
+static void put_integer_compare(Writer *writer, const Shader_Operation *operation) {
+  const uint32_t ordered = operation->compare & COMPARE_ORDERED;
+  if (ordered == 0 || ordered == COMPARE_ORDERED) {
+    put(writer, "%s", ordered == 0 ? "false" : "true");
+    return;
+  }
+  const Operand_Text a = bits_text(writer, &operation->sources[0]);
+  const Operand_Text b = bits_text(writer, &operation->sources[1]);
+  put(writer,
+      operation->op == SHADER_OP_INTEGER_COMPARE_SIGNED ? "bitcast<i32>(%s) %s bitcast<i32>(%s)"
+                                                        : "%s %s %s",
+      a.text, COMPARE_TEXT[ordered], b.text);
+}
+
+static void put_predicates(Writer *writer, const Shader_Operation *operation) {
+  const uint32_t to[2] = {operation->predicate_destination, operation->predicate_destination_not};
+  const Shader_Predicate with = operation->predicates[2];
+  if (to[0] == SHADER_PREDICATE_TRUE && to[1] == SHADER_PREDICATE_TRUE) return;
+  put(writer, "  test = ");
+  if (operation->op == SHADER_OP_FLOAT_COMPARE) {
+    put_float_compare(writer, operation);
+  } else if (operation->op == SHADER_OP_PREDICATE_LOGIC) {
+    put(writer, "%s %s %s", predicate_text(operation->predicates[0]).text,
+        logic_text(operation->logic_first), predicate_text(operation->predicates[1]).text);
+  } else {
+    put_integer_compare(writer, operation);
+  }
+  put(writer, ";\n");
+  /* Read before either result is written: it may be one of them. */
+  const bool plain = is_always(with) && operation->logic == SHADER_LOGIC_AND;
+  if (!plain) put(writer, "  other = %s;\n", predicate_text(with).text);
+  for (uint32_t i = 0; i < 2; i++) {
+    if (to[i] == SHADER_PREDICATE_TRUE) continue;
+    put(writer, "  p%u = %stest", to[i], i == 0 ? "" : "!");
+    if (!plain) put(writer, " %s other", logic_text(operation->logic));
+    put(writer, ";\n");
+  }
+}
+
+static bool sets_predicates(const Shader_Operation *operation) {
+  return operation->op == SHADER_OP_FLOAT_COMPARE || operation->op == SHADER_OP_INTEGER_COMPARE ||
+         operation->op == SHADER_OP_INTEGER_COMPARE_SIGNED ||
+         operation->op == SHADER_OP_PREDICATE_LOGIC;
+}
+
+/* Whether it writes anything, or more. Most without a register do not. */
+static bool has_effect(const Shader_Operation *operation) {
+  switch ((Shader_Op)operation->op) {
+    case SHADER_OP_STORE_ATTRIBUTE: /* reads its "destination" */
+    case SHADER_OP_SAMPLE:          /* has another one */
+    case SHADER_OP_DISCARD: return true;
+    case SHADER_OP_EXIT: return false;
+    default: return operation->destination != SHADER_REGISTER_ZERO || sets_predicates(operation);
+  }
+}
+
+static void put_effect(Writer *writer, const Shader_Operation *operation) {
   const Operand_Text a = integer_text(writer, &operation->sources[0]);
   const Operand_Text b = integer_text(writer, &operation->sources[1]);
   switch ((Shader_Op)operation->op) {
@@ -330,7 +437,60 @@ static void put_operation(Writer *writer, const Shader_Operation *operation) {
     case SHADER_OP_STORE_ATTRIBUTE: put_store_attribute(writer, operation); break;
     case SHADER_OP_INTERPOLATE: put_interpolate(writer, operation); break;
     case SHADER_OP_SAMPLE: put_sample(writer, operation); break;
+    case SHADER_OP_FLOAT_COMPARE:
+    case SHADER_OP_INTEGER_COMPARE:
+    case SHADER_OP_INTEGER_COMPARE_SIGNED:
+    case SHADER_OP_PREDICATE_LOGIC: put_predicates(writer, operation); break;
+    case SHADER_OP_SELECT:
+      put(writer, "  r%u = select(%s, %s, %s);\n", operation->destination, b.text, a.text,
+          predicate_text(operation->predicates[2]).text);
+      break;
+    case SHADER_OP_DISCARD: put(writer, "  discard;\n"); break;
     case SHADER_OP_EXIT: break;
+  }
+}
+
+static void put_operation(Writer *writer, const Shader_Operation *operation) {
+  if (!has_effect(operation)) return;
+  const bool conditional = !is_always(operation->only_if);
+  if (conditional) put(writer, "  if (%s) {\n", predicate_text(operation->only_if).text);
+  put_effect(writer, operation);
+  if (conditional) put(writer, "  }\n");
+}
+
+/* What WGSL would refuse: see the header. */
+static bool samples_apart(const Shader_Program *program) {
+  if (program->stage != SHADER_STAGE_FRAGMENT) return false;
+  for (uint32_t i = 0; i < program->operation_count; i++) {
+    const Shader_Operation *operation = &program->operations[i];
+    if (operation->op == SHADER_OP_SAMPLE && !is_always(operation->only_if) &&
+        (operation->detail == SHADER_DETAIL_AUTOMATIC || operation->detail == SHADER_DETAIL_BIAS)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool compares_floats(const Shader_Program *program) {
+  for (uint32_t i = 0; i < program->operation_count; i++) {
+    if (program->operations[i].op == SHADER_OP_FLOAT_COMPARE) return true;
+  }
+  return false;
+}
+
+static void put_predicate_variables(Writer *writer) {
+  bool used[SHADER_PREDICATE_COUNT + 1] = {false}, sets = false;
+  for (uint32_t i = 0; i < writer->program->operation_count; i++) {
+    const Shader_Operation *operation = &writer->program->operations[i];
+    used[operation->only_if.number] = true;
+    used[operation->predicate_destination] = true;
+    used[operation->predicate_destination_not] = true;
+    for (uint32_t k = 0; k < 3; k++) used[operation->predicates[k].number] = true;
+    sets |= sets_predicates(operation);
+  }
+  if (sets) put(writer, "  var test = false;\n  var other = false;\n");
+  for (uint32_t i = 0; i < SHADER_PREDICATE_COUNT; i++) {
+    if (used[i]) put(writer, "  var p%u = false;\n", i);
   }
 }
 
@@ -416,6 +576,7 @@ static void put_vertex_inputs(Writer *writer) {
 
 static void put_body(Writer *writer) {
   put_registers(writer);
+  put_predicate_variables(writer);
   for (uint32_t i = 0; i < writer->program->operation_count; i++) {
     put_operation(writer, &writer->program->operations[i]);
   }
@@ -491,6 +652,10 @@ Error wgsl_write(const Shader_Program *program, const Wgsl_Interface *shape, cha
   }
   if (too_many) return ERR(RESULT_NOT_IMPLEMENTED, "more shader locations than WebGPU promises");
   Writer writer = {.program = program, .shape = shape, .out = out, .capacity = capacity};
+  if (samples_apart(program)) put(&writer, "diagnostic(off, derivative_uniformity);\n");
+  if (compares_floats(program)) {
+    put(&writer, "fn is_nan(bits: u32) -> bool { return (bits & 0x7fffffffu) > 0x7f800000u; }\n");
+  }
   put_constant_buffers(&writer);
   put_textures(&writer);
   put_varyings(&writer);

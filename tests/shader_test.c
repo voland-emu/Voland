@@ -35,7 +35,20 @@ typedef struct Vector {
 
 #define V SHADER_STAGE_VERTEX
 #define F SHADER_STAGE_FRAGMENT
-#define OPERATION(o, d, ...) {.op = SHADER_OP_##o, .destination = (d), .count = 1, __VA_ARGS__}
+/* What an operation without predicates says about them. */
+#define NO_PREDICATE {.number = SHADER_PREDICATE_TRUE}
+#define PLAIN                                                         \
+  .only_if = NO_PREDICATE, .predicate_destination = SHADER_PREDICATE_TRUE, \
+  .predicate_destination_not = SHADER_PREDICATE_TRUE,                 \
+  .predicates = {NO_PREDICATE, NO_PREDICATE, NO_PREDICATE}
+#define OPERATION(o, d, ...) {.op = SHADER_OP_##o, .destination = (d), .count = 1, PLAIN, __VA_ARGS__}
+/* p, q = a comparison and with predicate c. */
+#define SETS(o, how, p, q, c, ...)                                                      \
+  {.op = SHADER_OP_##o, .destination = 255, .count = 1, .only_if = NO_PREDICATE,         \
+   .compare = (how), .predicate_destination = (p), .predicate_destination_not = (q),     \
+   .predicates = {NO_PREDICATE, NO_PREDICATE, c}, __VA_ARGS__}
+#define P(n) {.number = (n)}
+#define NOT(n) {.number = (n), .negate = true}
 
 static const Vector VECTORS[] = {
     {"mov", V, SA_MOV(1, 2), OPERATION(MOVE, 1, .sources = {REG(2)})},
@@ -99,22 +112,51 @@ static const Vector VECTORS[] = {
     {"shr s i", V, SA_SHR_I(1, 2, 4) | SA_SHR_SIGNED, OPERATION(SHIFT_RIGHT_SIGNED, 1, .sources = {REG(2), IMM(4)})},
     {"ldc", V, SA_LDC(1, 5, SA_RZ, 0xFFFC), OPERATION(LOAD_CONSTANT, 1, .buffer = 5, .offset = 0xFFFC, .sources = {REG(255)})},
     {"ldc r", V, SA_LDC(1, 5, 2, -16), OPERATION(LOAD_CONSTANT, 1, .buffer = 5, .offset = 0xFFFFFFF0, .sources = {REG(2)})},
-    {"ldc b64", V, SA_LDC64(253, 5, 2, 8), {.op = SHADER_OP_LOAD_CONSTANT, .destination = 253, .count = 2, .buffer = 5, .offset = 8, .sources = {REG(2)}}},
-    {"ald", V, SA_ALD(1, SA_GENERIC(31), 4), {.op = SHADER_OP_LOAD_ATTRIBUTE, .destination = 1, .count = 4, .offset = 0x270}},
-    {"ald indices", V, SA_ALD(1, SA_INSTANCE_INDEX, 2), {.op = SHADER_OP_LOAD_ATTRIBUTE, .destination = 1, .count = 2, .offset = 0x2F8}},
-    {"ast", V, SA_AST(SA_POSITION, 1, 4), {.op = SHADER_OP_STORE_ATTRIBUTE, .destination = 1, .count = 4, .offset = 0x70}},
-    {"ast rz", V, SA_AST(SA_GENERIC(2) + 4, SA_RZ, 3), {.op = SHADER_OP_STORE_ATTRIBUTE, .destination = 255, .count = 3, .offset = 0xA4}},
+    {"ldc b64", V, SA_LDC64(253, 5, 2, 8), {PLAIN, .op = SHADER_OP_LOAD_CONSTANT, .destination = 253, .count = 2, .buffer = 5, .offset = 8, .sources = {REG(2)}}},
+    {"ald", V, SA_ALD(1, SA_GENERIC(31), 4), {PLAIN, .op = SHADER_OP_LOAD_ATTRIBUTE, .destination = 1, .count = 4, .offset = 0x270}},
+    {"ald indices", V, SA_ALD(1, SA_INSTANCE_INDEX, 2), {PLAIN, .op = SHADER_OP_LOAD_ATTRIBUTE, .destination = 1, .count = 2, .offset = 0x2F8}},
+    {"ast", V, SA_AST(SA_POSITION, 1, 4), {PLAIN, .op = SHADER_OP_STORE_ATTRIBUTE, .destination = 1, .count = 4, .offset = 0x70}},
+    {"ast rz", V, SA_AST(SA_GENERIC(2) + 4, SA_RZ, 3), {PLAIN, .op = SHADER_OP_STORE_ATTRIBUTE, .destination = 255, .count = 3, .offset = 0xA4}},
     {"ipa pass", F, SA_IPA_PASS(1, SA_GENERIC(0) + 4), OPERATION(INTERPOLATE, 1, .offset = 0x84)},
     {"ipa mul sat", F, SA_IPA_MULTIPLY(1, SA_GENERIC(0), 9) | SA_AT(1, 51), OPERATION(INTERPOLATE, 1, .saturate = true, .offset = 0x80, .sources = {REG(9)})},
     {"ipa centroid", F, SA_IPA_PASS(1, SA_GENERIC(1)) | SA_AT(1, 52), OPERATION(INTERPOLATE, 1, .offset = 0x90)},
     {"ipa flat", F, SA_IPA_CONSTANT(1, SA_GENERIC(2) + 12), OPERATION(INTERPOLATE, 1, .offset = 0xAC)},
     {"ipa a31.w", F, SA_IPA_PASS(1, SA_GENERIC(31) + 12), OPERATION(INTERPOLATE, 1, .offset = 0x27C)},
     {"ipa w", F, SA_IPA_PASS(1, SA_POSITION + 12), OPERATION(INTERPOLATE, 1, .offset = 0x7C)},
+    {"fsetp", V, SA_FSETP(1, 2, 3, SA_LT, 4), SETS(FLOAT_COMPARE, 1, 1, 2, P(7), .sources = {REG(3), REG(4)})},
+    {"fsetp ftz", V, SA_FSETP(1, 7, 3, 15, 4) | SA_AT(1, 47), SETS(FLOAT_COMPARE, 15, 1, 7, P(7), .sources = {REG(3), REG(4)})},
+    {"fsetp -a |b|", V, SA_FSETP(7, 7, 3, 8, 4) | SA_AT(1, 43) | SA_AT(1, 44), SETS(FLOAT_COMPARE, 8, 7, 7, P(7), .sources = {NEG(3), ABS(4)})},
+    {"fsetp |a| -b", V, SA_FSETP(6, 0, 3, 0, 4) | SA_AT(1, 7) | SA_AT(1, 6), SETS(FLOAT_COMPARE, 0, 6, 0, P(7), .sources = {ABS(3), NEG(4)})},
+    {"fsetp c or !p5", V, (SA_FSETP_C(1, 7, 3, SA_GE, SA_C(2, 8)) ^ SA_WITH(SA_NOT(5))) | SA_AT(1, 45),
+     SETS(FLOAT_COMPARE, 6, 1, 7, NOT(5), .logic = SHADER_LOGIC_OR, .sources = {REG(3), CBUF(2, 8)})},
+    {"fsetp i xor p5", V, (SA_FSETP_I(1, 7, 3, SA_NE, 0xBF000000) ^ SA_WITH(5)) | SA_AT(2, 45),
+     SETS(FLOAT_COMPARE, 5, 1, 7, P(5), .logic = SHADER_LOGIC_XOR, .sources = {REG(3), IMM(0xBF000000)})},
+    {"isetp", V, SA_ISETP(1, 2, 3, SA_LE, 4), SETS(INTEGER_COMPARE, 3, 1, 2, P(7), .sources = {REG(3), REG(4)})},
+    {"isetp s32 c", V, SA_ISETP_C(1, 7, 3, SA_GT, SA_C(2, 8)) | SA_ISETP_SIGNED,
+     SETS(INTEGER_COMPARE_SIGNED, 4, 1, 7, P(7), .sources = {REG(3), CBUF(2, 8)})},
+    {"isetp s32 i and p0", V, (SA_ISETP_I(1, 7, 3, 7, -5) | SA_ISETP_SIGNED) ^ SA_WITH(0),
+     SETS(INTEGER_COMPARE_SIGNED, 7, 1, 7, P(0), .sources = {REG(3), IMM(0xFFFFFFFB)})},
+    {"psetp", V, SA_PSETP(1, 2, 3, SA_NOT(4)) | SA_AT(1, 24),
+     {.op = SHADER_OP_PREDICATE_LOGIC, .destination = 255, .count = 1, .only_if = NO_PREDICATE,
+      .logic_first = SHADER_LOGIC_OR, .predicate_destination = 1, .predicate_destination_not = 2,
+      .predicates = {P(3), NOT(4), P(7)}}},
+    {"psetp xor and or", V, (SA_PSETP(1, 7, SA_NOT(0), 7) ^ SA_WITH(6)) | SA_AT(2, 24) | SA_AT(1, 45),
+     {.op = SHADER_OP_PREDICATE_LOGIC, .destination = 255, .count = 1, .only_if = NO_PREDICATE,
+      .logic_first = SHADER_LOGIC_XOR, .logic = SHADER_LOGIC_OR, .predicate_destination = 1,
+      .predicate_destination_not = 7, .predicates = {NOT(0), P(7), P(6)}}},
+#define SELECTS(d, c, ...)                                                                   \
+  {.op = SHADER_OP_SELECT, .destination = (d), .count = 1, .only_if = NO_PREDICATE,          \
+   .predicate_destination = 7, .predicate_destination_not = 7, .predicates = {P(7), P(7), c}, \
+   .sources = {__VA_ARGS__}}
+    {"sel", V, SA_SEL(1, 2, 3, 4), SELECTS(1, P(4), REG(2), REG(3))},
+    {"sel c !p", V, SA_SEL_C(1, 2, SA_C(3, 4), SA_NOT(0)), SELECTS(1, NOT(0), REG(2), CBUF(3, 4))},
+    {"sel i", V, SA_SEL_I(1, 2, -1, 6), SELECTS(1, P(6), REG(2), IMM(0xFFFFFFFF))},
+    {"kil", F, SA_KIL, OPERATION(DISCARD, 255, .offset = 0)},
 };
 
 /* Sampling at registers (2, 3), or as the case says. */
 #define SAMPLE(d, high, mask, n, how, ...)                                               \
-  {.op = SHADER_OP_SAMPLE, .destination = (d), .destination_high = (high), .count = (n), \
+  {PLAIN, .op = SHADER_OP_SAMPLE, .destination = (d), .destination_high = (high), .count = (n), \
    .components = (mask), .detail = SHADER_DETAIL_##how, .sources = {__VA_ARGS__}}
 
 /* Attributes 0, 1, 2, 3, 31 of a fragment program: perspective, linear,
@@ -131,6 +173,7 @@ static void begin(Assembled *program, Shader_Stage stage) {
   sa_interpolate(program, 3, 2);
   sa_interpolate(program, 31, 3);
   sa_header_bits(program, 192 + 3 * 8, 2, 1);
+  sa_may_discard(program);
 }
 
 static Error decompile(Shader_Stage stage, const Assembled *program) {
@@ -142,11 +185,22 @@ static bool same_operand(const Shader_Operand *a, const Shader_Operand *b) {
          a->negate == b->negate && a->value == b->value;
 }
 
+static bool same_predicate(const Shader_Predicate *a, const Shader_Predicate *b) {
+  return a->number == b->number && a->negate == b->negate;
+}
+
 static bool same_operation(const Shader_Operation *a, const Shader_Operation *b) {
   return a->op == b->op && a->destination == b->destination && a->saturate == b->saturate &&
          a->wrap == b->wrap && a->count == b->count && a->buffer == b->buffer &&
          a->shift == b->shift && a->components == b->components &&
          a->destination_high == b->destination_high && a->detail == b->detail && a->offset == b->offset &&
+         same_predicate(&a->only_if, &b->only_if) && a->compare == b->compare &&
+         a->logic_first == b->logic_first && a->logic == b->logic &&
+         a->predicate_destination == b->predicate_destination &&
+         a->predicate_destination_not == b->predicate_destination_not &&
+         same_predicate(&a->predicates[0], &b->predicates[0]) &&
+         same_predicate(&a->predicates[1], &b->predicates[1]) &&
+         same_predicate(&a->predicates[2], &b->predicates[2]) &&
          same_operand(&a->sources[0], &b->sources[0]) &&
          same_operand(&a->sources[1], &b->sources[1]) &&
          same_operand(&a->sources[2], &b->sources[2]);
@@ -169,16 +223,23 @@ static void test_vectors(void) {
     CHECK(g_program.bytes == program.size);
 
     /* The same word that never runs does nothing; under a real predicate it
-     * is refused. */
+     * is the same operation, with that. */
     begin(&program, vector->stage);
     sa_op(&program, vector->word | SA_NEVER);
     sa_op(&program, SA_EXIT);
     CHECK_OK(decompile(vector->stage, &program));
     CHECK(g_program.operation_count == 1);
-    begin(&program, vector->stage);
-    sa_op(&program, vector->word & ~SA_AT(1, 16));
-    sa_op(&program, SA_EXIT);
-    CHECK_CODE(decompile(vector->stage, &program), RESULT_NOT_IMPLEMENTED);
+    for (uint32_t predicate = 0; predicate < 15; predicate++) {
+      Shader_Operation expected = vector->expected;
+      expected.only_if = (Shader_Predicate){.number = predicate & 7u, .negate = predicate > 7u};
+      begin(&program, vector->stage);
+      sa_op(&program, SA_IF(predicate, vector->word));
+      sa_op(&program, SA_EXIT);
+      CHECK_OK(decompile(vector->stage, &program));
+      CHECK(g_program.operation_count == 2);
+      CHECK(same_operation(&g_program.operations[0], &expected));
+      CHECK(g_program.operations[1].only_if.number == SHADER_PREDICATE_TRUE);
+    }
   }
 }
 
@@ -242,15 +303,16 @@ static void test_samples(void) {
     check_sample(SAMPLES[i].name, V, SAMPLES[i].word, &SAMPLES[i].expected);
     check_sample("never", F, SAMPLES[i].word | SA_NEVER, NULL);
     begin(&program, F);
-    sa_op(&program, SAMPLES[i].word & ~SA_AT(1, 16));
+    sa_op(&program, SA_IF(SA_NOT(2), SAMPLES[i].word));
     sa_op(&program, SA_EXIT);
-    CHECK_CODE(decompile(F, &program), RESULT_NOT_IMPLEMENTED);
+    CHECK_OK(decompile(F, &program));
+    CHECK(g_program.operations[0].only_if.number == 2 && g_program.operations[0].only_if.negate);
   }
   for (uint32_t mask = 0; mask < 16; mask++) {
     uint32_t count = 0;
     for (uint32_t i = 0; i < 4; i++) count += mask >> i & 1u;
     const Shader_Operation expected = {
-        .op = SHADER_OP_SAMPLE, .destination = 20, .destination_high = count > 2 ? 22 : 255,
+        PLAIN, .op = SHADER_OP_SAMPLE, .destination = 20, .destination_high = count > 2 ? 22 : 255,
         .count = (uint8_t)count, .components = (uint8_t)mask, .sources = {REG(2), REG(3)}};
     check_sample("mask", F, SA_TEX(20, 2, 9, 0, mask), mask ? &expected : NULL);
     check_sample("dropped", F, SA_TEX(255, 2, 9, 0, mask), NULL);
@@ -347,7 +409,18 @@ static const Refused REFUSED[] = {
     {"ipa front facing", F, SA_IPA_CONSTANT(1, 0x3FC)},
     {"exit if", F, SA_EXIT ^ 1},
     {"exit if rgt", F, SA_EXIT | 0x10},
-    {"kil", F, SA_OP(0xE330, 15)},
+    {"exit under a predicate", F, SA_IF(0, SA_EXIT)},
+    {"kil in vertex", V, SA_KIL},
+    {"kil if", F, SA_KIL ^ 1},
+    {"fsetp logic 3", V, SA_FSETP(1, 7, 3, 1, 4) | SA_AT(3, 45)},
+    {"fsetp twice p1", V, SA_FSETP(1, 1, 3, 1, 4)},
+    {"fsetp c18", V, SA_FSETP_C(1, 7, 3, 1, SA_C(18, 0))},
+    {"isetp x", V, SA_ISETP(1, 7, 3, 1, 4) | SA_AT(1, 43)},
+    {"isetp logic 3", V, SA_ISETP(1, 7, 3, 1, 4) | SA_AT(3, 45)},
+    {"isetp twice p0", V, SA_ISETP(0, 0, 3, 1, 4)},
+    {"psetp logic 3", V, SA_PSETP(1, 7, 2, 3) | SA_AT(3, 45)},
+    {"psetp first logic 3", V, SA_PSETP(1, 7, 2, 3) | SA_AT(3, 24)},
+    {"sel c18", V, SA_SEL_C(1, 2, SA_C(18, 0), 1)},
     {"bra", V, SA_OP(0xE240, 15)},
     {"tex 1d", F, SA_OP(0xC038, 0)},
     {"tex 3d", F, SA_TEX(1, 2, 3, 0, 15) ^ SA_AT(3, 29)},
@@ -478,6 +551,15 @@ static void test_headers(void) {
   CHECK_CODE(decompile(F, &program), RESULT_NOT_IMPLEMENTED);
   sa_header_bits(&program, 608, 2, 2); /* depth */
   CHECK_CODE(decompile(F, &program), RESULT_NOT_IMPLEMENTED);
+
+  /* A discard that the header does not announce. */
+  sa_begin_fragment(&program);
+  sa_op(&program, SA_KIL);
+  sa_op(&program, SA_EXIT);
+  CHECK_CODE(decompile(F, &program), RESULT_NOT_IMPLEMENTED);
+  CHECK(g_program.failed_word == SA_KIL);
+  sa_may_discard(&program);
+  CHECK_OK(decompile(F, &program));
 
   /* Too long, with room for exactly the end and without; and no end. */
   for (uint32_t moves = SHADER_MAX_OPERATIONS - 1; moves <= SHADER_MAX_OPERATIONS; moves++) {
@@ -647,6 +729,51 @@ static void test_sample_text(void) {
   }
 }
 
+/* The lines that a few instructions make. */
+static void expect_lines(const uint64_t *words, uint32_t count, const char *lines) {
+  const Wgsl_Interface shape = {.textures = {{.swizzle = RGBA}}};
+  Assembled program;
+  uint32_t bytes = 0;
+  begin(&program, F);
+  for (uint32_t i = 0; i < count; i++) sa_op(&program, words[i]);
+  sa_op(&program, SA_EXIT);
+  CHECK_OK(decompile(F, &program));
+  CHECK_OK(wgsl_write(&g_program, &shape, g_text, sizeof g_text, &bytes));
+  if (!strstr(g_text, lines)) fprintf(stderr, "no:\n%swrote:\n%s\n", lines, g_text);
+  CHECK(strstr(g_text, lines) != NULL);
+}
+#define LINES(text, ...) \
+  expect_lines((const uint64_t[]){__VA_ARGS__}, sizeof((uint64_t[]){__VA_ARGS__}) / 8, text)
+
+static void test_predicate_text(void) {
+  static const char k_directive[] = "diagnostic(off, derivative_uniformity);\n";
+  LINES("  test = !(is_nan(r3) || is_nan(r4)) && (bitcast<f32>(r3) < bitcast<f32>(r4));\n"
+        "  p1 = test;\n  p2 = !test;\n",
+        SA_FSETP(1, 2, 3, SA_LT, 4));
+  LINES("  test = is_nan(r3) || is_nan(r4) || (-bitcast<f32>(r3) >= bitcast<f32>(r4));\n  p1 = test;\n",
+        SA_FSETP(1, 7, 3, 14, 4) | SA_AT(1, 43));
+  LINES("  test = is_nan(r3) || is_nan(r4);\n", SA_FSETP(1, 7, 3, 8, 4));
+  LINES("  test = !(is_nan(r3) || is_nan(r4));\n", SA_FSETP(1, 7, 3, 7, 4));
+  LINES("  test = false;\n", SA_FSETP(1, 7, 3, 0, 4));
+  LINES("  test = true;\n", SA_ISETP(1, 7, 3, 7, 4));
+  /* Both results come from p1 as it was. */
+  LINES("  test = r3 != r4;\n  other = !p1;\n  p1 = test || other;\n  p2 = !test || other;\n",
+        (SA_ISETP(1, 2, 3, SA_NE, 4) ^ SA_WITH(SA_NOT(1))) | SA_AT(1, 45));
+  LINES("  test = bitcast<i32>(r3) <= bitcast<i32>(0xfffffffbu);\n",
+        SA_ISETP_I(1, 7, 3, SA_LE, -5) | SA_ISETP_SIGNED);
+  LINES("  test = p0 != !p3;\n", SA_PSETP(1, 7, 0, SA_NOT(3)) | SA_AT(2, 24));
+  LINES("  r1 = select(r3, r2, !p4);\n", SA_SEL(1, 2, 3, SA_NOT(4)));
+  LINES("  if (!p6) {\n  discard;\n  }\n", SA_IF(SA_NOT(6), SA_KIL));
+  LINES("  if (p2) {\n  r1 = r2;\n  }\n  r3 = r1;\n", SA_IF(2, SA_MOV(1, 2)), SA_MOV(3, 1));
+  CHECK(strstr(g_text, "is_nan") == NULL && strstr(g_text, k_directive) == NULL);
+  /* Only what depends on neighbors needs the directive, and only apart from them. */
+  LINES(k_directive, SA_IF(2, SA_TEX(1, 2, 9, 0, 1)));
+  CHECK(strncmp(g_text, k_directive, strlen(k_directive)) == 0);
+  LINES(k_directive, SA_IF(2, SA_TEX(1, 2, 9, 0, 1) | SA_TEX_LB));
+  LINES("  r1 =", SA_IF(2, SA_TEX(1, 2, 9, 0, 1) | SA_TEX_LL), SA_TEX(1, 2, 9, 0, 1));
+  CHECK(strstr(g_text, k_directive) == NULL);
+}
+
 /* The longest program there can be still fits WGSL_MAX_BYTES. */
 static void test_longest(void) {
   static uint8_t bytes[SHADER_MAX_BYTES];
@@ -658,7 +785,8 @@ static void test_longest(void) {
     Assembled one = {.size = 0};
     sa_word(&one, i + 1 == SHADER_MAX_OPERATIONS
                       ? SA_EXIT
-                      : SA_FADD_C(100 + i % 100, 200, SA_C(17, 0xFFFC)) | SA_AT(0x3B, 45));
+                      : SA_IF(SA_NOT(5), SA_FSETP_C(1, 2, 200, 14, SA_C(17, 0xFFFC)) ^ SA_WITH(SA_NOT(6))) |
+                            SA_AT(1, 45) | SA_AT(3, 43) | SA_AT(3, 6));
     if (i % 3 == 0) at += 8;
     memcpy(bytes + at, one.bytes, 8);
     at += 8;
@@ -708,6 +836,7 @@ int main(void) {
   test_random();
   test_text();
   test_sample_text();
+  test_predicate_text();
   printf("[" CHECK_NAME "] ok\n");
   return 0;
 }

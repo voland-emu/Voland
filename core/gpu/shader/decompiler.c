@@ -14,6 +14,7 @@
 #define HEADER_STAGE_BITS 4u
 #define HEADER_STAGE_VERTEX 1u
 #define HEADER_STAGE_PIXEL 5u
+#define HEADER_PIXEL_DISCARDS_BIT 15u /* it has a KIL */
 #define HEADER_PIXEL_INPUTS_BIT 192u /* 2 bits per component */
 #define HEADER_PIXEL_INPUT_BITS 2u
 #define HEADER_PIXEL_COLORS_BIT 576u /* 4 per target */
@@ -35,6 +36,7 @@
 #define REGISTER_BITS 8u
 #define PREDICATE_BIT 16u /* and whether it is negated */
 #define PREDICATE_BITS 4u
+#define PREDICATE_NOT 0x8u
 #define PREDICATE_ALWAYS 0x7u
 #define PREDICATE_NEVER 0xFu
 #define CONSTANT_OFFSET_BIT 20u /* in words */
@@ -46,6 +48,7 @@
 #define IMMEDIATE_SIGN_BIT 56u
 #define IMMEDIATE_FLOAT_SHIFT 12u
 #define LONG_IMMEDIATE_BITS 32u
+#define PREDICATE_SOURCE_BIT 39u
 #define CONDITION_ALWAYS 0xFu
 #define TEXTURE_BIT 36u /* where its handle is, in words */
 #define TEXTURE_BITS 13u
@@ -69,6 +72,7 @@ typedef struct Decoder {
   Shader_Program *program;
   uint64_t word;
   Form form;
+  bool may_discard; /* the header says so */
   bool ended;
 } Decoder;
 
@@ -100,7 +104,26 @@ static Shader_Operation *append(Decoder *decoder, Shader_Op op) {
   operation->op = (uint8_t)op;
   operation->destination = (uint8_t)field(decoder->word, DESTINATION_BIT, REGISTER_BITS);
   operation->count = 1;
+  const Shader_Predicate always = {.number = SHADER_PREDICATE_TRUE};
+  operation->only_if = always;
+  for (uint32_t i = 0; i < 3; i++) operation->predicates[i] = always;
+  operation->predicate_destination = SHADER_PREDICATE_TRUE;
+  operation->predicate_destination_not = SHADER_PREDICATE_TRUE;
   return operation;
+}
+
+/* An operation whose results are not in registers. */
+static Shader_Operation *append_without_register(Decoder *decoder, Shader_Op op) {
+  Shader_Operation *operation = append(decoder, op);
+  operation->destination = SHADER_REGISTER_ZERO;
+  return operation;
+}
+
+/* A predicate to read, with its negation three bits above its number. */
+static Shader_Predicate predicate_at(const Decoder *decoder, uint32_t bit) {
+  const uint32_t bits = field(decoder->word, bit, PREDICATE_BITS);
+  return (Shader_Predicate){.number = (uint8_t)(bits & PREDICATE_ALWAYS),
+                            .negate = (bits & PREDICATE_NOT) != 0};
 }
 
 static Shader_Operand register_operand(const Decoder *decoder, uint32_t bit) {
@@ -541,6 +564,80 @@ static bool decode_sample_short(Decoder *decoder) {
   return append_sample(decoder, &sample);
 }
 
+/* What the instructions that set predicates share: how the result goes
+ * together with another predicate, and the two that are written. */
+static bool predicate_results(Decoder *decoder, Shader_Op op, Shader_Operation **out) {
+  const uint32_t logic = field(decoder->word, 45, 2);
+  const uint32_t to = field(decoder->word, 3, 3), to_not = field(decoder->word, 0, 3);
+  if (logic >= SHADER_LOGIC_COUNT) return false;
+  if (to == to_not && to != SHADER_PREDICATE_TRUE) return false; /* which one stays? */
+  Shader_Operation *operation = append_without_register(decoder, op);
+  operation->logic = (uint8_t)logic;
+  operation->predicate_destination = (uint8_t)to;
+  operation->predicate_destination_not = (uint8_t)to_not;
+  operation->predicates[2] = predicate_at(decoder, PREDICATE_SOURCE_BIT);
+  *out = operation;
+  return true;
+}
+
+static bool decode_float_compare(Decoder *decoder) {
+  Shader_Operand a = register_operand(decoder, SOURCE_A_BIT), b;
+  Shader_Operation *operation;
+  if (!flexible_operand(decoder, &b)) return false;
+  modify_float(&a, has(decoder, 7), has(decoder, 43));
+  modify_float(&b, has(decoder, 44), has(decoder, 6));
+  if (!predicate_results(decoder, SHADER_OP_FLOAT_COMPARE, &operation)) return false;
+  operation->compare = (uint8_t)field(decoder->word, 48, 4);
+  operation->sources[0] = a;
+  operation->sources[1] = b;
+  return true;
+}
+
+static bool decode_integer_compare(Decoder *decoder) {
+  Shader_Operand b;
+  Shader_Operation *operation;
+  if (!flexible_operand(decoder, &b)) return false;
+  if (!predicate_results(decoder,
+                         has(decoder, 48) ? SHADER_OP_INTEGER_COMPARE_SIGNED
+                                          : SHADER_OP_INTEGER_COMPARE,
+                         &operation)) {
+    return false;
+  }
+  operation->compare = (uint8_t)field(decoder->word, 49, 3);
+  operation->sources[0] = register_operand(decoder, SOURCE_A_BIT);
+  operation->sources[1] = b;
+  return true;
+}
+
+static bool decode_predicate_logic(Decoder *decoder) {
+  const uint32_t first = field(decoder->word, 24, 2);
+  Shader_Operation *operation;
+  if (first >= SHADER_LOGIC_COUNT ||
+      !predicate_results(decoder, SHADER_OP_PREDICATE_LOGIC, &operation)) {
+    return false;
+  }
+  operation->logic_first = (uint8_t)first;
+  operation->predicates[0] = predicate_at(decoder, 12);
+  operation->predicates[1] = predicate_at(decoder, 29);
+  return true;
+}
+
+static bool decode_select(Decoder *decoder) {
+  Shader_Operand b;
+  if (!flexible_operand(decoder, &b)) return false;
+  Shader_Operation *operation = append(decoder, SHADER_OP_SELECT);
+  operation->predicates[2] = predicate_at(decoder, PREDICATE_SOURCE_BIT);
+  operation->sources[0] = register_operand(decoder, SOURCE_A_BIT);
+  operation->sources[1] = b;
+  return true;
+}
+
+static bool decode_discard(Decoder *decoder) {
+  if (!decoder->may_discard || field(decoder->word, 0, 5) != CONDITION_ALWAYS) return false;
+  append_without_register(decoder, SHADER_OP_DISCARD);
+  return true;
+}
+
 static bool decode_nothing(Decoder *decoder) {
   (void)decoder;
   return true;
@@ -548,7 +645,8 @@ static bool decode_nothing(Decoder *decoder) {
 
 static bool decode_exit(Decoder *decoder) {
   if (field(decoder->word, 0, 5) != CONDITION_ALWAYS) return false;
-  append(decoder, SHADER_OP_EXIT)->destination = SHADER_REGISTER_ZERO;
+  if (field(decoder->word, PREDICATE_BIT, PREDICATE_BITS) != PREDICATE_ALWAYS) return false;
+  append_without_register(decoder, SHADER_OP_EXIT);
   decoder->ended = true;
   return true;
 }
@@ -566,6 +664,7 @@ typedef struct Instruction {
 #define MULTIPLY_REFUSED (ADD_REFUSED | BIT(41) | BIT(42) | BIT(43) | BIT(45))
 #define FUSED_REFUSED (BIT(47) | BIT(51) | BIT(52) | BIT(54))
 #define INTEGER_ADD_REFUSED (BIT(43) | BIT(47) | BIT(50))
+#define INTEGER_COMPARE_REFUSED BIT(43) /* the upper half of 64 bits */
 #define SHIFT_LEFT_REFUSED (BIT(43) | BIT(47))
 #define SHIFT_RIGHT_REFUSED (BIT(40) | BIT(44) | BIT(47))
 #define ATTRIBUTE_REFUSED (BIT(31) | BIT(32)) /* per patch; an output read back */
@@ -585,6 +684,14 @@ static const Instruction INSTRUCTIONS[] = {
     THREE_FORMS(0x0018000000000000u, BIT(47), FORM_SHORT, decode_integer_shift_add),
     THREE_FORMS(0x0048000000000000u, SHIFT_LEFT_REFUSED, FORM_SHORT, decode_shift_left),
     THREE_FORMS(0x0028000000000000u, SHIFT_RIGHT_REFUSED, FORM_SHORT, decode_shift_right),
+    THREE_FORMS(0x00A0000000000000u, 0, FORM_SHORT, decode_select),
+    {0x5BB0000000000000u, 0xFFF0000000000000u, 0, FORM_REGISTER, decode_float_compare},
+    {0x4BB0000000000000u, 0xFFF0000000000000u, 0, FORM_CONSTANT, decode_float_compare},
+    {0x36B0000000000000u, 0xFEF0000000000000u, 0, FORM_SHORT_FLOAT, decode_float_compare},
+    {0x5B60000000000000u, 0xFFF0000000000000u, INTEGER_COMPARE_REFUSED, FORM_REGISTER, decode_integer_compare},
+    {0x4B60000000000000u, 0xFFF0000000000000u, INTEGER_COMPARE_REFUSED, FORM_CONSTANT, decode_integer_compare},
+    {0x3660000000000000u, 0xFEF0000000000000u, INTEGER_COMPARE_REFUSED, FORM_SHORT, decode_integer_compare},
+    {0x5090000000000000u, 0xFFF8000000000000u, 0, FORM_REGISTER, decode_predicate_logic},
     {0x5980000000000000u, 0xFF80000000000000u, FUSED_REFUSED, FORM_REGISTER, decode_float_fused},
     {0x4980000000000000u, 0xFF80000000000000u, FUSED_REFUSED, FORM_CONSTANT, decode_float_fused},
     {0x5180000000000000u, 0xFF80000000000000u, FUSED_REFUSED, FORM_CONSTANT_ADD, decode_float_fused},
@@ -606,6 +713,7 @@ static const Instruction INSTRUCTIONS[] = {
     /* No operation, and waiting for earlier results. */
     {0x50B0000000000000u, 0xFFF8000000000000u, 0, FORM_REGISTER, decode_nothing},
     {0xF0F0000000000000u, 0xFFF8000000000000u, 0, FORM_REGISTER, decode_nothing},
+    {0xE330000000000000u, 0xFFF0000000000000u, 0, FORM_REGISTER, decode_discard},
     {0xE300000000000000u, 0xFFF0000000000000u, 0, FORM_REGISTER, decode_exit},
 };
 #define INSTRUCTION_COUNT (sizeof(INSTRUCTIONS) / sizeof(INSTRUCTIONS[0]))
@@ -616,9 +724,14 @@ static bool decode_instruction(Decoder *decoder) {
     const Instruction *instruction = &INSTRUCTIONS[i];
     if ((decoder->word & instruction->mask) != instruction->match) continue;
     if (predicate == PREDICATE_NEVER) return true;
-    if (predicate != PREDICATE_ALWAYS || (decoder->word & instruction->refused) != 0) return false;
+    if ((decoder->word & instruction->refused) != 0) return false;
     decoder->form = instruction->form;
-    return instruction->decode(decoder);
+    const uint32_t count = decoder->program->operation_count;
+    if (!instruction->decode(decoder)) return false;
+    if (decoder->program->operation_count > count) {
+      decoder->program->operations[count].only_if = predicate_at(decoder, PREDICATE_BIT);
+    }
+    return true;
   }
   return false;
 }
@@ -682,7 +795,10 @@ Error shader_decompile(Shader_Stage stage, const uint8_t *bytes, uint32_t size,
     return ERR(RESULT_NOT_IMPLEMENTED, "fragment outputs other than one whole color");
   }
 
-  Decoder decoder = {.program = out};
+  Decoder decoder = {
+      .program = out,
+      .may_discard = stage == SHADER_STAGE_FRAGMENT &&
+                     header_field(bytes, HEADER_PIXEL_DISCARDS_BIT, 1) != 0};
   uint32_t offset = SHADER_HEADER_BYTES;
   for (uint32_t index = 0; !decoder.ended; index++, offset += WORD_BYTES) {
     if (size - offset < WORD_BYTES) {
