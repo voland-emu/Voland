@@ -15,7 +15,7 @@
 #define SP_TIME_GVA 0x1190100000ull
 #define SP_READ_BYTES 0x1800u /* into two pages */
 #define SP_CUR_PROCESS 0xFFFF8001u
-#define SP_SD_CARD_ABSENT 0xFA202u
+#define SP_PATH_BYTES 0x301u
 
 enum {
   SP_SET_SYS = FP_FIRST_FREE_SLOT,
@@ -34,6 +34,8 @@ enum {
   SP_FSP,
   SP_FSP_CLONE,
   SP_STORAGE,
+  SP_SD_CARD,
+  SP_FILE,
 };
 
 /* ConvertCurrentObjectToDomain (0), CloneCurrentObject (2). */
@@ -139,9 +141,26 @@ static inline void sp_start_files(FP_Builder *b, uint32_t *expected, const uint8
   (void)fp_send(b, SP_FSP, FP_DISCARD,
                 &(Message){.command = 1, .data = &placeholder, .data_size = 8, .send_pid = true});
   sp_control(b, SP_FSP, 2, SP_FSP_CLONE);
-  /* fsdevMountSdmc, whose failure libnx ignores. */
-  fp_send(b, SP_FSP_CLONE, FP_DISCARD, &(Message){.command = 18})->expected_result =
-      SP_SD_CARD_ABSENT;
+  /* fsdevMountSdmc, then a directory and a file in it, as programs keep settings. */
+  (void)fp_send(b, SP_FSP_CLONE, SP_SD_CARD, &(Message){.command = 18});
+  const Buffer directory = {FP_DATA_GVA + FP_READ + SP_READ_BYTES, SP_PATH_BYTES};
+  const Buffer file = {directory.gva + 0x400, SP_PATH_BYTES};
+  memcpy(b->data + FP_READ + SP_READ_BYTES, "/config", sizeof "/config");
+  memcpy(b->data + FP_READ + SP_READ_BYTES + 0x400, "/config/a.txt", sizeof "/config/a.txt");
+  (void)fp_send(b, SP_SD_CARD, FP_DISCARD,
+                &(Message){.command = 2, .in_count = 1, .in = {directory}, .in_statics = true});
+  const uint64_t create[2] = {0, 0};
+  (void)fp_send(b, SP_SD_CARD, FP_DISCARD,
+                &(Message){.command = 0, .data = create, .data_size = 16, .in_count = 1,
+                           .in = {file}, .in_statics = true});
+  const uint32_t write_append = 6;
+  (void)fp_send(b, SP_SD_CARD, SP_FILE,
+                &(Message){.command = 8, .data = &write_append, .data_size = 4, .in_count = 1,
+                           .in = {file}, .in_statics = true});
+  const uint64_t write[3] = {0, 0, 13}; /* its own name */
+  (void)fp_send(b, SP_FILE, FP_DISCARD,
+                &(Message){.command = 1, .data = write, .data_size = 24, .plain_in = 1,
+                           .in_count = 1, .in = {{file.gva, 13}}});
   (void)fp_send(b, SP_FSP_CLONE, SP_STORAGE, &(Message){.command = 200});
   CHECK(romfs_size >= SP_READ_BYTES);
   const uint64_t offset = romfs_size - SP_READ_BYTES;

@@ -86,6 +86,7 @@ typedef struct Emulator
   Audren_Context *audren;
   Time_Context *time;
   FSP_Context *fsp;
+  Arena sd_card_arena; /* the bytes of fsp-srv's SD card, MEMORY_FS_CAPACITY_BYTES */
 
   /* Guest physical pages (§4): the title's, and those services own and it
    * maps (hle.shared_pages). Then the loaded process (§12) and its file,
