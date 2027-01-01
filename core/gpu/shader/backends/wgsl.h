@@ -11,7 +11,9 @@
  * pixels reach the loop's one tail, which goes round or leaves. Comparisons
  * find NaN by its bits, because WGSL may assume that there is none.
  * Conversions to integers check the range themselves: WGSL's stop at the last
- * float before the limit, and what NaN gives depends on the browser.
+ * float before the limit, and what NaN gives depends on the browser. So does
+ * the root or logarithm of a negative number, which is made NaN here; and NaN
+ * is not always NaN after WGSL's sine.
  *
  * WGSL refuses textureSample where neighboring pixels may have parted ways.
  * The hardware does not; its mip level is then undefined, as in GLSL. A program

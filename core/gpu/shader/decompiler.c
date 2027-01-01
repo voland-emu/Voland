@@ -266,16 +266,71 @@ static bool decode_float_fused(Decoder *decoder) {
 }
 
 static bool decode_float_function(Decoder *decoder) {
-  enum { FUNCTION_RECIPROCAL = 4, FUNCTION_INVERSE_ROOT = 5 };
-  const uint32_t function = field(decoder->word, 20, 4);
-  if (function != FUNCTION_RECIPROCAL && function != FUNCTION_INVERSE_ROOT) return false;
+  enum { NOT_TAKEN = SHADER_OP_MOVE }; /* 6 and 7 are halves of 64-bit ones */
+  static const uint8_t k_functions[16] = {
+      SHADER_OP_FLOAT_COSINE,     SHADER_OP_FLOAT_SINE,         SHADER_OP_FLOAT_EXPONENT,
+      SHADER_OP_FLOAT_LOGARITHM,  SHADER_OP_FLOAT_RECIPROCAL,   SHADER_OP_FLOAT_INVERSE_ROOT,
+      NOT_TAKEN,                  NOT_TAKEN,                    SHADER_OP_FLOAT_SQUARE_ROOT};
+  const uint8_t op = k_functions[field(decoder->word, 20, 4)];
+  if (op == NOT_TAKEN) return false;
   Shader_Operand a = register_operand(decoder, SOURCE_A_BIT);
   modify_float(&a, has(decoder, 46), has(decoder, 48));
-  Shader_Operation *operation =
-      append(decoder, function == FUNCTION_RECIPROCAL ? SHADER_OP_FLOAT_RECIPROCAL
-                                                      : SHADER_OP_FLOAT_INVERSE_ROOT);
+  Shader_Operation *operation = append(decoder, (Shader_Op)op);
   operation->saturate = has(decoder, 50);
   operation->sources[0] = a;
+  return true;
+}
+
+/* RRO: see the header. Bit 39 says for which function. */
+static bool decode_range_reduction(Decoder *decoder) {
+  Shader_Operand a;
+  if (!flexible_operand(decoder, &a)) return false;
+  modify_float(&a, has(decoder, 49), has(decoder, 45));
+  append(decoder, SHADER_OP_MOVE)->sources[0] = a;
+  return true;
+}
+
+static uint8_t half_of(bool is_high, bool is_signed) {
+  if (is_signed) return is_high ? SHADER_HALF_HIGH_SIGNED : SHADER_HALF_LOW_SIGNED;
+  return is_high ? SHADER_HALF_HIGH : SHADER_HALF_LOW;
+}
+
+/* XMAD. The forms with a constant have most fields elsewhere, and fewer. */
+static bool decode_half_multiply_add(Decoder *decoder) {
+  enum { C_WHOLE = 0, C_LOW, C_HIGH, C_SIGNED_CORRECTION, C_ADD_B, HALF_IMMEDIATE_BITS = 16 };
+  const bool is_constant = decoder->form == FORM_CONSTANT || decoder->form == FORM_CONSTANT_ADD;
+  const uint32_t mode = field(decoder->word, 50, is_constant ? 2 : 3);
+  if (mode > C_ADD_B || mode == C_SIGNED_CORRECTION) return false;
+  Shader_Operand a = register_operand(decoder, SOURCE_A_BIT);
+  Shader_Operand b, c = register_operand(decoder, SOURCE_C_BIT);
+  bool b_high = false, shifts = false, inserts = false;
+  if (decoder->form == FORM_SHORT) {
+    b = (Shader_Operand){.kind = SHADER_OPERAND_IMMEDIATE,
+                         .value = field(decoder->word, IMMEDIATE_BIT, HALF_IMMEDIATE_BITS)};
+  } else {
+    if (!flexible_operand(decoder, &b)) return false;
+    b_high = has(decoder, is_constant ? 52 : 35);
+  }
+  if (decoder->form == FORM_CONSTANT_ADD) {
+    const Shader_Operand constant = b;
+    b = c;
+    c = constant;
+  } else {
+    shifts = has(decoder, is_constant ? 55 : 36);
+    inserts = has(decoder, is_constant ? 56 : 37);
+  }
+  a.half = half_of(has(decoder, 53), has(decoder, 48));
+  b.half = half_of(b_high, has(decoder, 49));
+  if (mode == C_LOW || mode == C_HIGH) c.half = half_of(mode == C_HIGH, false);
+  Shader_Operation *operation = append(decoder, SHADER_OP_INTEGER_HALF_MULTIPLY_ADD);
+  operation->shift = shifts ? 16 : 0;
+  /* The insertion replaces the half that the addition changes. */
+  operation->merge = inserts          ? SHADER_MERGE_INSERT
+                     : mode == C_ADD_B ? SHADER_MERGE_ADD
+                                       : SHADER_MERGE_NONE;
+  operation->sources[0] = a;
+  operation->sources[1] = b;
+  operation->sources[2] = c;
   return true;
 }
 
@@ -834,6 +889,8 @@ typedef struct Instruction {
 #define FLOAT_TO_INTEGER_REFUSED (BIT(41) | BIT(47))
 #define FLOAT_TO_FLOAT_REFUSED (BIT(41) | BIT(47))
 #define INTEGER_TO_FLOAT_REFUSED (BIT(39) | BIT(40) | BIT(41) | BIT(42) | BIT(47) | BIT(49))
+#define HALF_MULTIPLY_REFUSED (BIT(38) | BIT(47))
+#define HALF_MULTIPLY_CONSTANT_REFUSED (BIT(47) | BIT(54))
 #define INTEGER_SET_REFUSED (BIT(43) | BIT(47))
 #define ATTRIBUTE_REFUSED (BIT(31) | BIT(32)) /* per patch; an output read back */
 /* An array, derivatives of a whole quad, a depth to compare with, offsets. */
@@ -892,6 +949,11 @@ static const Instruction INSTRUCTIONS[] = {
     {0x1400000000000000u, 0xFC00000000000000u, BIT(52), FORM_LONG, decode_integer_shift_add},
     {0x0100000000000000u, 0xFFF0000000000000u, 0, FORM_LONG, decode_move},
     {0x5080000000000000u, 0xFFF8000000000000u, 0, FORM_REGISTER, decode_float_function},
+    THREE_FORMS(0x0090000000000000u, BIT(47), FORM_SHORT_FLOAT, decode_range_reduction),
+    {0x5B00000000000000u, 0xFFC0000000000000u, HALF_MULTIPLY_REFUSED, FORM_REGISTER, decode_half_multiply_add},
+    {0x3600000000000000u, 0xFEC0000000000000u, HALF_MULTIPLY_REFUSED | BIT(56), FORM_SHORT, decode_half_multiply_add},
+    {0x4E00000000000000u, 0xFE00000000000000u, HALF_MULTIPLY_CONSTANT_REFUSED, FORM_CONSTANT, decode_half_multiply_add},
+    {0x5100000000000000u, 0xFF80000000000000u, HALF_MULTIPLY_CONSTANT_REFUSED, FORM_CONSTANT_ADD, decode_half_multiply_add},
     /* Bits 44 and 45: other ways to put the address together. */
     {0xEF90000000000000u, 0xFFF8000000000000u, BIT(44) | BIT(45), FORM_REGISTER, decode_load_constant},
     {0xEFD8000000000000u, 0xFFF8000000000000u, ATTRIBUTE_REFUSED, FORM_REGISTER, decode_load_attribute},

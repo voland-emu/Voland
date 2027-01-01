@@ -30,6 +30,11 @@
  * code decides, a jump to a word of hints or out of the program, and a loop
  * that no path leaves, which would hang the host's GPU.
  *
+ * Sine, cosine and exponent. The hardware first brings the operand into a
+ * format of its own (RRO), which only the function itself (MUFU) understands.
+ * Here RRO is a MOVE and the function takes the plain number, so a program that
+ * did anything else with RRO's result would get the wrong one.
+ *
  * Textures. TEX and TEXS name a texture by where its handle is: a word of a
  * constant buffer, which one the channel says, not the program. Only the word's
  * offset is known here, so `textures` lists offsets. Not taken: other
@@ -50,7 +55,7 @@
 #include "common/result.h"
 
 /* Part of any cache's key: bumped when the output can change. */
-#define SHADER_DECOMPILER_VERSION 5u
+#define SHADER_DECOMPILER_VERSION 6u
 
 #define SHADER_HEADER_BYTES 80u
 /* The most of a program that is looked at, header included. */
@@ -85,11 +90,19 @@ typedef enum Shader_Op {
   SHADER_OP_FLOAT_FUSED,     /* d = a * b + c */
   SHADER_OP_FLOAT_RECIPROCAL,
   SHADER_OP_FLOAT_INVERSE_ROOT,
+  SHADER_OP_FLOAT_SQUARE_ROOT,
+  SHADER_OP_FLOAT_SINE, /* radians */
+  SHADER_OP_FLOAT_COSINE,
+  SHADER_OP_FLOAT_EXPONENT,  /* 2 to the a */
+  SHADER_OP_FLOAT_LOGARITHM, /* to base 2 */
   SHADER_OP_INTEGER_ADD,         /* d = a + b */
   SHADER_OP_INTEGER_SHIFT_ADD,   /* d = (a << shift) + b */
   SHADER_OP_SHIFT_LEFT,          /* d = a << b; 32 and above give 0 */
   SHADER_OP_SHIFT_RIGHT,         /* the same */
   SHADER_OP_SHIFT_RIGHT_SIGNED,  /* 32 and above give the sign */
+  /* XMAD: d = ((a * b) << shift) + c, then `merge`. Each of a and b is one half
+   * of its source, c can be. Three of them make a 32-bit product. */
+  SHADER_OP_INTEGER_HALF_MULTIPLY_ADD,
   /* d = predicate c ? min(a, b) : max(a, b). Floats: if one is NaN, the other. */
   SHADER_OP_FLOAT_MIN_MAX,
   SHADER_OP_INTEGER_MIN_MAX,
@@ -143,6 +156,13 @@ typedef enum Shader_Rounding { /* the hardware's numbers */
   SHADER_ROUNDING_TO_ZERO,
 } Shader_Rounding;
 
+/* What HALF_MULTIPLY_ADD does with b's low half, whichever half it multiplied. */
+typedef enum Shader_Merge {
+  SHADER_MERGE_NONE = 0,
+  SHADER_MERGE_ADD,    /* d = d + (b << 16) */
+  SHADER_MERGE_INSERT, /* d = (d & 0xFFFF) | (b << 16) */
+} Shader_Merge;
+
 /* A predicate that is read. */
 typedef struct Shader_Predicate {
   uint8_t number; /* or SHADER_PREDICATE_TRUE */
@@ -156,12 +176,21 @@ typedef enum Shader_Operand_Kind {
   SHADER_OPERAND_CONSTANT,  /* a word of a constant buffer */
 } Shader_Operand_Kind;
 
+typedef enum Shader_Half {
+  SHADER_HALF_BOTH = 0, /* all 32 bits */
+  SHADER_HALF_LOW,
+  SHADER_HALF_HIGH,
+  SHADER_HALF_LOW_SIGNED,
+  SHADER_HALF_HIGH_SIGNED,
+} Shader_Half;
+
 typedef struct Shader_Operand {
   uint8_t kind;   /* Shader_Operand_Kind */
   uint8_t buffer; /* CONSTANT */
   bool absolute;  /* taken before `negate` */
   bool negate;    /* as the operation's type has it */
   bool invert;    /* BIT_LOGIC: every bit */
+  uint8_t half;   /* Shader_Half; HALF_MULTIPLY_ADD only */
   uint32_t value; /* register number, bits, or byte offset */
 } Shader_Operand;
 
@@ -198,6 +227,7 @@ typedef struct Shader_Operation {
   uint8_t predicate_destination, predicate_destination_not; /* p and q */
   uint32_t true_value; /* comparisons: all ones, or 1.0 */
   uint8_t rounding;    /* Shader_Rounding */
+  uint8_t merge;       /* Shader_Merge */
   /* a, b, c; comparisons, SELECT and MIN_MAX have only c. Unused ones are
    * SHADER_PREDICATE_TRUE. */
   Shader_Predicate predicates[3];

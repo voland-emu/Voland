@@ -179,6 +179,34 @@
   SA_OP(0x5340, SA_R0(d) | SA_R8(a) | SA_R39(b) | SA_AT(compare, 49) | (cb))
 #define SA_ICMP_I(d, a, i, compare, c) \
   SA_OP(0x3640, SA_R0(d) | SA_R8(a) | SA_I20(i) | SA_AT(compare, 49) | SA_R39(c))
+/* Functions of a float. RRO comes before sine, cosine and exponent. */
+#define SA_MUFU(d, function, a) SA_OP(0x5080, SA_R0(d) | SA_R8(a) | SA_AT(function, 20))
+#define SA_COSINE 0u
+#define SA_SINE 1u
+#define SA_EXPONENT 2u
+#define SA_LOGARITHM 3u
+#define SA_INVERSE_ROOT 5u
+#define SA_ROOT 8u
+#define SA_RRO(d, b) SA_OP(0x5C90, SA_R0(d) | SA_R20(b))
+#define SA_RRO_C(d, c) SA_OP(0x4C90, SA_R0(d) | (c))
+#define SA_RRO_I(d, f) SA_OP(0x3890, SA_R0(d) | SA_F20(f))
+#define SA_RRO_EXPONENT SA_AT(1, 39)
+/* d = a.half * b.half + c; _I has 16 bits for b, _CR b in a constant, _RC c.
+ * The last two have most of the options elsewhere. */
+#define SA_XMAD(d, a, b, c) SA_OP(0x5B00, SA_R0(d) | SA_R8(a) | SA_R20(b) | SA_R39(c))
+#define SA_XMAD_I(d, a, i, c) SA_OP(0x3600, SA_R0(d) | SA_R8(a) | SA_AT(i, 20) | SA_R39(c))
+#define SA_XMAD_CR(d, a, cb, c) SA_OP(0x4E00, SA_R0(d) | SA_R8(a) | (cb) | SA_R39(c))
+#define SA_XMAD_RC(d, a, b, cb) SA_OP(0x5100, SA_R0(d) | SA_R8(a) | SA_R39(b) | (cb))
+#define SA_XMAD_A_HIGH SA_AT(1, 53)
+#define SA_XMAD_B_HIGH SA_AT(1, 35)
+#define SA_XMAD_B_HIGH_C SA_AT(1, 52)
+#define SA_XMAD_A_SIGNED SA_AT(1, 48)
+#define SA_XMAD_B_SIGNED SA_AT(1, 49)
+#define SA_XMAD_SHIFT SA_AT(1, 36)
+#define SA_XMAD_SHIFT_C SA_AT(1, 55)
+#define SA_XMAD_MERGE SA_AT(1, 37)
+#define SA_XMAD_MERGE_C SA_AT(1, 56)
+#define SA_XMAD_C(mode) SA_AT(mode, 50) /* whole, low, high, (none), and b << 16 */
 #define SA_LT 1u
 #define SA_EQ 2u
 #define SA_LE 3u
@@ -329,6 +357,9 @@ static const uint64_t SA_OPCODES[] = {
     SA_ISET(0, 0, 0, 0), SA_ISET_C(0, 0, 0, 0), SA_ISET_I(0, 0, 0, 0),
     SA_FCMP(0, 0, 0, 0, 0), SA_FCMP_CR(0, 0, 0, 0, 0), SA_FCMP_RC(0, 0, 0, 0, 0), SA_FCMP_I(0, 0, 0, 0, 0),
     SA_ICMP(0, 0, 0, 0, 0), SA_ICMP_CR(0, 0, 0, 0, 0), SA_ICMP_RC(0, 0, 0, 0, 0), SA_ICMP_I(0, 0, 0, 0, 0),
+    SA_MUFU(0, SA_COSINE, 0), SA_MUFU(0, SA_SINE, 0), SA_MUFU(0, SA_EXPONENT, 0),
+    SA_MUFU(0, SA_LOGARITHM, 0), SA_MUFU(0, SA_ROOT, 0), SA_RRO(0, 0), SA_RRO_C(0, 0), SA_RRO_I(0, 0),
+    SA_XMAD(0, 0, 0, 0), SA_XMAD_I(0, 0, 0, 0), SA_XMAD_CR(0, 0, 0, 0), SA_XMAD_RC(0, 0, 0, 0),
 };
 
 static inline uint64_t sa_random(uint64_t *state) {
