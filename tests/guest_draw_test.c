@@ -1186,8 +1186,143 @@ static void test_topologies(void) {
   draw.record.topology = MAXWELL_TOPOLOGY_LINE_STRIP;
   CHECK(draw_alone(&draw) && pixel(20, 4) == 0xFFFFFFFF && pixel(20, 30) == 0xFFFFFFFF);
   CHECK(pixel(40, 15) == 0xFFFFFFFF && pixel(20, 15) == BACKGROUND);
-  draw.record.topology = 6; /* a fan */
+  draw.record.topology = 7; /* quads */
   CHECK(!draw_alone(&draw) && shows_nothing());
+}
+
+/* Corners of a clockwise hexagon, which a fan from any of them fills. */
+static void put_hexagon(uint32_t first, float green, float blue) {
+  static const float k_corners[6][2] = {{8, 8}, {40, 8}, {56, 32}, {40, 56}, {8, 56}, {0, 32}};
+  for (uint32_t i = 0; i < 6; i++) {
+    const Vertex vertex = corner(k_corners[i][0], k_corners[i][1], 0, green, blue);
+    put_vertices(first + i, &vertex, 1);
+  }
+}
+/* `filled`: how many of its triangles are there, from corner 0 on. */
+static bool shows_hexagon(uint32_t filled, uint32_t color) {
+  static const uint32_t k_inside[4][2] = {{44, 24}, {44, 40}, {20, 50}, {3, 32}};
+  for (uint32_t i = 0; i < 4; i++) {
+    const uint32_t value = pixel(k_inside[i][0], k_inside[i][1]);
+    if (value != (i < filled ? color : BACKGROUND)) return false;
+  }
+  return pixel(60, 10) == BACKGROUND && pixel(1, 60) == BACKGROUND;
+}
+
+static void test_fans(void) {
+  restart();
+  memset(at(VERTICES), 0, 310 * sizeof(Vertex));
+  put_hexagon(0, 1, 0);
+  Draw draw = vertex_draw(6);
+  draw.record.topology = MAXWELL_TOPOLOGY_TRIANGLE_FAN;
+  CHECK(draw_alone(&draw) && shows_hexagon(4, 0xFF00FF00));
+  /* As many triangles as corners but two; fewer than three corners are none. */
+  for (uint32_t count = 0; count <= 6; count++) {
+    draw.record.count = count;
+    CHECK(draw_alone(&draw) == (count >= 3));
+    CHECK(count < 3 ? shows_nothing() : shows_hexagon(count - 2, 0xFF00FF00));
+  }
+  /* From another vertex on, and through indices of each size. */
+  put_hexagon(200, 0, 1);
+  draw = vertex_draw(300);
+  draw.record.topology = MAXWELL_TOPOLOGY_TRIANGLE_FAN;
+  draw.record.first = 200;
+  draw.record.count = 6;
+  CHECK(draw_alone(&draw) && shows_hexagon(4, 0xFFFF0000));
+  draw.record.first = 0;
+  for (uint32_t size = 1; size <= 4; size *= 2) {
+    Draw indexed = draw;
+    put_indices(size, (const uint32_t[]){150, 151, 152, 153, 154, 155}, 6);
+    set_indices(&indexed, size, 6);
+    indexed.record.vertex_offset = 50;
+    CHECK(draw_alone(&indexed) && shows_hexagon(4, 0xFFFF0000));
+    indexed.record.vertex_offset = -151;
+    CHECK(!draw_alone(&indexed) && shows_nothing());
+  }
+  /* The highest number is a vertex like any other. */
+  put_indices(2, (const uint32_t[]){65530, 65531, 65532, 65533, 65534, 65535}, 6);
+  Draw high = draw;
+  set_indices(&high, 2, 6);
+  high.record.vertex_offset = 200 - 65530;
+  CHECK(draw_alone(&high) && shows_hexagon(4, 0xFFFF0000));
+
+  /* Culling: as a list, either way up. */
+  put_hexagon(0, 1, 0);
+  for (uint32_t i = 0; i < 12; i++) {
+    Draw culling = vertex_draw(6);
+    culling.record.topology = MAXWELL_TOPOLOGY_TRIANGLE_FAN;
+    const bool flipped = i / 6 != 0;
+    if (flipped) culling.record.viewport_scale[1] = 32.0f;
+    culling.record.front_is_clockwise = i / 3 % 2;
+    culling.record.cull = i % 3;
+    const bool is_front = (culling.record.front_is_clockwise != 0) != flipped;
+    const bool culled =
+        culling.record.cull == (is_front ? GPU_DRAW_CULL_FRONT : GPU_DRAW_CULL_BACK);
+    CHECK(draw_alone(&culling) && pixel(44, flipped ? 39 : 24) == (culled ? BACKGROUND : 0xFF00FF00));
+    CHECK(pixel(3, 32) == (culled ? BACKGROUND : 0xFF00FF00));
+  }
+
+  /* Corners in more than one piece of indices, and more than 16 bits can
+   * name: a disk around the picture's center, with a hole for the last piece. */
+  const uint32_t corners[2] = {1001, 70001};
+  for (uint32_t i = 0; i < 2; i++) {
+    const uint32_t count = corners[i];
+    const Vertex center = corner(32, 32, 0, 1, 0);
+    put_vertices(0, &center, 1);
+    for (uint32_t k = 1; k < count; k++) { /* three quarters of it, clockwise from the right */
+      const float angle = 4.712389f * (float)(k - 1) / (float)(count - 2);
+      const Vertex rim = corner(32 + 30 * cosf(angle), 32 + 30 * sinf(angle), 0, 1, 0);
+      put_vertices(k, &rim, 1);
+    }
+    Draw disk = vertex_draw(count);
+    disk.record.topology = MAXWELL_TOPOLOGY_TRIANGLE_FAN;
+    CHECK(draw_alone(&disk));
+    for (uint32_t y = 0; y < SIZE; y++) {
+      for (uint32_t x = 0; x < SIZE; x++) {
+        const float dx = (float)x + 0.5f - 32, dy = (float)y + 0.5f - 32;
+        const float radius = sqrtf(dx * dx + dy * dy);
+        if (fabsf(radius - 30) < 0.5f) continue;
+        const bool inside = radius < 30 && !(dx > 0 && dy < 0);
+        CHECK(pixel(x, y) == (inside ? 0xFF00FF00 : BACKGROUND));
+      }
+    }
+  }
+  /* More triangles than the stream buffer has room for. */
+  Draw large = vertex_draw(6);
+  large.record.topology = MAXWELL_TOPOLOGY_TRIANGLE_FAN;
+  large.record.count = 700000;
+  CHECK(!draw_alone(&large) && shows_nothing());
+  large.record.count = UINT32_MAX;
+  CHECK(!draw_alone(&large) && shows_nothing());
+
+  /* Flat inputs: each triangle has the color of its first corner that is not
+   * the shared one. */
+  Assembled program;
+  sa_begin_fragment(&program);
+  sa_interpolate(&program, 0, 1);
+  for (uint32_t i = 0; i < 4; i++) sa_op(&program, SA_IPA_CONSTANT(i, SA_GENERIC(0) + 4 * i));
+  sa_op(&program, SA_EXIT);
+  put_program(FRAGMENT_PROGRAM, &program);
+  put_vertices(0, (const Vertex[]){corner(0, 0, 1, 1, 1), corner(64, 0, 1, 0, 0),
+                                   corner(64, 64, 0, 1, 0), corner(0, 64, 0, 0, 1)}, 4);
+  Draw flat = vertex_draw(4);
+  flat.record.topology = MAXWELL_TOPOLOGY_TRIANGLE_FAN;
+  CHECK(draw_alone(&flat) && pixel(50, 10) == 0xFF0000FF && pixel(10, 50) == 0xFF00FF00);
+  flat.record.flat_takes_last = 1;
+  CHECK(!draw_alone(&flat) && shows_nothing());
+
+  /* The program reads vertex numbers: 0 is the color at 0x30, and so on. */
+  put_plain_programs();
+  sa_table_vertex_program(&program);
+  put_program(VERTEX_PROGRAM, &program);
+  const float table[6][4] = {{-1, 1, 0, 1}, {1, 1, 0, 1}, {-1, -1, 0, 1},
+                             {0, 1, 0, 1},  {0, 1, 0, 1}, {0, 1, 0, 1}};
+  memcpy(at(CONSTANTS), table, sizeof table);
+  Draw numbers = plain_draw();
+  numbers.record.topology = MAXWELL_TOPOLOGY_TRIANGLE_FAN;
+  add_constant(&numbers, 0, 1, CONSTANTS, 0x60);
+  CHECK(draw_alone(&numbers) && pixel(0, 0) == 0xFF00FF00 && pixel(40, 30) == BACKGROUND);
+  numbers.record.first = 1; /* they are the vertices' own: 1 to 3, a line */
+  CHECK(draw_alone(&numbers) && pixel(0, 0) == BACKGROUND);
 }
 
 /* A second stream with one attribute, shown as the color. */
@@ -3065,6 +3200,7 @@ int main(void) {
   test_blending_order();
   test_indices();
   test_topologies();
+  test_fans();
   test_attribute_formats();
   test_constants();
   test_targets();

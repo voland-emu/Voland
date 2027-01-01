@@ -611,7 +611,8 @@ static bool clear(Gpu_Decoder *decoder, Gpu_Channel *channel, uint32_t value) {
 #define DRAW_PIXEL_BYTES 4u
 
 static bool is_triangles(uint32_t topology) {
-  return topology == MAXWELL_TOPOLOGY_TRIANGLES || topology == MAXWELL_TOPOLOGY_TRIANGLE_STRIP;
+  return topology == MAXWELL_TOPOLOGY_TRIANGLES || topology == MAXWELL_TOPOLOGY_TRIANGLE_STRIP ||
+         topology == MAXWELL_TOPOLOGY_TRIANGLE_FAN;
 }
 static bool is_lines(uint32_t topology) {
   return topology == MAXWELL_TOPOLOGY_LINES || topology == MAXWELL_TOPOLOGY_LINE_STRIP;

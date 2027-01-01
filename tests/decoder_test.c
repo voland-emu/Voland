@@ -1264,7 +1264,9 @@ static const Field_Case k_fields[] = {
     {{{0x586, 0}}, 1, false, FIELD(topology), 1},
     {{{0x586, 0}}, 3, false, FIELD(topology), 3},
     {{{0x586, 0}}, 5, false, FIELD(topology), 5},
+    {{{0x586, 0}}, 6, false, FIELD(topology), 6},
     {{{0x648, 0x404}}, 4, false, FIELD(cull), 1},
+    {{{0x648, 0x404}}, 6, false, FIELD(cull), 1},
     {{{0x646, 0}}, 4, false, FIELD(cull), 0},
     {{{0x586, 0}}, 1, false, FIELD(cull), 0}, /* only triangles have faces */
     {{{0x648, 0x408}}, 1, false, FIELD(cull), 0},
@@ -1434,7 +1436,7 @@ static const Skip_Case k_skips[] = {
     {"wide lines", {{0x4EC, 0x40000000}}, 3, false, true},
     {"large points", {{0x546, 0x40000000}}, 0, false, true},
     {"line loop", {{0}}, 2, false, true},
-    {"fan", {{0}}, 6, false, true},
+    {"points for back faces of a fan", {{0x36C, 0x1B00}}, 6, false, true},
     {"quads", {{0}}, 7, false, true},
     {"patches", {{0}}, 14, true, true},
     {"no transform", {{0x64B, 0}}, 4, false, true},

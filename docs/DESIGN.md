@@ -1727,11 +1727,16 @@ Command records reference guest memory (vertex/index/uniform data) by guest phys
 
 *As landed (v3.74), draw records.* The CPU side turns a draw into one record. The renderer carries it out (v3.75, below). Where none runs, the executor logs the first one and skips them all.
 - **One self-contained record** (version 2 of the stream, [GPU_COMMAND_STREAM.md](GPU_COMMAND_STREAM.md)): target, viewport, scissor, culling, attributes, and the memory of its programs, constants, vertices and indices. The consumer keeps no state from one record to the next.
-- **Right or skipped.** A draw that needs something the record cannot say is skipped as a whole, and logged with the reason: some blending (v3.78, below), stencil tests with a depth target, some depth tests (v3.77, below), several targets or samples, other shader stages, per-instance streams, primitive restart, fans and quads, wide lines and points, and rarer state (the table in `decoder.c`).
+- **Right or skipped.** A draw that needs something the record cannot say is skipped as a whole, and logged with the reason: some blending (v3.78, below), stencil tests with a depth target, some depth tests (v3.77, below), several targets or samples, other shader stages, per-instance streams, primitive restart, quads (fans are drawn since v3.89, below), wide lines and points, and rarer state (the table in `decoder.c`).
 - **Drawn pixels reach guest memory at the next fence,** or before another record touches them. BARRIER is for what no fence follows. Unloading a program records one if needed and waits for it.
 - **`core/gpu/surface.{h,c}`**: reading and writing surfaces, taken out of the executor for the renderer to share.
 - **Deterministic mode** (§17): while another consumer of the ring has records left, idle time passes one round at a time.
 - **Winding** is judged as the picture looks with row 0 at the top, unless the register that turns it round is set. deko3d sets that bit only for programs that store their pictures upside down. Voxelcraft, a real deko3d program, showed that the first version had it backwards.
+
+*As landed (v3.89), triangle fans.* WebGPU has no fans. The renderer draws each as a triangle list, through indices that it makes for the draw, whether or not the guest has indices of its own.
+- Each triangle is written as its own two corners, then the one that all share. So the front stays the front, and a flat input comes from the same corner as on the console with the first-vertex convention. The last-vertex one is refused as for other triangles.
+- A fan takes three indices for each corner after the second, 16 bits wide where that is enough. It has to fit the stream buffer as any other draw.
+- The record is unchanged: `topology` already was the engine's number.
 
 **The reverse path: completions and syncpoints.** The command ring is CPU→GPU; fences need GPU→CPU. Games synchronise on **syncpoints** — u32 counters incremented on GPU work completion, waited on through nvhost-ctrl events. A small **GPU completion ring** (same SPSC discipline, opposite direction, in the §4 layout) carries `(syncpoint_id, value)` records from the GPU Worker back; the CPU Worker drains it at scheduler-tick cadence and signals the corresponding kernel wait objects. Each push also bumps the CPU Worker's wake word, so an idle CPU Worker wakes at once (§6). The vsync event games wait on is the same mechanism driven by the frame pacer.
 
@@ -3162,9 +3167,13 @@ The format of this register is "what could go wrong," not "what will go wrong." 
 
 ---
 
-*Document version: 3.88.0*
+*Document version: 3.89.0*
 *Last updated: January 2027*
 *Maintained by: proxy-alt and Null6598*
+
+### Changelog v3.88 → v3.89 (summary)
+
+- **§13: triangle fans** are drawn, as triangle lists with indices made for them.
 
 ### Changelog v3.87 → v3.88 (summary)
 
