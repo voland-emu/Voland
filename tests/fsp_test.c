@@ -1,6 +1,6 @@
 /**
  * core/hle/services/fsp through SendSyncRequest: the program's own RomFS
- * from an NRO and from an NCA, reads, and everything that is absent.
+ * from an NRO and from an NCA, reads, the SD card, and everything that is absent.
  */
 #define CHECK_NAME "fsp_test"
 #include "check.h"
@@ -9,7 +9,14 @@
 
 #define PAGE 0x1000u
 #define TARGET_NOT_FOUND 0x7D402u
-#define SD_CARD_ABSENT 0xFA202u
+#define PATH_NOT_FOUND 0x202u
+#define PATH_ALREADY_EXISTS 0x402u
+#define TARGET_LOCKED 0xE02u
+#define APPEND_NOT_PERMITTED 0x307202u
+#define PATH_BYTES 0x301u
+#define PATH_GVA (g_scratch + 0x1C000u)
+#define ENTRY_BYTES 0x310u
+#define SD_CARD_BYTES 0x2000000
 #define OUT_OF_RANGE 0x177A02u
 #define INVALID_OFFSET 0x2F5A02u
 #define INVALID_SIZE 0x2F5C02u
@@ -197,7 +204,6 @@ static void test_scattered(uint32_t storage) {
 }
 
 static void test_absent(void) {
-  CHECK(vi_simple(g_fsp, 18, NULL, 0) == SD_CARD_ABSENT);
   static const uint8_t k_arguments[0x50];
   CHECK(vi_simple(g_fsp, 51, k_arguments, 0x48) == TARGET_NOT_FOUND);
   CHECK(vi_simple(g_fsp, 202, k_arguments, 0x10) == TARGET_NOT_FOUND);
@@ -223,6 +229,196 @@ static uint32_t clone_session(uint32_t session) {
   Fixture_Libnx_Response view;
   CHECK(fixture_libnx_read(buf, false, &view) && view.result == 0 && view.num_move_handles == 1);
   return view.move_handles[0];
+}
+
+/* ------------------------------------------------------------------ */
+/* The SD card.                                                         */
+/* ------------------------------------------------------------------ */
+
+/* A command with a path or two, and up to 16 bytes each way. */
+typedef struct Card_Call {
+  uint32_t command;
+  const char *path, *second;
+  const void *data;
+  uint32_t data_size;
+  void *out;
+  uint32_t out_words;
+  uint32_t *session; /* the command opens something */
+} Card_Call;
+
+static uint32_t call_card(uint32_t card, Card_Call call) {
+  Message m = {.command = call.command, .data = call.data, .data_size = call.data_size,
+               .in_statics = true};
+  const char *const paths[2] = {call.path, call.second};
+  for (uint32_t i = 0; i < 2 && paths[i]; i++) {
+    char text[PATH_BYTES] = {0};
+    memcpy(text, paths[i], strlen(paths[i]));
+    m.in[m.in_count] = (Buffer){PATH_GVA + i * 0x400, PATH_BYTES};
+    write_guest(m.in[m.in_count++].gva, text, sizeof text);
+  }
+  Fixture_Libnx_Response view;
+  const uint32_t result = vi_command(card, &m, call.out, call.out_words, &view);
+  CHECK(view.num_move_handles == (result == 0 && call.session ? 1u : 0u));
+  if (result == 0 && call.session) *call.session = view.move_handles[0];
+  return result;
+}
+
+static uint32_t create_file(uint32_t card, const char *path, int64_t size) {
+  const int64_t in[2] = {0, size};
+  return call_card(card, (Card_Call){.command = 0, .path = path, .data = in, .data_size = 16});
+}
+static uint32_t on_path(uint32_t card, uint32_t command, const char *path) {
+  return call_card(card, (Card_Call){.command = command, .path = path});
+}
+static uint32_t open_path(uint32_t card, uint32_t command, const char *path, uint32_t mode,
+                          uint32_t *session) {
+  return call_card(card, (Card_Call){.command = command, .path = path, .data = &mode,
+                                     .data_size = 4, .session = session});
+}
+static int64_t ask(uint32_t card, uint32_t command, const char *path) {
+  int64_t out = -1;
+  CHECK(call_card(card, (Card_Call){.command = command, .path = path, .out = &out,
+                                    .out_words = 2}) == 0);
+  return out;
+}
+
+static uint32_t read_file(uint32_t file, int64_t offset, uint64_t size, Buffer to, uint64_t *out) {
+  const uint64_t in[3] = {0, (uint64_t)offset, size};
+  const Message m = {.command = 0, .data = in, .data_size = 24, .out_count = 1, .out = {to}};
+  Fixture_Libnx_Response view;
+  return vi_command(file, &m, out, 2, &view);
+}
+static uint32_t write_file(uint32_t file, int64_t offset, uint64_t size, Buffer from) {
+  const uint64_t in[3] = {1, (uint64_t)offset, size};
+  const Message m = {.command = 1, .data = in, .data_size = 24, .plain_in = 1, .in_count = 1,
+                     .in = {from}};
+  Fixture_Libnx_Response view;
+  return vi_command(file, &m, NULL, 0, &view);
+}
+
+static uint32_t open_card(void) {
+  uint32_t card = 0;
+  CHECK(get_session(g_fsp, 18, NULL, 0, &card) == 0);
+  return card;
+}
+
+static void test_card_files(uint32_t card) {
+  CHECK(on_path(card, 2, "/config") == 0);
+  CHECK(on_path(card, 2, "/Config") == PATH_ALREADY_EXISTS);
+  CHECK(create_file(card, "/config/a", 0) == 0 && create_file(card, "/x/a", 0) == PATH_NOT_FOUND);
+  CHECK((uint32_t)ask(card, 11, "/") == SD_CARD_BYTES && ask(card, 12, "/config") == SD_CARD_BYTES);
+  CHECK(on_path(card, 11, "/x") == PATH_NOT_FOUND);
+  uint32_t type = 9;
+  CHECK(call_card(card, (Card_Call){.command = 7, .path = "/config", .out = &type, .out_words = 1}) == 0);
+  CHECK(type == 0);
+  CHECK(call_card(card, (Card_Call){.command = 7, .path = "/config/a", .out = &type, .out_words = 1}) == 0);
+  CHECK(type == 1 && on_path(card, 7, "/config/b") == PATH_NOT_FOUND);
+
+  /* Written through guest memory that is over two blocks long, and read back. */
+  uint32_t file = 0, second = 0;
+  CHECK(open_path(card, 8, "/config/a", 7, &file) == 0);
+  CHECK(open_path(card, 8, "/config/a", 1, &second) == TARGET_LOCKED);
+  const uint64_t size = 0x9003;
+  write_guest(OUT_GVA, g_file, size);
+  CHECK(write_file(file, 0, size, (Buffer){OUT_GVA, size}) == 0);
+  CHECK(ask(file, 4, NULL) == (int64_t)size && ask(card, 11, "/") == SD_CARD_BYTES - 0xC000);
+  static uint8_t got[0x9010];
+  memset(got, 0x77, sizeof got);
+  write_guest(OUT_GVA, got, sizeof got);
+  uint64_t count = 0;
+  CHECK(read_file(file, 1, sizeof got, (Buffer){OUT_GVA, sizeof got}, &count) == 0);
+  CHECK(count == size - 1);
+  read_guest(OUT_GVA, got, sizeof got);
+  CHECK(memcmp(got, g_file + 1, size - 1) == 0 && got[size - 1] == 0x77);
+  CHECK(read_file(file, (int64_t)size, 1, (Buffer){OUT_GVA, 1}, &count) == 0 && count == 0);
+  CHECK(read_file(file, (int64_t)size + 1, 1, (Buffer){OUT_GVA, 1}, &count) == OUT_OF_RANGE);
+  CHECK(read_file(file, -1, 1, (Buffer){OUT_GVA, 1}, &count) == INVALID_OFFSET);
+  CHECK(read_file(file, 0, 2, (Buffer){OUT_GVA, 1}, &count) == INVALID_SIZE);
+  CHECK(read_file(file, 0, 1, (Buffer){0x1000, 1}, &count) == INVALID_MEMORY_STATE);
+  CHECK(write_file(file, 0, 2, (Buffer){OUT_GVA, 1}) == INVALID_SIZE);
+  CHECK(write_file(file, (int64_t)size, 16, (Buffer){0x1000, 16}) == INVALID_MEMORY_STATE);
+  CHECK(ask(file, 4, NULL) == (int64_t)size); /* it did not get longer */
+  const int64_t ten = 10;
+  CHECK(vi_simple(file, 3, &ten, 8) == 0 && ask(file, 4, NULL) == 10);
+  CHECK(vi_simple(file, 2, NULL, 0) == 0);
+  CHECK(vi_simple(file, 5, got, 24) == NOT_IMPLEMENTED);
+  const Message no_buffer = {.command = 0, .data = got, .data_size = 24};
+  Fixture_Libnx_Response view;
+  CHECK(vi_command(file, &no_buffer, NULL, 0, &view) == CMIF_INVALID_REQUEST);
+
+  /* It stays open until its last session is closed. */
+  const uint32_t clone = clone_session(file);
+  CHECK(close_handle(file) == 0 && on_path(card, 1, "/config/a") == TARGET_LOCKED);
+  CHECK(ask(clone, 4, NULL) == 10 && close_handle(clone) == 0);
+  CHECK(open_path(card, 8, "/config/a", 2, &file) == 0);
+  CHECK(write_file(file, 5, 6, (Buffer){OUT_GVA, 6}) == APPEND_NOT_PERMITTED);
+  CHECK(close_handle(file) == 0);
+
+  uint64_t stamp[4] = {1, 1, 1, 1};
+  CHECK(call_card(card, (Card_Call){.command = 14, .path = "/config/a", .out = stamp, .out_words = 8}) == 0);
+  CHECK((stamp[0] | stamp[1] | stamp[2] | stamp[3]) == 0); /* not valid */
+  CHECK(on_path(card, 14, "/config") == PATH_NOT_FOUND);
+}
+
+static void test_card_directories(uint32_t card) {
+  CHECK(create_file(card, "/config/b.txt", 0x12345) == 0 && on_path(card, 2, "/config/c") == 0);
+  uint32_t directory = 0;
+  CHECK(open_path(card, 9, "/config", 3u | 1u << 31, &directory) == 0);
+  CHECK(ask(directory, 1, NULL) == 3);
+  uint8_t entries[2 * ENTRY_BYTES];
+  const Message read = {.command = 0, .out_count = 1, .out = {{OUT_GVA, 2 * ENTRY_BYTES + 5}}};
+  Fixture_Libnx_Response view;
+  int64_t count = 0, size = 0;
+  CHECK(vi_command(directory, &read, &count, 2, &view) == 0 && count == 2);
+  read_guest(OUT_GVA, entries, sizeof entries);
+  CHECK(strcmp((char *)entries, "a") == 0 && entries[0x304] == 1);
+  CHECK(strcmp((char *)entries + ENTRY_BYTES, "b.txt") == 0 && entries[ENTRY_BYTES + 0x304] == 1);
+  memcpy(&size, entries + ENTRY_BYTES + 0x308, 8);
+  CHECK(size == 0x12345);
+  CHECK(vi_command(directory, &read, &count, 2, &view) == 0 && count == 1);
+  read_guest(OUT_GVA, entries, sizeof entries);
+  CHECK(strcmp((char *)entries, "c") == 0 && entries[0x304] == 0);
+  CHECK(vi_command(directory, &read, &count, 2, &view) == 0 && count == 0);
+  const Message no_buffer = {.command = 0};
+  CHECK(vi_command(directory, &no_buffer, NULL, 0, &view) == CMIF_INVALID_REQUEST);
+  CHECK(on_path(card, 4, "/config") == TARGET_LOCKED && close_handle(directory) == 0);
+
+  CHECK(call_card(card, (Card_Call){.command = 5, .path = "/config/b.txt", .second = "/b"}) == 0);
+  CHECK(call_card(card, (Card_Call){.command = 6, .path = "/config", .second = "/moved"}) == 0);
+  CHECK(call_card(card, (Card_Call){.command = 6, .path = "/b", .second = "/x"}) == PATH_NOT_FOUND);
+  CHECK(on_path(card, 5, "/b") == CMIF_INVALID_REQUEST); /* the second path is missing */
+  CHECK(on_path(card, 3, "/moved") == 0x1002 && on_path(card, 3, "/moved/c") == 0);
+  CHECK(on_path(card, 1, "/b") == 0 && on_path(card, 1, "/b") == PATH_NOT_FOUND);
+  CHECK(on_path(card, 13, "/moved") == 0 && on_path(card, 7, "/moved") == 0);
+  CHECK(on_path(card, 7, "/moved/a") == PATH_NOT_FOUND);
+  CHECK(on_path(card, 2, "/moved/d") == 0 && on_path(card, 4, "/moved") == 0);
+  CHECK(on_path(card, 7, "/moved") == PATH_NOT_FOUND);
+  CHECK(ask(card, 11, "/") == SD_CARD_BYTES);
+  CHECK(vi_simple(card, 10, NULL, 0) == 0);
+
+  /* Arguments and paths that are not there. */
+  CHECK(vi_simple(card, 2, NULL, 0) == CMIF_INVALID_REQUEST);
+  const Message unmapped = {.command = 2, .in_count = 1, .in = {{0x1000, PATH_BYTES}},
+                            .in_statics = true};
+  CHECK(vi_command(card, &unmapped, NULL, 0, &view) == INVALID_MEMORY_STATE);
+  const Message no_arguments = {.command = 0, .no_slack = true, .in_count = 1,
+                                .in = {{PATH_GVA, PATH_BYTES}}, .in_statics = true};
+  CHECK(vi_command(card, &no_arguments, NULL, 0, &view) == CMIF_INVALID_REQUEST);
+  CHECK(vi_simple(card, 15, NULL, 0) == NOT_IMPLEMENTED);
+}
+
+static void test_sd_card(const Fixture_Buffer *image) {
+  start(image);
+  const uint32_t card = open_card();
+  test_card_files(card);
+  test_card_directories(card);
+  /* Two sessions, one card; and the next program gets an empty one, with a
+   * file still open in the last. */
+  const uint32_t other = open_card();
+  uint32_t file = 0;
+  CHECK(create_file(card, "/left", 5) == 0 && open_path(other, 8, "/LEFT", 3, &file) == 0);
+  start(image);
+  CHECK(on_path(open_card(), 7, "/left") == PATH_NOT_FOUND);
 }
 
 static void test_no_romfs(const Fixture_Buffer *image) {
@@ -257,6 +453,8 @@ static void test_nro(void) {
 
   /* The next program has its own file, or none. */
   test_no_romfs(&without);
+
+  test_sd_card(&without);
 
   /* A broken asset section costs the RomFS, not the program. */
   uint8_t *section = with.bytes + with.size - g_romfs.size - FIXTURE_NRO_ROMFS_OFFSET;

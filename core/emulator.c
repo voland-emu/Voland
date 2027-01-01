@@ -28,7 +28,10 @@ typedef struct Service_Contexts {
 
 /* False if the arena could not be made. */
 static bool create_services(Emulator* out) {
-  if (!arena_create(&out->service_arena, sizeof(Service_Contexts))) return false;
+  if (!arena_create(&out->service_arena, sizeof(Service_Contexts)) ||
+      !arena_create(&out->sd_card_arena, MEMORY_FS_CAPACITY_BYTES)) {
+    return false;
+  }
   out->nvdrv = ARENA_ALLOC(&out->service_arena, Nvdrv_Context);
   out->vi = ARENA_ALLOC(&out->service_arena, VI_Context);
   out->apm = ARENA_ALLOC(&out->service_arena, APM_Context);
@@ -53,7 +56,7 @@ static bool create_services(Emulator* out) {
   audio_output_init(out->audio_output);
   audout_init(out->audout, &out->hle);
   audren_init(out->audren, &out->hle);
-  fsp_init(out->fsp, &out->hle);
+  fsp_init(out->fsp, &out->hle, out->sd_card_arena.base);
   const Error registered[] = {
       nvdrv_register(out->nvdrv, &out->sm),         vi_register(out->vi, &out->sm),
       apm_register(out->apm, &out->sm),             applet_register(out->applet, &out->sm),
@@ -152,6 +155,7 @@ void emulator_destroy(Emulator* emulator) {
     emulator->cpu_backend->destroy(emulator->cpu_state);
   }
   arena_destroy(&emulator->service_arena);
+  arena_destroy(&emulator->sd_card_arena);
   vmm_destroy(emulator->vmm);
   layout_destroy();
   memset(emulator, 0, sizeof(*emulator));
@@ -252,7 +256,7 @@ static Error start_main_thread(Emulator* emulator) {
  * (it points into the pool), then the pool (its threads' TLS blocks and
  * CPU states), then the services' states (vi's before nvdrv's, which it
  * refers to), then the handle table and the events and shared memory they
- * held, then fsp-srv, whose open storages went with the sessions. */
+ * held, then fsp-srv, whose open storages and files went with the sessions. */
 static void reset_threads(Emulator* emulator) {
   scheduler_reset(&emulator->scheduler);
   const Thread_Env env = {

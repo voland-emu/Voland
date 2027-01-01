@@ -486,6 +486,8 @@ This is forced, not chosen. Emscripten-compiled C can only dereference addresses
 
   The renderer's part of the last row is fixed at 64 MiB, at the bottom of the memory (`LAYOUT_RENDERER_BASE` to `LAYOUT_RENDERER_END`, v3.71, §13). It uses little of that so far. Its `malloc` fails at the end of the range instead of growing into the core.
 
+  The SD card's files take 32 MiB of it (v3.88, §12 item 5), allocated at boot and touched only where files are.
+
   Every consumer in the last row gets a cap, and a defined behavior at the cap, when its subsystem lands. Caches evict: predecoded records and regions go through the invalidation path (§11). Everything else fails with an `Error`. Running out is never a surprise out-of-memory later. Compiled region code, textures, pipelines and shader modules live in the engine and the GPU process, outside linear memory, so they don't count.
 - **memory64 is the Switch 2 path, not a second build.** Switch 2's 12 GB doesn't fit in wasm32. When Switch 2 work starts (a non-goal today, §1.5), memory64 returns with its costs: explicit bounds checks (roughly 5–15% on memory-heavy code, engine-dependent), a browser cap of about 16 GB per memory (12 GB of guest RAM plus host overhead barely fits, so the sparse-commit VMM has to earn its keep), and whatever Safari has shipped by then (27.2 constructs shared `i64` memory, §16; whether its loads and stores perform has not been measured). Until then there is one web build. Under application-pool sizing, memory64 gives a Switch 1 guest nothing, and a second build would double the core, renderer, JIT, PTC and e2e matrices. `wasm_jit` keeps the address width inside one emitter helper (WASM_JIT.md J7.3), so the change stays local. **Multi-memory** remains the named alternative: guest RAM in a second memory addressed only by JIT-emitted code. It is blocked because Clang and Emscripten give C no way to touch a second memory, which would gut the softmmu's one-implementation property. Cheap to write down, expensive to rediscover.
 - **Memory size is fixed at boot: `initial === maximum`, growth disabled.** Growing a shared memory doesn't detach existing views; it leaves them short, still ending at the old size. Every worker would have to notice and rebuild its views, and Emscripten pays for the same problem with growable-heap wrappers on every JS heap access. Fixing the size removes that class of bug. The Switch's memory needs are known at boot; nothing legitimate requires growth.
@@ -1625,8 +1627,13 @@ Games will not boot past the first frame without these, in order:
 5. **`fsp-srv`** — filesystem, RomFS, save data (pre-decrypted NCA per §1.6)
 
    *As landed (v3.66).* `services/fsp/`: `fsp-srv` opens the program's own RomFS (`OpenDataStorageByCurrentProcess`) as an `IStorage`, read from the file the program was loaded from: the RomFS section of an NCA, or the asset section of an NRO (`nro_open_romfs`). The platform therefore keeps that file readable until the program is unloaded (§15). An NCA whose RomFS section is still encrypted fails to load, with §1.6's explanation. A malformed NRO asset section, or an NCA section layout the loader does not support, costs the program its RomFS, with a warning. Deviations:
-   - There is no SD card, save data, other title's data or patch data yet. Each answers with the error a console gives when it is absent, which libnx's startup accepts for the SD card.
+   - There is no save data, other title's data or patch data yet. Each answers with the error a console gives when it is absent. The SD card is below.
    - A read takes no virtual time, and it is synchronous: the handler reads the host file in 64 KiB steps.
+
+   *As landed (v3.88), the SD card.* `OpenSdCardFileSystem` gives an `IFileSystem` over `memory_fs`, a filesystem in the core's memory: 32 MiB in blocks of 16 KiB, 1024 files and directories, 64 of them open. Programs keep their settings there, and some stop at startup without one.
+   - **It lasts as long as the program.** Every load starts with an empty card, and nothing of it reaches the host. So runs stay repeatable. Files that outlive a run come with save data (§25 Phase 6).
+   - **Names** are found in any case (ASCII only), as on FAT and exFAT. A file is open for reading many times or for writing once, and what is open cannot be deleted or renamed. Both are from documentation and other implementations' behavior, not measured on a console.
+   - **Deviations:** time stamps are answered as not valid; QueryEntry and OperateRange are NotImplemented; new bytes of a file are 0, which a console does not promise; nothing takes virtual time.
 6. **`nvdrv:`** — ioctl surface (/dev/nvmap, /dev/nvhost-as-gpu, /dev/nvhost-gpu, /dev/nvhost-ctrl, /dev/nvhost-nvdec, /dev/nvhost-vic), GPFIFO submission → GPU command ring, syncpoints, video decode (§13)
 
    *As landed (v3.58, a stub: nothing is drawn).* `services/nvdrv/`, registered with `sm:` as `nvdrv`, `nvdrv:a`, `nvdrv:s` and `nvdrv:t` over one state. Commands Open, Ioctl, Ioctl2, Ioctl3, Close, Initialize and QueryEvent, plus three allowlisted stubs (SetAruid, SetAruidWithoutCheck, SetGraphicsFirmwareMemoryMarginEnabled). Every command succeeds as CMIF and carries the driver's own error in its payload; an unknown ioctl is NotImplemented, logged. Ioctls are matched on group and number alone, because clients disagree on the direction bits, and the argument is copied back even when the ioctl fails, because event waits return their id along with a timeout.
@@ -3155,9 +3162,13 @@ The format of this register is "what could go wrong," not "what will go wrong." 
 
 ---
 
-*Document version: 3.87.0*
+*Document version: 3.88.0*
 *Last updated: January 2027*
 *Maintained by: proxy-alt and Null6598*
+
+### Changelog v3.87 → v3.88 (summary)
+
+- **§12 item 5: an SD card in memory.** `fsp-srv` opens an empty one for every program, 32 MiB, and forgets it when the program is unloaded. §4's table names its memory.
 
 ### Changelog v3.86 → v3.87 (summary)
 
