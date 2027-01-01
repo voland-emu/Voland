@@ -515,9 +515,7 @@ static const Refused REFUSED[] = {
     {"fadd rounds up", V, SA_FADD(1, 2, 3) | SA_AT(2, 39)},
     {"fadd32i cc", V, SA_FADD32I(1, 2, 3) | SA_AT(1, 52)},
     {"fmul fmz", V, SA_FMUL(1, 2, 3) | SA_AT(2, 44)},
-    {"fmul d2", V, SA_FMUL(1, 2, 3) | SA_AT(1, 41)},
-    {"fmul d4", V, SA_FMUL(1, 2, 3) | SA_AT(2, 41)},
-    {"fmul m8", V, SA_FMUL(1, 2, 3) | SA_AT(4, 41)},
+    {"fmul scale 7", V, SA_FMUL(1, 2, 3) | SA_FMUL_SCALE(7)},
     {"fmul32i fmz", V, SA_FMUL32I(1, 2, 3) | SA_AT(2, 53)},
     {"ffma fmz", V, SA_FFMA(1, 2, 3, 4) | SA_AT(2, 53)},
     {"ffma rounds down", V, SA_FFMA(1, 2, 3, 4) | SA_AT(1, 51)},
@@ -672,7 +670,7 @@ static const Refused REFUSED[] = {
     {"longjmp", V, SA_OP(0xE310, 15)},
     {"bra into itself", V, SA_BRA | SA_AT(0xFFFFF8, 20)},
     {"bra to half an instruction", V, SA_BRA | SA_AT(4, 20)},
-    {"bra to hints", V, SA_BRA | SA_AT(0xFFFFE8, 20)},
+    {"bra into a word", V, SA_BRA | SA_AT(0xFFFFEC, 20)},
     {"bra to the header", V, SA_BRA | SA_AT(0xFFFF80, 20)},
     {"tex 1d", F, SA_OP(0xC038, 0)},
     {"tex 3d", F, SA_TEX(1, 2, 3, 0, 15) ^ SA_AT(3, 29)},
@@ -705,6 +703,32 @@ static const Refused REFUSED[] = {
     {"zero", V, 0},
     {"ones", V, UINT64_MAX},
 };
+
+/* FMUL's scale is a second product, of the first one's register. */
+static void test_scaled_multiply(void) {
+  static const uint32_t SCALES[7] = {0, 0x3F000000, 0x3E800000, 0x3E000000, 0x41000000, 0x40800000, 0x40000000};
+  Assembled program;
+  /* As uam compiles NanoVG's vertex program: r2 = r1 * r2 * 2, denormals as 0. */
+  CHECK((SA_FMUL(2, 1, 2) | SA_FMUL_SCALE(6) | SA_AT(1, 44)) == 0x5C681C0000270102ull);
+  for (uint32_t scale = 1; scale < 7; scale++) {
+    begin(&program, V);
+    sa_op(&program, SA_IF(SA_NOT(3), SA_FMUL(2, 1, 4) | SA_FMUL_SCALE(scale) | SA_SATURATE | SA_AT(1, 48)));
+    sa_op(&program, SA_EXIT);
+    CHECK_OK(decompile(V, &program));
+    CHECK(g_program.operation_count == 3 && g_program.block_count == 1);
+    const Shader_Operation *first = &g_program.operations[0], *second = &g_program.operations[1];
+    for (uint32_t i = 0; i < 2; i++) {
+      const Shader_Operation *operation = &g_program.operations[i];
+      CHECK(operation->op == SHADER_OP_FLOAT_MULTIPLY && operation->destination == 2);
+      CHECK(operation->only_if.number == 3 && operation->only_if.negate);
+    }
+    CHECK(!first->saturate && second->saturate); /* only what comes out in the end */
+    CHECK(first->sources[0].value == 1 && first->sources[1].value == 4 && first->sources[1].negate);
+    CHECK(second->sources[0].kind == SHADER_OPERAND_REGISTER && second->sources[0].value == 2);
+    CHECK(!second->sources[0].negate && !second->sources[0].absolute);
+    CHECK(second->sources[1].kind == SHADER_OPERAND_IMMEDIATE && second->sources[1].value == SCALES[scale]);
+  }
+}
 
 static void test_refused(void) {
   Assembled program;
@@ -826,6 +850,18 @@ static void test_flow(void) {
     all = false;
   }
   CHECK(all);
+
+  /* uam's way to write a jump: 3 is behind the hints at 0x70, 0 behind the
+   * header. Where there is no instruction behind them, the code is cut off. */
+  for (uint32_t to = 0; to < 9; to += 3) {
+    begin(&program, V);
+    for (uint32_t i = 0; i < 4; i++) sa_op(&program, SA_MOV(1, 2));
+    sa_op(&program, SA_IF(0, SA_BRA | sa_to_hints(&program, to)));
+    sa_op(&program, SA_EXIT);
+    CHECK(sa_to_hints(&program, to) != sa_to(&program, to));
+    CHECK_CODE(decompile(V, &program), to < 6 ? RESULT_OK : RESULT_INVALID_ARGUMENT);
+    if (to < 6) CHECK(g_program.loop_count == 1 && g_program.loops[0].first == (to == 0 ? 0 : 1));
+  }
 
   static const char *const REFUSED_FLOWS[] = {
       "b 1 . b 1",             /* no way out */
@@ -984,6 +1020,11 @@ static void test_headers(void) {
     }
     CHECK_CODE(shader_decompile(V, large, at, &g_program),
                moves < SHADER_MAX_OPERATIONS ? RESULT_OK : RESULT_OUT_OF_MEMORY);
+    /* The last one before the end becomes two operations. */
+    Assembled two = {.size = 0};
+    sa_word(&two, SA_FMUL(1, 2, 3) | SA_FMUL_SCALE(6));
+    memcpy(large + at - ((moves - 1) % 3 == 2 ? 24 : 16), two.bytes, 8);
+    CHECK_CODE(shader_decompile(V, large, at, &g_program), RESULT_OUT_OF_MEMORY);
   }
   begin(&program, V);
   memcpy(large, program.bytes, SHADER_HEADER_BYTES);
@@ -1299,6 +1340,7 @@ static void test_random(void) {
 int main(void) {
   test_vectors();
   test_samples();
+  test_scaled_multiply();
   test_refused();
   test_flow();
   test_flow_limits();

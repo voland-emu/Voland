@@ -33,6 +33,8 @@
 #define SA_FADD_I(d, a, f) SA_OP(0x3858, SA_R0(d) | SA_R8(a) | SA_F20(f))
 #define SA_FADD32I(d, a, f) SA_OP(0x0800, SA_R0(d) | SA_R8(a) | SA_I32(f))
 #define SA_FMUL(d, a, b) SA_OP(0x5C68, SA_R0(d) | SA_R8(a) | SA_R20(b))
+/* The product times 1/2, 1/4, 1/8, 8, 4 or 2; not in the 32I form. */
+#define SA_FMUL_SCALE(n) SA_AT(n, 41)
 #define SA_FMUL_C(d, a, c) SA_OP(0x4C68, SA_R0(d) | SA_R8(a) | (c))
 #define SA_FMUL_I(d, a, f) SA_OP(0x3868, SA_R0(d) | SA_R8(a) | SA_F20(f))
 #define SA_FMUL32I(d, a, f) SA_OP(0x1E00, SA_R0(d) | SA_R8(a) | SA_I32(f))
@@ -289,6 +291,12 @@ static inline int32_t sa_place(uint32_t n) { return (int32_t)(1 + n + n / 3); }
 /* The target field of a jump that is added next: instruction n. */
 static inline uint64_t sa_to(const Assembled *program, uint32_t n) {
   const int32_t distance = (sa_place(n) - sa_place(program->instructions) - 1) * 8;
+  return SA_AT((uint32_t)distance & 0xFFFFFFu, 20);
+}
+
+/* The same as compilers write it: the hints in front, if n starts a group. */
+static inline uint64_t sa_to_hints(const Assembled *program, uint32_t n) {
+  const int32_t distance = (sa_place(n) - (n % 3 == 0) - sa_place(program->instructions) - 1) * 8;
   return SA_AT((uint32_t)distance & 0xFFFFFFu, 20);
 }
 

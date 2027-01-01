@@ -74,6 +74,8 @@ typedef struct Decoder {
   uint64_t word;
   Form form;
   bool may_discard; /* the header says so */
+  bool is_full;     /* an operation was one too many; it is in `spare` */
+  Shader_Operation spare;
 } Decoder;
 
 static uint32_t field(uint64_t word, uint32_t bit, uint32_t bits) {
@@ -99,7 +101,12 @@ static uint32_t header_field(const uint8_t *header, uint32_t bit, uint32_t bits)
 /* The next operation, already counted. Its room was checked before the
  * instruction was looked at; no instruction makes two. */
 static Shader_Operation *append(Decoder *decoder, Shader_Op op) {
-  Shader_Operation *operation = &decoder->program->operations[decoder->program->operation_count++];
+  Shader_Operation *operation = &decoder->spare;
+  if (decoder->program->operation_count < SHADER_MAX_OPERATIONS) {
+    operation = &decoder->program->operations[decoder->program->operation_count++];
+  } else {
+    decoder->is_full = true;
+  }
   memset(operation, 0, sizeof(*operation));
   operation->op = (uint8_t)op;
   operation->destination = (uint8_t)field(decoder->word, DESTINATION_BIT, REGISTER_BITS);
@@ -227,15 +234,34 @@ static bool decode_float_add(Decoder *decoder) {
   return true;
 }
 
+/* FMUL can scale its product. That is an operation of its own here, which
+ * differs from the hardware only where the product alone is out of range. */
 static bool decode_float_multiply(Decoder *decoder) {
+  enum { SCALE_BIT = 41, SCALE_BITS = 3 };
+  static const uint32_t k_scales[1u << SCALE_BITS] = {
+      [1] = 0x3F000000, /* 1/2 */
+      [2] = 0x3E800000, /* 1/4 */
+      [3] = 0x3E000000, /* 1/8 */
+      [4] = 0x41000000, /* 8 */
+      [5] = 0x40800000, /* 4 */
+      [6] = 0x40000000, /* 2 */
+  };
   const bool is_long = decoder->form == FORM_LONG;
+  const uint32_t scale = is_long ? 0 : field(decoder->word, SCALE_BIT, SCALE_BITS);
+  if (scale != 0 && k_scales[scale] == 0) return false;
   Shader_Operand b;
   if (!flexible_operand(decoder, &b)) return false;
   modify_float(&b, false, !is_long && has(decoder, 48));
   Shader_Operation *operation = append(decoder, SHADER_OP_FLOAT_MULTIPLY);
-  operation->saturate = has(decoder, is_long ? 55 : 50);
   operation->sources[0] = register_operand(decoder, SOURCE_A_BIT);
   operation->sources[1] = b;
+  if (scale != 0) {
+    operation = append(decoder, SHADER_OP_FLOAT_MULTIPLY);
+    operation->sources[0] = register_operand(decoder, DESTINATION_BIT);
+    operation->sources[1] =
+        (Shader_Operand){.kind = SHADER_OPERAND_IMMEDIATE, .value = k_scales[scale]};
+  }
+  operation->saturate = has(decoder, is_long ? 55 : 50);
   return true;
 }
 
@@ -875,9 +901,9 @@ typedef struct Instruction {
 } Instruction;
 
 /* Bits that rule a form out: writing or reading condition codes, rounding
- * other than to nearest, 0 * x = 0 for any x, a scaled product. */
+ * other than to nearest, 0 * x = 0 for any x. */
 #define ADD_REFUSED (BIT(39) | BIT(40) | BIT(47))
-#define MULTIPLY_REFUSED (ADD_REFUSED | BIT(41) | BIT(42) | BIT(43) | BIT(45))
+#define MULTIPLY_REFUSED (ADD_REFUSED | BIT(45))
 #define FUSED_REFUSED (BIT(47) | BIT(51) | BIT(52) | BIT(54))
 #define INTEGER_ADD_REFUSED (BIT(43) | BIT(47) | BIT(50))
 #define INTEGER_COMPARE_REFUSED BIT(43) /* the upper half of 64 bits */
@@ -978,8 +1004,8 @@ static bool decode_instruction(Decoder *decoder) {
     decoder->form = instruction->form;
     const uint32_t count = decoder->program->operation_count;
     if (!instruction->decode(decoder)) return false;
-    if (decoder->program->operation_count > count) {
-      decoder->program->operations[count].only_if = predicate_at(decoder, PREDICATE_BIT);
+    for (uint32_t k = count; k < decoder->program->operation_count; k++) {
+      decoder->program->operations[k].only_if = predicate_at(decoder, PREDICATE_BIT);
     }
     return true;
   }
@@ -1095,15 +1121,16 @@ static Flow_Kind flow_kind(uint64_t word) {
   return kind;
 }
 
-/* Where a BRA goes, or what a push pushes. */
+/* Where a BRA goes, or what a push pushes. Compilers name a group by its
+ * hints, which stand for the first instruction behind them. */
 static Error jump_target(const Flow *flow, Shader_Program *program, uint32_t at, uint16_t *out) {
   uint32_t distance = field(flow_word(flow, at), JUMP_OFFSET_BIT, JUMP_OFFSET_BITS);
   if ((distance >> (JUMP_OFFSET_BITS - 1) & 1u) != 0) distance |= UINT32_MAX << JUMP_OFFSET_BITS;
-  const int64_t target = ((int64_t)at + 1) * (int64_t)WORD_BYTES + (int32_t)distance;
-  if (target < 0 || target % (int64_t)WORD_BYTES != 0 ||
-      target / (int64_t)WORD_BYTES % (int64_t)GROUP_WORDS == 0) {
+  int64_t target = ((int64_t)at + 1) * (int64_t)WORD_BYTES + (int32_t)distance;
+  if (target < 0 || target % (int64_t)WORD_BYTES != 0) {
     return flow_refused(flow, program, at, "a shader jump to something else than an instruction");
   }
+  if (target / (int64_t)WORD_BYTES % (int64_t)GROUP_WORDS == 0) target += WORD_BYTES;
   if (target / (int64_t)WORD_BYTES >= flow->word_count) {
     return ERR(RESULT_INVALID_ARGUMENT, "the shader program does not end");
   }
@@ -1267,9 +1294,6 @@ static Error decode_code(Flow *flow, Decoder *decoder) {
   Shader_Program *program = decoder->program;
   for (uint32_t at = 0; at < flow->looked_at; at++) {
     if (flow->stacks[at] == STACK_UNKNOWN) continue;
-    if (program->operation_count == SHADER_MAX_OPERATIONS) {
-      return ERR(RESULT_OUT_OF_MEMORY, "the shader program is too long");
-    }
     if (starts_block(flow, at)) {
       if (program->block_count == SHADER_MAX_BLOCKS) {
         return ERR(RESULT_OUT_OF_MEMORY, "the shader program has too many blocks");
@@ -1291,6 +1315,7 @@ static Error decode_code(Flow *flow, Decoder *decoder) {
     } else if (kind == FLOW_NONE && !decode_instruction(decoder)) {
       return flow_refused(flow, program, at, "a shader instruction that is not supported");
     }
+    if (decoder->is_full) return ERR(RESULT_OUT_OF_MEMORY, "the shader program is too long");
     program->blocks[program->block_count - 1].operation_count +=
         (uint16_t)(program->operation_count - count);
   }
