@@ -7,10 +7,9 @@
  * and 64-bit instructions, three after each word of scheduling hints, which
  * do not matter here. The header says what the program reads and writes.
  *
- * So far: vertex and fragment programs that run from top to bottom. That is
- * enough for vertices from a buffer or a constant table, a matrix,
- * interpolated colors, and two-dimensional textures. Predicates, branches,
- * discard and everything not in Shader_Op are RESULT_NOT_IMPLEMENTED: the draw
+ * So far: vertex and fragment programs that run from top to bottom, with
+ * arithmetic, comparisons, predicates, discard and two-dimensional textures.
+ * Branches and everything not in Shader_Op are RESULT_NOT_IMPLEMENTED: the draw
  * is then skipped, never drawn wrongly.
  *
  * Textures. TEX and TEXS name a texture by where its handle is: a word of a
@@ -33,13 +32,15 @@
 #include "common/result.h"
 
 /* Part of any cache's key: bumped when the output can change. */
-#define SHADER_DECOMPILER_VERSION 2u
+#define SHADER_DECOMPILER_VERSION 3u
 
 #define SHADER_HEADER_BYTES 80u
 /* The most of a program that is looked at, header included. */
 #define SHADER_MAX_BYTES (64u * 1024u)
 #define SHADER_MAX_OPERATIONS 2048u
 #define SHADER_REGISTER_ZERO 255u /* reads 0, writes go nowhere */
+#define SHADER_PREDICATE_COUNT 7u
+#define SHADER_PREDICATE_TRUE 7u /* reads true, writes go nowhere */
 #define SHADER_GENERIC_COUNT 32u /* four-component inputs and outputs */
 #define SHADER_CONSTANT_BUFFER_COUNT 18u
 /* Where inputs and outputs are, in bytes: four words each, a word for the
@@ -74,8 +75,37 @@ typedef enum Shader_Op {
   SHADER_OP_STORE_ATTRIBUTE,     /* `count` words from register `destination` on */
   SHADER_OP_INTERPOLATE,         /* d = input at `offset`; times a for perspective */
   SHADER_OP_SAMPLE, /* texture number `buffer` at (a, b); c as `detail` says */
+  /* p = (a ? b) logic c, and q = !(a ? b) logic c, with `compare` for "?" */
+  SHADER_OP_FLOAT_COMPARE,
+  SHADER_OP_INTEGER_COMPARE,
+  SHADER_OP_INTEGER_COMPARE_SIGNED,
+  SHADER_OP_PREDICATE_LOGIC, /* p = (a logic_first b) logic c, q = !(a logic_first b) logic c */
+  SHADER_OP_SELECT,          /* d = predicate c ? a : b */
+  SHADER_OP_DISCARD, /* fragment: writes nothing, but runs on, as its neighbors may need it */
   SHADER_OP_EXIT,
 } Shader_Op;
+
+/* What a comparison takes as true: any of these, the hardware's numbers. */
+typedef enum Shader_Compare {
+  SHADER_COMPARE_LESS = 1u << 0,
+  SHADER_COMPARE_EQUAL = 1u << 1,
+  SHADER_COMPARE_GREATER = 1u << 2,
+  SHADER_COMPARE_UNORDERED = 1u << 3, /* floats: one is NaN */
+} Shader_Compare;
+
+typedef enum Shader_Logic {
+  SHADER_LOGIC_AND = 0,
+  SHADER_LOGIC_OR,
+  SHADER_LOGIC_XOR,
+  SHADER_LOGIC_COUNT,
+} Shader_Logic;
+
+/* A predicate that is read. */
+typedef struct Shader_Predicate {
+  uint8_t number; /* or SHADER_PREDICATE_TRUE */
+  bool negate;
+} Shader_Predicate;
+
 
 typedef enum Shader_Operand_Kind {
   SHADER_OPERAND_NONE = 0,
@@ -102,6 +132,7 @@ typedef enum Shader_Detail {
 
 typedef struct Shader_Operation {
   uint8_t op; /* Shader_Op */
+  Shader_Predicate only_if; /* else the operation does nothing */
   uint8_t destination;
   bool saturate; /* clamp the result to [0, 1] */
   bool wrap;     /* a shift's amount counts modulo 32 */
@@ -115,6 +146,16 @@ typedef struct Shader_Operation {
   uint8_t components; /* bit 0 is red */
   uint8_t destination_high;
   uint8_t detail; /* Shader_Detail */
+  /* Comparisons and logic. Both results are found before either is written.
+   * They never go to the same predicate, unless that is
+   * SHADER_PREDICATE_TRUE. */
+  uint8_t compare;     /* Shader_Compare bits: none is never, all is always */
+  uint8_t logic_first; /* Shader_Logic */
+  uint8_t logic;
+  uint8_t predicate_destination, predicate_destination_not; /* p and q */
+  /* a, b, c; comparisons and SELECT have only c. Unused ones are
+   * SHADER_PREDICATE_TRUE. */
+  Shader_Predicate predicates[3];
   uint32_t offset;
   Shader_Operand sources[3];
 } Shader_Operation;

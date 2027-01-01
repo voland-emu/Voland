@@ -437,6 +437,117 @@ static void test_interpolation(Gpu *gpu) {
   expect_pixel("position", pixel, (const float[4]){0.5f, 0.6875f, 1.375f, 1.0f});
 }
 
+/* Comparisons: less, equal, greater, and where floats are odd. */
+typedef struct Pair {
+  uint32_t a, b;
+  uint32_t outcome; /* Shader_Compare: which one is true */
+} Pair;
+
+/* Draws, for each of four pairs, 1 if the comparison and 2 if not. The pairs
+ * come from c1, so that no compiler knows them. */
+static void compare_pairs(Gpu *gpu, const char *name, const Pair pairs[4], uint32_t compare,
+                          bool floats, uint64_t modifiers) {
+  static const uint8_t VARYINGS[SHADER_GENERIC_COUNT] = {0};
+  uint32_t constants[CONSTANT_BYTES / sizeof(uint32_t)] = {0};
+  float pixel[4], expected[4];
+  Assembled vertex, fragment;
+  sa_table_vertex_program(&vertex);
+  sa_begin_fragment(&fragment);
+  sa_op(&fragment, SA_MOV32I(20, 0x3F800000));
+  for (uint32_t i = 0; i < 4; i++) {
+    constants[i] = pairs[i].a;
+    constants[4 + i] = pairs[i].b;
+    expected[i] = (pairs[i].outcome & compare) != 0 ? 1.0f : 2.0f;
+    sa_op(&fragment, SA_MOV_C(10, C(i)));
+    sa_op(&fragment, (floats ? SA_FSETP_C(1, 2, 10, compare, C(4 + i))
+                             : SA_ISETP_C(1, 2, 10, compare, C(4 + i))) | modifiers);
+    sa_op(&fragment, SA_SEL_I(i, 20, 0x40000, 1));
+    sa_op(&fragment, SA_IF(2, SA_MOV32I(i, TWO)));
+  }
+  sa_op(&fragment, SA_EXIT);
+  draw_pixel(gpu, &vertex, &fragment, VARYINGS, VERTEX_CONSTANTS, constants, pixel);
+  expect_pixel(name, pixel, expected);
+}
+
+static void test_comparisons(Gpu *gpu) {
+  enum { LESS = 1, EQUAL = 2, GREATER = 4, UNORDERED = 8 };
+  static const Pair ORDERED[4] = {{0xBF800000, 0x3F800000, LESS}, {0x3FC00000, 0x3FC00000, EQUAL},
+                                  {0x3F800000, 0xC0000000, GREATER}, {0x80000000, 0, EQUAL}};
+  static const Pair ODD[4] = {{0x7FC00000, 0x3F800000, UNORDERED}, {0x3F800000, 0xFFC00001, UNORDERED},
+                              {0x7F800000, 0x7F7FFFFF, GREATER}, {0xFF800000, 0x7F800000, LESS}};
+  static const Pair MODIFIED[4] = {{0x40000000, 0xBF800000, LESS}, /* -a, |b| */
+                                   {0xBF800000, 0x3F800000, EQUAL}, {0xC0400000, 0x40000000, GREATER},
+                                   {0x7FC00000, 0x7FC00000, UNORDERED}};
+  static const Pair UNSIGNED[4] = {{3, 5, LESS}, {0x80000000, 0x80000000, EQUAL},
+                                   {0xFFFFFFFF, 1, GREATER}, {0, 0xFFFFFFFF, LESS}};
+  static const Pair SIGNED[4] = {{0xFFFFFFFF, 1, LESS}, {0x80000000, 0x80000000, EQUAL},
+                                 {1, 0x80000000, GREATER}, {0x80000000, 0x7FFFFFFF, LESS}};
+  for (uint32_t compare = 0; compare < 16; compare++) {
+    compare_pairs(gpu, "fsetp", ORDERED, compare, true, 0);
+    compare_pairs(gpu, "fsetp, odd", ODD, compare, true, 0);
+    compare_pairs(gpu, "fsetp -a |b|", MODIFIED, compare, true, SA_AT(3, 43));
+  }
+  for (uint32_t compare = 0; compare < 8; compare++) {
+    compare_pairs(gpu, "isetp u32", UNSIGNED, compare, false, 0);
+    compare_pairs(gpu, "isetp s32", SIGNED, compare, false, SA_ISETP_SIGNED);
+  }
+}
+
+static bool combine(uint32_t logic, bool a, bool b) {
+  return logic == 0 ? a && b : logic == 1 ? a || b : a != b;
+}
+
+/* Every way to combine three predicates, for all their values: two bits for
+ * each of the eight in one register, added up under those predicates. */
+static void test_predicate_logic(Gpu *gpu) {
+  static const uint8_t VARYINGS[SHADER_GENERIC_COUNT] = {0};
+  uint32_t constants[CONSTANT_BYTES / sizeof(uint32_t)] = {[1] = 1};
+  Assembled vertex, fragment;
+  sa_table_vertex_program(&vertex);
+  for (uint32_t logic = 0; logic < 9; logic++) {
+    uint32_t expected = 0x3F800000;
+    sa_begin_fragment(&fragment);
+    sa_op(&fragment, SA_MOV32I(0, 0x3F800000));
+    for (uint32_t values = 0; values < 8; values++) {
+      for (uint32_t i = 0; i < 3; i++) { /* p0 to p2: is c1[bit] not 0 */
+        sa_op(&fragment, SA_ISETP_C(i, 7, SA_RZ, SA_NE, C(values >> i & 1u)));
+      }
+      /* c is p2 negated, and p2 is written as well. */
+      sa_op(&fragment, (SA_PSETP(2, 3, 0, 1) ^ SA_WITH(SA_NOT(2))) | SA_AT(logic % 3, 24) | SA_AT(logic / 3, 45));
+      sa_op(&fragment, SA_IF(2, SA_IADD_I(0, 0, 1u << values)));
+      sa_op(&fragment, SA_IF(3, SA_IADD_I(0, 0, 0x100u << values)));
+      const bool first = combine(logic % 3, values & 1u, values >> 1 & 1u), c = (values >> 2 & 1u) == 0;
+      if (combine(logic / 3, first, c)) expected += 1u << values;
+      if (combine(logic / 3, !first, c)) expected += 0x100u << values;
+    }
+    sa_op(&fragment, SA_EXIT);
+    float pixel[4];
+    uint32_t bits;
+    draw_pixel(gpu, &vertex, &fragment, VARYINGS, VERTEX_CONSTANTS, constants, pixel);
+    memcpy(&bits, pixel, sizeof bits);
+    if (bits != expected) fprintf(stderr, "logic %u: %08x, not %08x\n%s\n", logic, bits, expected, g_text);
+    CHECK(bits == expected);
+  }
+}
+
+static void test_discard(Gpu *gpu) {
+  static const uint8_t VARYINGS[SHADER_GENERIC_COUNT] = {0};
+  Assembled vertex, fragment;
+  sa_table_vertex_program(&vertex);
+  for (uint32_t compare = SA_LT; compare <= SA_GT; compare += SA_GT - SA_LT) {
+    sa_begin_fragment(&fragment);
+    sa_may_discard(&fragment);
+    sa_op(&fragment, SA_FSETP_C(0, 7, SA_RZ, compare, C(0))); /* 0 against 1.5 */
+    sa_op(&fragment, SA_IF(0, SA_KIL));
+    for (uint32_t i = 0; i < 4; i++) sa_op(&fragment, SA_MOV_C(i, C(i % 3)));
+    sa_op(&fragment, SA_EXIT);
+    float pixel[4];
+    draw_pixel(gpu, &vertex, &fragment, VARYINGS, VERTEX_CONSTANTS, INPUTS, pixel);
+    expect_pixel("discard", pixel, compare == SA_LT ? (const float[4]){-99, -99, -99, -99}
+                                                    : (const float[4]){1.5f, -2.5f, 4.0f, 1.5f});
+  }
+}
+
 typedef struct Sampling {
   const char *name;
   uint64_t word;
@@ -505,6 +616,27 @@ static void test_sampling(Gpu *gpu) {
   }
 }
 
+/* Under a predicate that holds, and one that does not. */
+static void test_conditional_sample(Gpu *gpu) {
+  static const uint8_t VARYINGS[SHADER_GENERIC_COUNT] = {0};
+  Assembled vertex, fragment;
+  sa_table_vertex_program(&vertex);
+  for (uint32_t k = 0; k < 4; k++) g_sampling.textures[0].swizzle[k] = (uint8_t)k;
+  g_sampling.textures[0].lod_bias = 0;
+  for (uint32_t taken = 0; taken < 2; taken++) {
+    sa_begin_fragment(&fragment);
+    sa_op(&fragment, SA_FSETP_C(0, 1, SA_RZ, SA_LT, C(0)));
+    sa_op(&fragment, SA_MOV32I(4, 0x3E800000));
+    sa_op(&fragment, SA_MOV32I(5, 0x3E800000));
+    sa_op(&fragment, SA_IF(taken ? 0 : 1, SA_TEX(0, 4, 6, 0, 15)));
+    sa_op(&fragment, SA_EXIT);
+    float pixel[4];
+    draw_pixel(gpu, &vertex, &fragment, VARYINGS, VERTEX_CONSTANTS, INPUTS, pixel);
+    expect_pixel("conditional sample", pixel, taken ? (const float[4]){0.2f, 0.4f, 0.6f, 0.8f}
+                                                    : (const float[4]){0, 0, 0, 0});
+  }
+}
+
 static void test_random(Gpu *gpu) {
   Assembled program;
   uint64_t state = 0xD1B54A32D192ED03ull;
@@ -553,7 +685,11 @@ int main(void) {
   }
   test_arithmetic(&gpu);
   test_interpolation(&gpu);
+  test_comparisons(&gpu);
+  test_predicate_logic(&gpu);
+  test_discard(&gpu);
   test_sampling(&gpu);
+  test_conditional_sample(&gpu);
   test_random(&gpu);
   wgpuPipelineLayoutRelease(gpu.layout);
   for (uint32_t i = 0; i < 4; i++) wgpuBindGroupLayoutRelease(gpu.groups[i]);

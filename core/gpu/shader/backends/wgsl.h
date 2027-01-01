@@ -6,6 +6,12 @@
  * its end gives 0. Arithmetic is the host GPU's: NaN payloads, denormals and
  * the last bit of a reciprocal can differ from the Tegra X1's.
  *
+ * Comparisons find NaN by its bits, because WGSL may assume that there is none.
+ *
+ * WGSL refuses textureSample where neighboring pixels may have parted ways.
+ * The hardware does not; its mip level is then undefined, as in GLSL. A program
+ * that samples there turns that check off with a `diagnostic` directive.
+ *
  * Bindings, which renderer/guest_draw.h fills:
  *   group 0, binding 0   Shader_Environment (vertex stage)
  *   group 1, binding n   constant buffer n of the vertex stage

@@ -88,6 +88,37 @@
 #define SA_TEXS(d, high, a, b, word, kind, components)                                        \
   SA_OP(0xD800, SA_R0(d) | SA_R8(a) | SA_R20(b) | SA_AT(high, 28) | SA_AT(word, 36) | \
                     SA_AT(components, 50) | SA_AT(kind, 53))
+/* An instruction under predicate `p` instead of always; SA_NOT(p) for !p. */
+#define SA_IF(p, word) (((word) & ~SA_AT(15, 16)) | SA_AT(p, 16))
+#define SA_NOT(p) ((p) | 8u)
+/* fsetp/isetp p, q, a <compare> b, and pt; psetp p, q, a and b and pt. The
+ * other ways to combine: SA_AT(1 or 2, 45), and for psetp's first SA_AT(.., 24). */
+#define SA_SET(p, q) (SA_AT(p, 3) | SA_AT(q, 0) | SA_AT(7, 39))
+#define SA_WITH(c) (SA_AT(7, 39) ^ SA_AT(c, 39)) /* xor it in: and c instead of pt */
+#define SA_FSETP(p, q, a, compare, b) \
+  SA_OP(0x5BB0, SA_SET(p, q) | SA_R8(a) | SA_AT(compare, 48) | SA_R20(b))
+#define SA_FSETP_C(p, q, a, compare, c) \
+  SA_OP(0x4BB0, SA_SET(p, q) | SA_R8(a) | SA_AT(compare, 48) | (c))
+#define SA_FSETP_I(p, q, a, compare, f) \
+  SA_OP(0x36B0, SA_SET(p, q) | SA_R8(a) | SA_AT(compare, 48) | SA_F20(f))
+#define SA_ISETP(p, q, a, compare, b) \
+  SA_OP(0x5B60, SA_SET(p, q) | SA_R8(a) | SA_AT(compare, 49) | SA_R20(b))
+#define SA_ISETP_C(p, q, a, compare, c) \
+  SA_OP(0x4B60, SA_SET(p, q) | SA_R8(a) | SA_AT(compare, 49) | (c))
+#define SA_ISETP_I(p, q, a, compare, i) \
+  SA_OP(0x3660, SA_SET(p, q) | SA_R8(a) | SA_AT(compare, 49) | SA_I20(i))
+#define SA_ISETP_SIGNED SA_AT(1, 48)
+#define SA_PSETP(p, q, a, b) SA_OP(0x5090, SA_SET(p, q) | SA_AT(a, 12) | SA_AT(b, 29))
+#define SA_SEL(d, a, b, p) SA_OP(0x5CA0, SA_R0(d) | SA_R8(a) | SA_R20(b) | SA_AT(p, 39))
+#define SA_SEL_C(d, a, c, p) SA_OP(0x4CA0, SA_R0(d) | SA_R8(a) | (c) | SA_AT(p, 39))
+#define SA_SEL_I(d, a, i, p) SA_OP(0x38A0, SA_R0(d) | SA_R8(a) | SA_I20(i) | SA_AT(p, 39))
+#define SA_LT 1u
+#define SA_EQ 2u
+#define SA_LE 3u
+#define SA_GT 4u
+#define SA_NE 5u
+#define SA_GE 6u
+#define SA_KIL SA_OP(0xE330, 15)
 #define SA_NOP SA_OP(0x50B0, SA_AT(15, 8))
 #define SA_DEPBAR SA_OP(0xF0F0, 0)
 #define SA_EXIT SA_OP(0xE300, 15)
@@ -140,6 +171,9 @@ static inline void sa_begin_fragment(Assembled *program) {
 static inline void sa_interpolate(Assembled *program, uint32_t n, uint32_t mode) {
   for (uint32_t i = 0; i < 4; i++) sa_header_bits(program, 192 + n * 8 + i * 2, 2, mode);
 }
+
+/* KillsPixels of a pixel program: without it there may be no KIL. */
+static inline void sa_may_discard(Assembled *program) { sa_header_bits(program, 15, 1, 1); }
 
 static inline void sa_op(Assembled *program, uint64_t word) {
   if (program->instructions++ % 3 == 0) sa_word(program, 0x001F8000FC0007E0ull); /* hints */
@@ -198,6 +232,10 @@ static const uint64_t SA_OPCODES[] = {
     SA_SHR(0, 0, 0),     SA_SHR_I(0, 0, 0),    SA_LDC(0, 0, 0, 0),     SA_LDC64(0, 0, 0, 0),
     SA_NOP,              SA_TEX(0, 0, 0, 0, 0), SA_TEX(0, 0, 0, 0, 0) | SA_TEX_LL,
     SA_TEXS(0, 0, 0, 0, 0, 1, 0), SA_TEXS(0, 0, 0, 0, 0, 3, 0),
+    SA_FSETP(0, 0, 0, 0, 0), SA_FSETP_C(0, 0, 0, 0, 0), SA_FSETP_I(0, 0, 0, 0, 0),
+    SA_ISETP(0, 0, 0, 0, 0), SA_ISETP_C(0, 0, 0, 0, 0), SA_ISETP_I(0, 0, 0, 0, 0),
+    SA_PSETP(0, 0, 0, 0), SA_SEL(0, 0, 0, 0), SA_SEL_C(0, 0, 0, 0), SA_SEL_I(0, 0, 0, 0),
+    SA_KIL,
 };
 
 static inline uint64_t sa_random(uint64_t *state) {
@@ -213,7 +251,9 @@ static inline uint64_t sa_random_instruction(uint64_t *state) {
   const uint64_t opcode = SA_OPCODES[sa_random(state) % (sizeof SA_OPCODES / sizeof SA_OPCODES[0])];
   uint64_t fields = SA_R0(0xFF) | SA_R8(0xFF) | SA_AT(0x3FFF, 20);
   if (sa_random(state) % 4 == 0) fields |= SA_AT(0x3FFFFF, 34);
-  return opcode | (sa_random(state) & fields);
+  const uint64_t word = opcode | (sa_random(state) & fields);
+  if (sa_random(state) % 4 != 0) return word;
+  return SA_IF(sa_random(state) % 15, word); /* 15 would be never */
 }
 
 #endif /* VOLAND_TESTS_SHADER_ASSEMBLER_H */
