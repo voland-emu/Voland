@@ -337,50 +337,48 @@ static const char *const COMPARE_TEXT[] = {
 };
 #define COMPARE_ORDERED (SHADER_COMPARE_LESS | SHADER_COMPARE_EQUAL | SHADER_COMPARE_GREATER)
 
-static void put_float_compare(Writer *writer, const Shader_Operation *operation) {
-  const uint32_t ordered = operation->compare & COMPARE_ORDERED;
-  const bool or_unordered = (operation->compare & SHADER_COMPARE_UNORDERED) != 0;
+static void put_float_compare(Writer *writer, uint32_t compare, const Shader_Operand *left,
+                              const Shader_Operand *right) {
+  const uint32_t ordered = compare & COMPARE_ORDERED;
+  const bool or_unordered = (compare & SHADER_COMPARE_UNORDERED) != 0;
   if (ordered == (or_unordered ? COMPARE_ORDERED : 0u)) {
     put(writer, "%s", or_unordered ? "true" : "false");
     return;
   }
   /* A sign makes no difference to what is NaN. */
-  const Operand_Text a_bits = bits_text(writer, &operation->sources[0]);
-  const Operand_Text b_bits = bits_text(writer, &operation->sources[1]);
+  const Operand_Text a_bits = bits_text(writer, left), b_bits = bits_text(writer, right);
   put(writer, or_unordered ? "is_nan(%s) || is_nan(%s)" : "!(is_nan(%s) || is_nan(%s))",
       a_bits.text, b_bits.text);
   if (ordered == 0 || ordered == COMPARE_ORDERED) return;
-  const Operand_Text a = float_text(writer, &operation->sources[0]);
-  const Operand_Text b = float_text(writer, &operation->sources[1]);
+  const Operand_Text a = float_text(writer, left), b = float_text(writer, right);
   put(writer, " %s (%s %s %s)", or_unordered ? "||" : "&&", a.text, COMPARE_TEXT[ordered], b.text);
 }
 
-static void put_integer_compare(Writer *writer, const Shader_Operation *operation) {
-  const uint32_t ordered = operation->compare & COMPARE_ORDERED;
+static void put_integer_compare(Writer *writer, uint32_t compare, bool is_signed,
+                                const Shader_Operand *left, const Shader_Operand *right) {
+  const uint32_t ordered = compare & COMPARE_ORDERED;
   if (ordered == 0 || ordered == COMPARE_ORDERED) {
     put(writer, "%s", ordered == 0 ? "false" : "true");
     return;
   }
-  const Operand_Text a = bits_text(writer, &operation->sources[0]);
-  const Operand_Text b = bits_text(writer, &operation->sources[1]);
-  put(writer,
-      operation->op == SHADER_OP_INTEGER_COMPARE_SIGNED ? "bitcast<i32>(%s) %s bitcast<i32>(%s)"
-                                                        : "%s %s %s",
-      a.text, COMPARE_TEXT[ordered], b.text);
+  const Operand_Text a = bits_text(writer, left), b = bits_text(writer, right);
+  put(writer, is_signed ? "bitcast<i32>(%s) %s bitcast<i32>(%s)" : "%s %s %s", a.text,
+      COMPARE_TEXT[ordered], b.text);
 }
 
-static void put_predicates(Writer *writer, const Shader_Operation *operation) {
+static void put_comparison(Writer *writer, const Shader_Operation *operation) {
   const uint32_t to[2] = {operation->predicate_destination, operation->predicate_destination_not};
   const Shader_Predicate with = operation->predicates[2];
-  if (to[0] == SHADER_PREDICATE_TRUE && to[1] == SHADER_PREDICATE_TRUE) return;
+  const Shader_Operand *a = &operation->sources[0], *b = &operation->sources[1];
   put(writer, "  test = ");
   if (operation->op == SHADER_OP_FLOAT_COMPARE) {
-    put_float_compare(writer, operation);
+    put_float_compare(writer, operation->compare, a, b);
   } else if (operation->op == SHADER_OP_PREDICATE_LOGIC) {
     put(writer, "%s %s %s", predicate_text(operation->predicates[0]).text,
         logic_text(operation->logic_first), predicate_text(operation->predicates[1]).text);
   } else {
-    put_integer_compare(writer, operation);
+    put_integer_compare(writer, operation->compare,
+                        operation->op == SHADER_OP_INTEGER_COMPARE_SIGNED, a, b);
   }
   put(writer, ";\n");
   /* Read before either result is written: it may be one of them. */
@@ -392,6 +390,115 @@ static void put_predicates(Writer *writer, const Shader_Operation *operation) {
     if (!plain) put(writer, " %s other", logic_text(operation->logic));
     put(writer, ";\n");
   }
+  if (operation->destination == SHADER_REGISTER_ZERO) return;
+  put(writer, "  r%u = select(0u, 0x%xu, test", operation->destination, operation->true_value);
+  if (!plain) put(writer, " %s other", logic_text(operation->logic));
+  put(writer, ");\n");
+}
+
+static void put_choice(Writer *writer, const Shader_Operation *operation) {
+  static const Shader_Operand k_zero = {.kind = SHADER_OPERAND_REGISTER,
+                                        .value = SHADER_REGISTER_ZERO};
+  const Operand_Text a = bits_text(writer, &operation->sources[0]);
+  const Operand_Text b = bits_text(writer, &operation->sources[1]);
+  put(writer, "  r%u = select(%s, %s, ", operation->destination, b.text, a.text);
+  if (operation->op == SHADER_OP_FLOAT_CHOOSE) {
+    put_float_compare(writer, operation->compare, &operation->sources[2], &k_zero);
+  } else {
+    put_integer_compare(writer, operation->compare,
+                        operation->op == SHADER_OP_INTEGER_CHOOSE_SIGNED, &operation->sources[2],
+                        &k_zero);
+  }
+  put(writer, ");\n");
+}
+
+static void put_min_max(Writer *writer, const Shader_Operation *operation) {
+  const Operand_Text a = bits_text(writer, &operation->sources[0]);
+  const Operand_Text b = bits_text(writer, &operation->sources[1]);
+  const Predicate_Text is_min = predicate_text(operation->predicates[2]);
+  put(writer, "  r%u = ", operation->destination);
+  if (operation->op == SHADER_OP_FLOAT_MIN_MAX) {
+    const Operand_Text a_float = float_text(writer, &operation->sources[0]);
+    const Operand_Text b_float = float_text(writer, &operation->sources[1]);
+    put(writer, "min_max(%s, %s, %s, %s, %s);\n", is_min.text, a.text, b.text, a_float.text,
+        b_float.text);
+  } else if (operation->op == SHADER_OP_INTEGER_MIN_MAX_SIGNED) {
+    put(writer, "min_max_i32(%s, bitcast<i32>(%s), bitcast<i32>(%s));\n", is_min.text, a.text,
+        b.text);
+  } else {
+    put(writer, "min_max_u32(%s, %s, %s);\n", is_min.text, a.text, b.text);
+  }
+}
+
+static Operand_Text bit_logic_text(const Writer *writer, const Shader_Operand *operand) {
+  const Operand_Text bits = bits_text(writer, operand);
+  Operand_Text result;
+  snprintf(result.text, sizeof(result.text), "%s%.40s", operand->invert ? "~" : "", bits.text);
+  return result;
+}
+
+static void put_bit_logic(Writer *writer, const Shader_Operation *operation) {
+  static const char k_signs[SHADER_LOGIC_COUNT] = {'&', '|', '^'};
+  const Operand_Text a = bit_logic_text(writer, &operation->sources[0]);
+  const Operand_Text b = bit_logic_text(writer, &operation->sources[1]);
+  const char sign = k_signs[operation->logic];
+  /* First the predicate: the result may replace an operand. */
+  if (operation->predicate_destination != SHADER_PREDICATE_TRUE) {
+    put(writer, "  p%u = ", operation->predicate_destination);
+    if (operation->compare == 0 || operation->compare == COMPARE_ORDERED) {
+      put(writer, "%s;\n", operation->compare == 0 ? "false" : "true");
+    } else {
+      put(writer, "(%s %c %s) %s 0u;\n", a.text, sign, b.text, COMPARE_TEXT[operation->compare]);
+    }
+  }
+  if (operation->destination == SHADER_REGISTER_ZERO) return;
+  put(writer, "  r%u = %s %c %s;\n", operation->destination, a.text, sign, b.text);
+}
+
+/* What is needed of these is written in front of the program. Arguments
+ * called `bits` are a float's before its modifiers: compilers may assume that
+ * a calculated one is not NaN. */
+static const struct {
+  Shader_Op op;
+  const char *text;
+} FUNCTIONS[] = {
+    {SHADER_OP_FLOAT_MIN_MAX,
+     "fn min_max(is_min: bool, a_bits: u32, b_bits: u32, a: f32, b: f32) -> u32 {\n"
+     "  if (is_nan(a_bits)) { return bitcast<u32>(b); }\n"
+     "  if (is_nan(b_bits)) { return bitcast<u32>(a); }\n"
+     "  return bitcast<u32>(select(max(a, b), min(a, b), is_min));\n}\n"},
+    {SHADER_OP_INTEGER_MIN_MAX,
+     "fn min_max_u32(is_min: bool, a: u32, b: u32) -> u32 { return select(max(a, b), min(a, b), is_min); }\n"},
+    {SHADER_OP_INTEGER_MIN_MAX_SIGNED,
+     "fn min_max_i32(is_min: bool, a: i32, b: i32) -> u32 {\n"
+     "  return bitcast<u32>(select(max(a, b), min(a, b), is_min));\n}\n"},
+    {SHADER_OP_FLOAT_TO_INTEGER,
+     "fn to_u32(bits: u32, value: f32) -> u32 {\n"
+     "  if (is_nan(bits) || value <= 0.0) { return 0u; }\n"
+     "  if (value >= 4294967296.0) { return 0xffffffffu; }\n"
+     "  return u32(value);\n}\n"},
+    {SHADER_OP_FLOAT_TO_INTEGER_SIGNED,
+     "fn to_i32(bits: u32, value: f32) -> u32 {\n"
+     "  if (is_nan(bits)) { return 0u; }\n"
+     "  if (value >= 2147483648.0) { return 0x7fffffffu; }\n"
+     "  if (value <= -2147483648.0) { return 0x80000000u; }\n"
+     "  return bitcast<u32>(i32(value));\n}\n"},
+};
+
+static const char *const ROUNDING_TEXT[] = {
+    [SHADER_ROUNDING_NEAREST] = "round(A)", /* WGSL's goes to the even one, too */
+    [SHADER_ROUNDING_DOWN] = "floor(A)",
+    [SHADER_ROUNDING_UP] = "ceil(A)",
+    [SHADER_ROUNDING_TO_ZERO] = "trunc(A)",
+};
+
+static void put_float_to_integer(Writer *writer, const Shader_Operation *operation) {
+  const Operand_Text bits = bits_text(writer, &operation->sources[0]);
+  const Operand_Text value = float_text(writer, &operation->sources[0]);
+  put(writer, "  r%u = %s(%s, %.*s(%s));\n", operation->destination,
+      operation->op == SHADER_OP_FLOAT_TO_INTEGER_SIGNED ? "to_i32" : "to_u32", bits.text,
+      (int)strcspn(ROUNDING_TEXT[operation->rounding], "("), ROUNDING_TEXT[operation->rounding],
+      value.text);
 }
 
 static bool sets_predicates(const Shader_Operation *operation) {
@@ -407,7 +514,10 @@ static bool has_effect(const Writer *writer, const Shader_Operation *operation) 
     case SHADER_OP_SAMPLE:          /* has another one */
     case SHADER_OP_DISCARD: return true;
     case SHADER_OP_JUMP: return operation->offset != writer->block + 1;
-    default: return operation->destination != SHADER_REGISTER_ZERO || sets_predicates(operation);
+    default:
+      return operation->destination != SHADER_REGISTER_ZERO ||
+             operation->predicate_destination != SHADER_PREDICATE_TRUE ||
+             operation->predicate_destination_not != SHADER_PREDICATE_TRUE;
   }
 }
 
@@ -416,7 +526,12 @@ static void put_effect(Writer *writer, const Shader_Operation *operation) {
   const Operand_Text b = integer_text(writer, &operation->sources[1]);
   switch ((Shader_Op)operation->op) {
     case SHADER_OP_MOVE:
-      put(writer, "  r%u = %s;\n", operation->destination, a.text);
+      /* Most of them are not floats: those bits must stay as they are. */
+      if (operation->saturate || operation->sources[0].absolute || operation->sources[0].negate) {
+        put_float_operation(writer, operation, "A");
+      } else {
+        put(writer, "  r%u = %s;\n", operation->destination, a.text);
+      }
       break;
     case SHADER_OP_FLOAT_ADD: put_float_operation(writer, operation, "A + B"); break;
     case SHADER_OP_FLOAT_MULTIPLY: put_float_operation(writer, operation, "A * B"); break;
@@ -443,7 +558,25 @@ static void put_effect(Writer *writer, const Shader_Operation *operation) {
     case SHADER_OP_FLOAT_COMPARE:
     case SHADER_OP_INTEGER_COMPARE:
     case SHADER_OP_INTEGER_COMPARE_SIGNED:
-    case SHADER_OP_PREDICATE_LOGIC: put_predicates(writer, operation); break;
+    case SHADER_OP_PREDICATE_LOGIC: put_comparison(writer, operation); break;
+    case SHADER_OP_FLOAT_MIN_MAX:
+    case SHADER_OP_INTEGER_MIN_MAX:
+    case SHADER_OP_INTEGER_MIN_MAX_SIGNED: put_min_max(writer, operation); break;
+    case SHADER_OP_BIT_LOGIC: put_bit_logic(writer, operation); break;
+    case SHADER_OP_FLOAT_ROUND:
+      put_float_operation(writer, operation, ROUNDING_TEXT[operation->rounding]);
+      break;
+    case SHADER_OP_FLOAT_TO_INTEGER:
+    case SHADER_OP_FLOAT_TO_INTEGER_SIGNED: put_float_to_integer(writer, operation); break;
+    case SHADER_OP_INTEGER_TO_FLOAT:
+      put(writer, "  r%u = bitcast<u32>(f32(%s));\n", operation->destination, a.text);
+      break;
+    case SHADER_OP_INTEGER_TO_FLOAT_SIGNED:
+      put(writer, "  r%u = bitcast<u32>(f32(bitcast<i32>(%s)));\n", operation->destination, a.text);
+      break;
+    case SHADER_OP_FLOAT_CHOOSE:
+    case SHADER_OP_INTEGER_CHOOSE:
+    case SHADER_OP_INTEGER_CHOOSE_SIGNED: put_choice(writer, operation); break;
     case SHADER_OP_SELECT:
       put(writer, "  r%u = select(%s, %s, %s);\n", operation->destination, b.text, a.text,
           predicate_text(operation->predicates[2]).text);
@@ -485,11 +618,23 @@ static bool samples_apart(const Shader_Program *program) {
   return false;
 }
 
-static bool compares_floats(const Shader_Program *program) {
+static bool uses(const Shader_Program *program, Shader_Op op) {
   for (uint32_t i = 0; i < program->operation_count; i++) {
-    if (program->operations[i].op == SHADER_OP_FLOAT_COMPARE) return true;
+    if (program->operations[i].op == op) return true;
   }
   return false;
+}
+
+static void put_functions(Writer *writer) {
+  const Shader_Program *program = writer->program;
+  if (uses(program, SHADER_OP_FLOAT_COMPARE) || uses(program, SHADER_OP_FLOAT_CHOOSE) ||
+      uses(program, SHADER_OP_FLOAT_MIN_MAX) || uses(program, SHADER_OP_FLOAT_TO_INTEGER) ||
+      uses(program, SHADER_OP_FLOAT_TO_INTEGER_SIGNED)) {
+    put(writer, "fn is_nan(bits: u32) -> bool { return (bits & 0x7fffffffu) > 0x7f800000u; }\n");
+  }
+  for (size_t i = 0; i < sizeof(FUNCTIONS) / sizeof(FUNCTIONS[0]); i++) {
+    if (uses(program, FUNCTIONS[i].op)) put(writer, "%s", FUNCTIONS[i].text);
+  }
 }
 
 static void put_predicate_variables(Writer *writer) {
@@ -683,9 +828,7 @@ Error wgsl_write(const Shader_Program *program, const Wgsl_Interface *shape, cha
   if (too_many) return ERR(RESULT_NOT_IMPLEMENTED, "more shader locations than WebGPU promises");
   Writer writer = {.program = program, .shape = shape, .out = out, .capacity = capacity};
   if (samples_apart(program)) put(&writer, "diagnostic(off, derivative_uniformity);\n");
-  if (compares_floats(program)) {
-    put(&writer, "fn is_nan(bits: u32) -> bool { return (bits & 0x7fffffffu) > 0x7f800000u; }\n");
-  }
+  put_functions(&writer);
   put_constant_buffers(&writer);
   put_textures(&writer);
   put_varyings(&writer);

@@ -7,10 +7,10 @@
  * and 64-bit instructions, three after each word of scheduling hints, which
  * do not matter here. The header says what the program reads and writes.
  *
- * So far: vertex and fragment programs with arithmetic, comparisons,
- * predicates, branches, loops, discard and two-dimensional textures.
- * Everything not in Shader_Op is RESULT_NOT_IMPLEMENTED: the draw is then
- * skipped, never drawn wrongly.
+ * So far: vertex and fragment programs with arithmetic, bit logic, number
+ * conversions, comparisons, predicates, branches, loops, discard and
+ * two-dimensional textures. Everything not in Shader_Op is
+ * RESULT_NOT_IMPLEMENTED: the draw is then skipped, never drawn wrongly.
  *
  * Control flow. Only instructions that can be reached are decoded. They are
  * cut into blocks, in the order of their addresses, and every jump is made
@@ -50,7 +50,7 @@
 #include "common/result.h"
 
 /* Part of any cache's key: bumped when the output can change. */
-#define SHADER_DECOMPILER_VERSION 4u
+#define SHADER_DECOMPILER_VERSION 5u
 
 #define SHADER_HEADER_BYTES 80u
 /* The most of a program that is looked at, header included. */
@@ -79,7 +79,7 @@ typedef enum Shader_Stage {
 } Shader_Stage;
 
 typedef enum Shader_Op {
-  SHADER_OP_MOVE = 0,        /* d = a */
+  SHADER_OP_MOVE = 0,        /* d = a; modifiers as for floats */
   SHADER_OP_FLOAT_ADD,       /* d = a + b */
   SHADER_OP_FLOAT_MULTIPLY,  /* d = a * b */
   SHADER_OP_FLOAT_FUSED,     /* d = a * b + c */
@@ -90,12 +90,28 @@ typedef enum Shader_Op {
   SHADER_OP_SHIFT_LEFT,          /* d = a << b; 32 and above give 0 */
   SHADER_OP_SHIFT_RIGHT,         /* the same */
   SHADER_OP_SHIFT_RIGHT_SIGNED,  /* 32 and above give the sign */
+  /* d = predicate c ? min(a, b) : max(a, b). Floats: if one is NaN, the other. */
+  SHADER_OP_FLOAT_MIN_MAX,
+  SHADER_OP_INTEGER_MIN_MAX,
+  SHADER_OP_INTEGER_MIN_MAX_SIGNED,
+  SHADER_OP_BIT_LOGIC,   /* d = a `logic` b; p = d `compare` 0, unsigned */
+  SHADER_OP_FLOAT_ROUND, /* d = a, a whole number as `rounding` says */
+  /* `rounding`, then the nearest integer there is; NaN gives 0. */
+  SHADER_OP_FLOAT_TO_INTEGER,
+  SHADER_OP_FLOAT_TO_INTEGER_SIGNED,
+  SHADER_OP_INTEGER_TO_FLOAT, /* the nearest float */
+  SHADER_OP_INTEGER_TO_FLOAT_SIGNED,
+  /* d = (c ? 0) ? a : b, with `compare` for the first "?" */
+  SHADER_OP_FLOAT_CHOOSE,
+  SHADER_OP_INTEGER_CHOOSE,
+  SHADER_OP_INTEGER_CHOOSE_SIGNED,
   SHADER_OP_LOAD_CONSTANT,       /* `count` words of buffer `buffer`, from a + offset */
   SHADER_OP_LOAD_ATTRIBUTE,      /* `count` words, from byte `offset` of the inputs */
   SHADER_OP_STORE_ATTRIBUTE,     /* `count` words from register `destination` on */
   SHADER_OP_INTERPOLATE,         /* d = input at `offset`; times a for perspective */
   SHADER_OP_SAMPLE, /* texture number `buffer` at (a, b); c as `detail` says */
-  /* p = (a ? b) logic c, and q = !(a ? b) logic c, with `compare` for "?" */
+  /* p = (a ? b) logic c, and q = !(a ? b) logic c, with `compare` for "?";
+   * d = p ? `true_value` : 0 */
   SHADER_OP_FLOAT_COMPARE,
   SHADER_OP_INTEGER_COMPARE,
   SHADER_OP_INTEGER_COMPARE_SIGNED,
@@ -120,12 +136,18 @@ typedef enum Shader_Logic {
   SHADER_LOGIC_COUNT,
 } Shader_Logic;
 
+typedef enum Shader_Rounding { /* the hardware's numbers */
+  SHADER_ROUNDING_NEAREST = 0, /* halves to the even one */
+  SHADER_ROUNDING_DOWN,
+  SHADER_ROUNDING_UP,
+  SHADER_ROUNDING_TO_ZERO,
+} Shader_Rounding;
+
 /* A predicate that is read. */
 typedef struct Shader_Predicate {
   uint8_t number; /* or SHADER_PREDICATE_TRUE */
   bool negate;
 } Shader_Predicate;
-
 
 typedef enum Shader_Operand_Kind {
   SHADER_OPERAND_NONE = 0,
@@ -139,6 +161,7 @@ typedef struct Shader_Operand {
   uint8_t buffer; /* CONSTANT */
   bool absolute;  /* taken before `negate` */
   bool negate;    /* as the operation's type has it */
+  bool invert;    /* BIT_LOGIC: every bit */
   uint32_t value; /* register number, bits, or byte offset */
 } Shader_Operand;
 
@@ -173,7 +196,9 @@ typedef struct Shader_Operation {
   uint8_t logic_first; /* Shader_Logic */
   uint8_t logic;
   uint8_t predicate_destination, predicate_destination_not; /* p and q */
-  /* a, b, c; comparisons and SELECT have only c. Unused ones are
+  uint32_t true_value; /* comparisons: all ones, or 1.0 */
+  uint8_t rounding;    /* Shader_Rounding */
+  /* a, b, c; comparisons, SELECT and MIN_MAX have only c. Unused ones are
    * SHADER_PREDICATE_TRUE. */
   Shader_Predicate predicates[3];
   uint32_t offset;

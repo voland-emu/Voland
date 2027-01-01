@@ -10,6 +10,8 @@
  * `if (next <= k)`. A backward jump sets `next` above every block, so that all
  * pixels reach the loop's one tail, which goes round or leaves. Comparisons
  * find NaN by its bits, because WGSL may assume that there is none.
+ * Conversions to integers check the range themselves: WGSL's stop at the last
+ * float before the limit, and what NaN gives depends on the browser.
  *
  * WGSL refuses textureSample where neighboring pixels may have parted ways.
  * The hardware does not; its mip level is then undefined, as in GLSL. A program
