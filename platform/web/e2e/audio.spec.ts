@@ -60,6 +60,23 @@ const heard = (page: Page): Promise<Heard[]> =>
     return { peak: samples.reduce((peak, sample) => Math.max(peak, Math.abs(sample)), 0), periods };
   }), ANALYSED_FRAMES);
 
+interface Stretch {
+  /** Frames taken from the ring for each second of sound. */
+  readonly rate: number;
+  readonly underruns: number;
+}
+/** Two seconds of what the page plays. */
+const playedStretch = (page: Page): Promise<Stretch> =>
+  page.evaluate(async () => {
+    const tap = window.__TAP__;
+    const status = window.__VOLAND_E2E__?.audioRing;
+    if (!tap || !status) throw new Error("nothing plays");
+    const [from, start] = [status(), tap.context.currentTime];
+    await new Promise((resolve) => { setTimeout(resolve, 2000); });
+    const [to, end] = [status(), tap.context.currentTime];
+    return { rate: ((to.read - from.read) >>> 0) / (end - start), underruns: (to.underruns - from.underruns) >>> 0 };
+  });
+
 /*
  * §14 in the browser: a guest program plays a tone through audout, the core
  * writes it to the audio ring, and the worklet plays it once the user has
@@ -88,21 +105,20 @@ test("a program's tone is heard", async ({ page, browserName }) => {
   if (browserName === "chromium") expect(plays).toBe(true); // it has a silent output of its own
   test.skip(!plays, "this machine gives the engine no sound output");
 
-  await expect.poll(async () => (await heard(page)).map(({ peak }, channel) =>
-    Math.abs(peak - (TONE_PEAKS[channel] ?? NaN)) < 0.02), { timeout: 10_000 }).toEqual([true, true]);
-  for (const { periods } of await heard(page)) {
-    expect(Math.abs(periods - ANALYSED_FRAMES / TONE_PERIOD_FRAMES)).toBeLessThanOrEqual(1);
-  }
+  /* Both of one reading: the first ones may have silence from before the tone. */
+  await expect.poll(async () => (await heard(page)).map(({ peak, periods }, channel) =>
+    Math.abs(peak - (TONE_PEAKS[channel] ?? NaN)) < 0.02 &&
+    Math.abs(periods - ANALYSED_FRAMES / TONE_PERIOD_FRAMES) <= 1), { timeout: 10_000 }).toEqual([true, true]);
 
-  /* At the speed it was made, within the rate control's 1% and the clocks'. */
-  const rate = await page.evaluate(async () => {
-    const tap = window.__TAP__;
-    const status = window.__VOLAND_E2E__?.audioRing;
-    if (!tap || !status) return 0;
-    const [from, start] = [status().read, tap.context.currentTime];
-    await new Promise((resolve) => { setTimeout(resolve, 2000); });
-    return ((status().read - from) >>> 0) / (tap.context.currentTime - start);
-  });
+  /* At the speed it was made, within the rate control's 1% and the clocks'.
+   * Where the machine stalled and the ring ran dry, the player waits for more:
+   * that says nothing about the speed, so another stretch is measured. */
+  let rate = 0;
+  await expect.poll(async () => {
+    const stretch = await playedStretch(page);
+    rate = stretch.rate;
+    return stretch.underruns;
+  }, { timeout: 15_000 }).toBe(0);
   expect(rate).toBeGreaterThan(46_000);
   expect(rate).toBeLessThan(50_000);
 });
