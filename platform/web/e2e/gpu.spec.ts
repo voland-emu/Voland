@@ -58,6 +58,9 @@ const DRAW_PIXELS: readonly Sample[] = [
   { at: [50, 4], colour: [255, 0, 0] }, { at: [55, 27], colour: [255, 0, 0] },
   { at: [56, 4], colour: [0, 0, 255] }, { at: [61, 27], colour: [0, 0, 255] },
   { at: [49, 4], colour: CLEARED }, { at: [62, 4], colour: CLEARED }, { at: [56, 28], colour: CLEARED },
+  // A stair: discarded to its left, and each row's green counted by a loop.
+  { at: [47, 0], colour: [0, 51, 0] }, { at: [47, 2], colour: [0, 153, 0] }, { at: [47, 4], colour: [0, 255, 0] },
+  { at: [37, 4], colour: CLEARED }, { at: [42, 6], colour: CLEARED },
   // Two triangles that cross at x = 28.
   { at: [22, 14], colour: [255, 0, 255] }, { at: [27, 29], colour: [255, 0, 255] },
   { at: [28, 14], colour: [0, 0, 0] }, { at: [33, 29], colour: [0, 0, 0] },

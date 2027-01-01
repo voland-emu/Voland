@@ -21,7 +21,12 @@
  *                        opaque or only add their color to what is there
  *                        (premultiplied alpha): gd_texel
  *
- * Every shape has one color, and the texture is read at its texels' centers, so the picture is the same on every adapter.
+ *   a stair              x 36 to 47, y 0 to 4: pixels left of x = 36 + y are
+ *                        discarded, and a loop adds 51 to green once per row:
+ *                        0, 51, 0 to 0, 255, 0
+ *
+ * The other shapes have one color each, and the texture is read at its texels'
+ * centers, so the picture is the same on every adapter.
  * tests/gpu_draw_program.txt is it as text.
  */
 #ifndef VOLAND_TESTS_GPU_DRAW_PROGRAM_H
@@ -44,6 +49,8 @@
 #define GD_SAMPLER 0xB40u
 #define GD_TEXTURE 0xC00u     /* one GOB */
 #define GD_TEXTURE_PROGRAM 0xE00u
+#define GD_LOOP_PROGRAM 0xF00u
+#define GD_LOOP_BYTES 0x100u
 #define GD_TEXTURE_SIZE 8u
 #define GD_VERTEX_COUNT 7u
 #define GD_VERTEX_BYTES 24u
@@ -68,6 +75,10 @@ static inline void gpu_draw_program_pixel(uint32_t x, uint32_t y, uint8_t out[3]
   if (x >= 50 && x < 62 && y >= 4 && y < 28) shape = x < 56 ? 3 : 4;
   if (x >= 22 && x < 34 && y >= 14 && y < 30) shape = x < 28 ? 5 : 6;
   memcpy(out, k_colors[shape], 3);
+  if (x >= 36 + y && x < 48 && y < 5) {
+    out[0] = out[2] = 0;
+    out[1] = (uint8_t)(51 * (y + 1));
+  }
   if (x >= 36 && x < 48 && y >= 24) {
     const uint8_t *texel = gd_texel(x, y);
     for (uint32_t i = 0; i < 3; i++) out[i] = (uint8_t)(texel[i] + (texel[3] ? 0 : out[i]));
@@ -180,6 +191,11 @@ static inline void gd_second_commands(GP_Words *w) {
 
   gd_draw_texture(w);
 
+  GP_METHODS(w, 0, 0x851, GD_LOOP_PROGRAM);
+  gd_scissor(w, 36, 48, 0, 5);
+  gd_draw_arrays(w, GD_TRIANGLES, 3);
+  GP_METHODS(w, 0, 0x851, GD_FRAGMENT_PROGRAM);
+
   /* The depth target: cleared to 1, less, written. */
   GP_METHODS(w, 0, 0x3F8, 0, GD_DEPTH_VA, 0x0A, 0, 1);
   GP_METHODS(w, 0, 0x54E, 0);
@@ -206,6 +222,29 @@ static inline void gd_put_program(uint8_t *page, uint32_t offset, const Assemble
   memcpy(page + offset, program->bytes, program->size);
 }
 
+/* Discards left of 36 + y, and counts y down to below 0 for the color. */
+static inline void gd_loop_program(Assembled *program) {
+  enum { LOOP = 7, END = 12 }; /* instructions */
+  sa_begin_fragment(program);
+  sa_may_discard(program);
+  sa_op(program, SA_IPA_PASS(2, SA_POSITION + 0));
+  sa_op(program, SA_IPA_PASS(0, SA_POSITION + 4));
+  sa_op(program, SA_FADD_I(3, 0, gp_float(36.0f)));
+  sa_op(program, SA_FSETP(0, 7, 2, SA_LT, 3));
+  sa_op(program, SA_IF(0, SA_KIL));
+  sa_op(program, SA_MOV(1, SA_RZ));
+  sa_op(program, SA_PBK | sa_to(program, END));
+  sa_op(program, SA_FADD_I(0, 0, gp_float(-1.0f))); /* LOOP */
+  sa_op(program, SA_FADD32I(1, 1, gp_float(0.2f)));
+  sa_op(program, SA_FSETP(1, 7, 0, SA_LT, SA_RZ));
+  sa_op(program, SA_IF(1, SA_BRK));
+  sa_op(program, SA_BRA | sa_to(program, LOOP));
+  sa_op(program, SA_MOV(2, SA_RZ)); /* END; red is below 0, which is black */
+  sa_op(program, SA_MOV32I(3, gp_float(1.0f)));
+  sa_op(program, SA_EXIT);
+  CHECK(program->size <= GD_LOOP_BYTES);
+}
+
 static inline void gd_put_data(uint8_t *page) {
   Assembled program;
   sa_buffer_vertex_program(&program);
@@ -222,7 +261,10 @@ static inline void gd_put_data(uint8_t *page) {
   sa_op(&program, SA_IPA_MULTIPLY(1, SA_GENERIC(0) + 4, 4));
   sa_op(&program, SA_TEX(0, 0, 255, (GD_HANDLE - GD_CONSTANTS) / 4, 15));
   sa_op(&program, SA_EXIT);
+  CHECK(program.size <= GD_LOOP_PROGRAM - GD_TEXTURE_PROGRAM);
   gd_put_program(page, GD_TEXTURE_PROGRAM, &program);
+  gd_loop_program(&program);
+  gd_put_program(page, GD_LOOP_PROGRAM, &program);
   for (uint32_t i = 0; i < GD_TEXTURE_SIZE * GD_TEXTURE_SIZE; i++) {
     memcpy(page + GD_TEXELS + i * 4, gd_texel(i % GD_TEXTURE_SIZE, i / GD_TEXTURE_SIZE), 4);
   }

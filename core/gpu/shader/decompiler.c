@@ -73,7 +73,6 @@ typedef struct Decoder {
   uint64_t word;
   Form form;
   bool may_discard; /* the header says so */
-  bool ended;
 } Decoder;
 
 static uint32_t field(uint64_t word, uint32_t bit, uint32_t bits) {
@@ -643,14 +642,6 @@ static bool decode_nothing(Decoder *decoder) {
   return true;
 }
 
-static bool decode_exit(Decoder *decoder) {
-  if (field(decoder->word, 0, 5) != CONDITION_ALWAYS) return false;
-  if (field(decoder->word, PREDICATE_BIT, PREDICATE_BITS) != PREDICATE_ALWAYS) return false;
-  append_without_register(decoder, SHADER_OP_EXIT);
-  decoder->ended = true;
-  return true;
-}
-
 typedef struct Instruction {
   uint64_t match, mask;
   uint64_t refused; /* not supported if any of these bits is set */
@@ -714,7 +705,6 @@ static const Instruction INSTRUCTIONS[] = {
     {0x50B0000000000000u, 0xFFF8000000000000u, 0, FORM_REGISTER, decode_nothing},
     {0xF0F0000000000000u, 0xFFF8000000000000u, 0, FORM_REGISTER, decode_nothing},
     {0xE330000000000000u, 0xFFF0000000000000u, 0, FORM_REGISTER, decode_discard},
-    {0xE300000000000000u, 0xFFF0000000000000u, 0, FORM_REGISTER, decode_exit},
 };
 #define INSTRUCTION_COUNT (sizeof(INSTRUCTIONS) / sizeof(INSTRUCTIONS[0]))
 
@@ -734,6 +724,395 @@ static bool decode_instruction(Decoder *decoder) {
     return true;
   }
   return false;
+}
+
+/* ------------------------------------------------------------------ */
+/* Control flow.                                                        */
+/* ------------------------------------------------------------------ */
+
+/* Instructions are counted in words from the header on, hints included. */
+#define MAX_WORDS ((SHADER_MAX_BYTES - SHADER_HEADER_BYTES) / WORD_BYTES)
+#define PROGRAM_END UINT16_MAX /* a jump's target; no word has this number */
+#define JUMP_OFFSET_BIT 20u    /* from the next word, in bytes, signed */
+#define JUMP_OFFSET_BITS 24u
+#define JUMP_CONSTANT_BIT 5u /* the offset is in a constant buffer */
+/* The stack of addresses, as a number: how it was at an instruction. */
+#define STACK_UNKNOWN 0u /* not reached */
+#define STACK_EMPTY 1u
+#define STACK_FIRST 2u /* that many below an entry's number */
+#define STACK_MAX_ENTRIES (UINT8_MAX + 1u - STACK_FIRST)
+
+typedef enum Flow_Kind {
+  FLOW_NONE,  /* not about control flow */
+  FLOW_NEVER, /* a jump that never runs */
+  FLOW_BRANCH,
+  FLOW_EXIT,
+  FLOW_PUSH_SYNC, /* SSY, PBK, PCNT; in the order of those that pop */
+  FLOW_PUSH_BREAK,
+  FLOW_PUSH_CONTINUE,
+  FLOW_SYNC,
+  FLOW_BREAK,
+  FLOW_CONTINUE,
+  FLOW_UNSUPPORTED,
+} Flow_Kind;
+
+/* An address on the stack. Every one is on top of the same others, so that
+ * equal numbers are equal stacks. */
+typedef struct Stack_Entry {
+  uint8_t kind; /* Flow_Kind: the push */
+  uint8_t below;
+  uint16_t target;
+} Stack_Entry;
+
+typedef struct Flow {
+  const uint8_t *bytes;
+  uint32_t word_count;
+  uint32_t looked_at; /* words up to the last one that was looked at */
+  uint32_t entry_count;
+  Stack_Entry entries[STACK_MAX_ENTRIES];
+  uint8_t stacks[MAX_WORDS]; /* before each instruction */
+  uint8_t starts[MAX_WORDS / 8 + 1]; /* bit per word: a block starts there */
+  uint32_t pending_count;
+  uint16_t pending[SHADER_MAX_BLOCKS]; /* reached, not looked at */
+  uint16_t block_words[SHADER_MAX_BLOCKS];
+} Flow;
+
+static bool is_jump(Flow_Kind kind) {
+  return kind == FLOW_BRANCH || kind == FLOW_EXIT || kind == FLOW_SYNC || kind == FLOW_BREAK ||
+         kind == FLOW_CONTINUE;
+}
+
+static uint64_t flow_word(const Flow *flow, uint32_t at) {
+  return load_word(flow->bytes + SHADER_HEADER_BYTES + at * WORD_BYTES);
+}
+
+static uint32_t after_word(uint32_t at) { return (at + 1) % GROUP_WORDS == 0 ? at + 2 : at + 1; }
+
+static bool starts_block(const Flow *flow, uint32_t at) {
+  return (flow->starts[at / 8] >> at % 8 & 1u) != 0;
+}
+
+static Error flow_refused(const Flow *flow, Shader_Program *program, uint32_t at,
+                          const char *message) {
+  program->failed_offset = SHADER_HEADER_BYTES + at * WORD_BYTES;
+  program->failed_word = flow_word(flow, at);
+  return ERR(RESULT_NOT_IMPLEMENTED, message);
+}
+
+static bool runs_always(uint64_t word) {
+  return field(word, PREDICATE_BIT, PREDICATE_BITS) == PREDICATE_ALWAYS;
+}
+
+static Flow_Kind flow_kind(uint64_t word) {
+  const uint32_t opcode = (uint32_t)(word >> 52);
+  const uint32_t predicate = field(word, PREDICATE_BIT, PREDICATE_BITS);
+  Flow_Kind kind;
+  switch (opcode) {
+    /* These have no predicate, and compilers leave 0 or 7 there. */
+    case 0xE29: kind = FLOW_PUSH_SYNC; break;
+    case 0xE2A: kind = FLOW_PUSH_BREAK; break;
+    case 0xE2B: kind = FLOW_PUSH_CONTINUE; break;
+    case 0xE24: kind = FLOW_BRANCH; break;
+    case 0xE30: kind = FLOW_EXIT; break;
+    case 0xE34: kind = FLOW_BREAK; break;
+    case 0xE35: kind = FLOW_CONTINUE; break;
+    case 0xE33: return FLOW_NONE; /* KIL runs on */
+    default:
+      if (word >> 51 == 0xF0F8u >> 3) {
+        kind = FLOW_SYNC;
+        break;
+      }
+      /* Calls, returns and other jumps. */
+      return opcode >> 4 == 0xE2 || opcode >> 4 == 0xE3 ? FLOW_UNSUPPORTED : FLOW_NONE;
+  }
+  if (kind >= FLOW_PUSH_SYNC && kind <= FLOW_PUSH_CONTINUE) {
+    const bool plain = predicate == 0 || predicate == PREDICATE_ALWAYS;
+    return plain && (word >> JUMP_CONSTANT_BIT & 1u) == 0 ? kind : FLOW_UNSUPPORTED;
+  }
+  if (predicate == PREDICATE_NEVER) return FLOW_NEVER;
+  if (field(word, 0, 5) != CONDITION_ALWAYS) return FLOW_UNSUPPORTED;
+  if (kind == FLOW_BRANCH && (word >> JUMP_CONSTANT_BIT & 1u) != 0) return FLOW_UNSUPPORTED;
+  return kind;
+}
+
+/* Where a BRA goes, or what a push pushes. */
+static Error jump_target(const Flow *flow, Shader_Program *program, uint32_t at, uint16_t *out) {
+  uint32_t distance = field(flow_word(flow, at), JUMP_OFFSET_BIT, JUMP_OFFSET_BITS);
+  if ((distance >> (JUMP_OFFSET_BITS - 1) & 1u) != 0) distance |= UINT32_MAX << JUMP_OFFSET_BITS;
+  const int64_t target = ((int64_t)at + 1) * (int64_t)WORD_BYTES + (int32_t)distance;
+  if (target < 0 || target % (int64_t)WORD_BYTES != 0 ||
+      target / (int64_t)WORD_BYTES % (int64_t)GROUP_WORDS == 0) {
+    return flow_refused(flow, program, at, "a shader jump to something else than an instruction");
+  }
+  if (target / (int64_t)WORD_BYTES >= flow->word_count) {
+    return ERR(RESULT_INVALID_ARGUMENT, "the shader program does not end");
+  }
+  *out = (uint16_t)(target / (int64_t)WORD_BYTES);
+  return OK;
+}
+
+/* The number of the stack with one more address. False: there are too many. */
+static bool push_address(Flow *flow, uint8_t stack, Flow_Kind kind, uint16_t target, uint8_t *out) {
+  uint32_t i = 0;
+  for (; i < flow->entry_count; i++) {
+    const Stack_Entry *entry = &flow->entries[i];
+    if (entry->kind == kind && entry->below == stack && entry->target == target) break;
+  }
+  if (i == STACK_MAX_ENTRIES) return false;
+  if (i == flow->entry_count) {
+    flow->entries[flow->entry_count++] =
+        (Stack_Entry){.kind = (uint8_t)kind, .below = stack, .target = target};
+  }
+  *out = (uint8_t)(i + STACK_FIRST);
+  return true;
+}
+
+/* Finds the address that SYNC, BRK or CONT goes to, and what is below it. */
+static bool pop_address(const Flow *flow, Flow_Kind pop, uint8_t stack, uint16_t *target,
+                        uint8_t *below) {
+  const uint32_t wanted = (uint32_t)pop - FLOW_SYNC + FLOW_PUSH_SYNC;
+  while (stack >= STACK_FIRST) {
+    const Stack_Entry *entry = &flow->entries[stack - STACK_FIRST];
+    if (entry->kind == wanted) {
+      *target = entry->target;
+      *below = entry->below;
+      return true;
+    }
+    const bool dropped = (pop != FLOW_SYNC && entry->kind == FLOW_PUSH_SYNC) ||
+                         (pop == FLOW_BREAK && entry->kind == FLOW_PUSH_CONTINUE);
+    if (!dropped) return false;
+    stack = entry->below;
+  }
+  return false;
+}
+
+/* Where the jump at a word goes, and the stack there. */
+static Error resolve_jump(const Flow *flow, Shader_Program *program, uint32_t at, Flow_Kind kind,
+                          uint16_t *target, uint8_t *stack) {
+  *stack = flow->stacks[at];
+  if (kind == FLOW_BRANCH) return jump_target(flow, program, at, target);
+  if (kind == FLOW_EXIT) {
+    *target = PROGRAM_END;
+    return OK;
+  }
+  if (!pop_address(flow, kind, *stack, target, stack)) {
+    return flow_refused(flow, program, at, "a shader jump to an address that nothing pushed");
+  }
+  return OK;
+}
+
+/* Notes that the instruction at `to` can come after the one at `from`. */
+static Error reach(Flow *flow, Shader_Program *program, uint32_t from, uint32_t to, uint8_t stack,
+                   bool *is_new) {
+  *is_new = flow->stacks[to] == STACK_UNKNOWN;
+  if (!*is_new && flow->stacks[to] != stack) {
+    return flow_refused(flow, program, from, "shader paths that meet with different stacks");
+  }
+  flow->stacks[to] = stack;
+  return OK;
+}
+
+static Error reach_by_jump(Flow *flow, Shader_Program *program, uint32_t from, uint16_t to,
+                           uint8_t stack) {
+  bool is_new = false;
+  if (to == PROGRAM_END) return OK;
+  flow->starts[to / 8] |= (uint8_t)(1u << to % 8);
+  const Error error = reach(flow, program, from, to, stack, &is_new);
+  if (!error_is_ok(error) || !is_new) return error;
+  if (flow->pending_count == SHADER_MAX_BLOCKS) {
+    return ERR(RESULT_OUT_OF_MEMORY, "the shader program has too many blocks");
+  }
+  flow->pending[flow->pending_count++] = to;
+  return OK;
+}
+
+/* Follows the instructions from `at` on, up to a jump that is always taken or
+ * to where somebody else was or will be. */
+static Error follow(Flow *flow, Shader_Program *program, uint32_t at) {
+  for (;;) {
+    const uint64_t word = flow_word(flow, at);
+    const Flow_Kind kind = flow_kind(word);
+    uint8_t stack = flow->stacks[at];
+    if (at >= flow->looked_at) flow->looked_at = at + 1;
+    if (kind == FLOW_UNSUPPORTED) {
+      return flow_refused(flow, program, at, "a shader jump that is not supported");
+    }
+    if (is_jump(kind)) {
+      uint16_t target;
+      uint8_t stack_there;
+      Error error = resolve_jump(flow, program, at, kind, &target, &stack_there);
+      if (error_is_ok(error)) error = reach_by_jump(flow, program, at, target, stack_there);
+      if (!error_is_ok(error)) return error;
+      if (runs_always(word)) return OK;
+    } else if (kind != FLOW_NONE && kind != FLOW_NEVER) {
+      uint16_t target;
+      const Error error = jump_target(flow, program, at, &target);
+      if (!error_is_ok(error)) return error;
+      if (!push_address(flow, stack, kind, target, &stack)) {
+        return ERR(RESULT_OUT_OF_MEMORY, "the shader program pushes too many addresses");
+      }
+    }
+    const uint32_t next = after_word(at);
+    if (next >= flow->word_count) {
+      return ERR(RESULT_INVALID_ARGUMENT, "the shader program does not end");
+    }
+    if (is_jump(kind)) flow->starts[next / 8] |= (uint8_t)(1u << next % 8);
+    bool is_new = false;
+    const Error error = reach(flow, program, at, next, stack, &is_new);
+    if (!error_is_ok(error) || !is_new) return error;
+    at = next;
+  }
+}
+
+/* Finds out which instructions can run, and with which stack. */
+static Error find_code(Flow *flow, Shader_Program *program) {
+  enum { FIRST = 1 }; /* behind the first hints */
+  if (flow->word_count <= FIRST) {
+    return ERR(RESULT_INVALID_ARGUMENT, "the shader program does not end");
+  }
+  flow->stacks[FIRST] = STACK_EMPTY;
+  flow->starts[FIRST / 8] |= 1u << FIRST % 8;
+  flow->pending[flow->pending_count++] = FIRST;
+  while (flow->pending_count > 0) {
+    const Error error = follow(flow, program, flow->pending[--flow->pending_count]);
+    if (!error_is_ok(error)) return error;
+  }
+  return OK;
+}
+
+/* The block that starts at a word. */
+static uint32_t block_at(const Flow *flow, const Shader_Program *program, uint32_t at) {
+  uint32_t low = 0, high = program->block_count;
+  while (low < high) {
+    const uint32_t middle = (low + high) / 2;
+    if (flow->block_words[middle] < at) {
+      low = middle + 1;
+    } else {
+      high = middle;
+    }
+  }
+  return low; /* past them all for PROGRAM_END */
+}
+
+/* The JUMP at a block's end, if it has one. */
+static Shader_Operation *block_jump(Shader_Program *program, uint32_t block) {
+  const Shader_Block *at = &program->blocks[block];
+  if (at->operation_count == 0) return NULL;
+  Shader_Operation *last = &program->operations[at->first_operation + at->operation_count - 1u];
+  return last->op == SHADER_OP_JUMP ? last : NULL;
+}
+
+/* Everything that can run, in the order of its addresses. */
+static Error decode_code(Flow *flow, Decoder *decoder) {
+  Shader_Program *program = decoder->program;
+  for (uint32_t at = 0; at < flow->looked_at; at++) {
+    if (flow->stacks[at] == STACK_UNKNOWN) continue;
+    if (program->operation_count == SHADER_MAX_OPERATIONS) {
+      return ERR(RESULT_OUT_OF_MEMORY, "the shader program is too long");
+    }
+    if (starts_block(flow, at)) {
+      if (program->block_count == SHADER_MAX_BLOCKS) {
+        return ERR(RESULT_OUT_OF_MEMORY, "the shader program has too many blocks");
+      }
+      flow->block_words[program->block_count] = (uint16_t)at;
+      program->blocks[program->block_count++].first_operation = (uint16_t)program->operation_count;
+    }
+    decoder->word = flow_word(flow, at);
+    const uint32_t count = program->operation_count;
+    const Flow_Kind kind = flow_kind(decoder->word);
+    if (is_jump(kind)) {
+      uint16_t target;
+      uint8_t stack;
+      const Error error = resolve_jump(flow, program, at, kind, &target, &stack);
+      if (!error_is_ok(error)) return error;
+      Shader_Operation *jump = append_without_register(decoder, SHADER_OP_JUMP);
+      jump->only_if = predicate_at(decoder, PREDICATE_BIT);
+      jump->offset = target; /* a word, until all blocks are known */
+    } else if (kind == FLOW_NONE && !decode_instruction(decoder)) {
+      return flow_refused(flow, program, at, "a shader instruction that is not supported");
+    }
+    program->blocks[program->block_count - 1].operation_count +=
+        (uint16_t)(program->operation_count - count);
+  }
+  for (uint32_t i = 0; i < program->block_count; i++) {
+    Shader_Operation *jump = block_jump(program, i);
+    if (jump != NULL) jump->offset = block_at(flow, program, jump->offset);
+  }
+  return OK;
+}
+
+/* Whether from every block there is a way out of the program. If not, the last
+ * one without: those before it may only lead there. */
+static bool every_block_leaves(Shader_Program *program, uint32_t *stuck) {
+  bool leaves[SHADER_MAX_BLOCKS + 1] = {false};
+  leaves[program->block_count] = true;
+  bool changed = true;
+  while (changed) {
+    changed = false;
+    for (uint32_t i = program->block_count; i-- > 0;) {
+      if (leaves[i]) continue;
+      const Shader_Operation *jump = block_jump(program, i);
+      const bool falls = jump == NULL || jump->only_if.number != SHADER_PREDICATE_TRUE;
+      leaves[i] = (falls && leaves[i + 1]) || (jump != NULL && leaves[jump->offset]);
+      changed |= leaves[i];
+    }
+  }
+  for (*stuck = program->block_count; (*stuck)-- > 0;) {
+    if (!leaves[*stuck]) return false;
+  }
+  return true;
+}
+
+/* A loop for every block that is jumped back to. */
+static Error find_loops(const Flow *flow, Shader_Program *program) {
+  uint32_t stuck;
+  if (!every_block_leaves(program, &stuck)) {
+    return flow_refused(flow, program, flow->block_words[stuck], "a shader loop without an end");
+  }
+  for (uint32_t i = 0; i < program->block_count; i++) {
+    const Shader_Operation *jump = block_jump(program, i);
+    if (jump == NULL || jump->offset > i) continue;
+    uint32_t at = 0;
+    while (at < program->loop_count && program->loops[at].first < jump->offset) at++;
+    if (at == program->loop_count || program->loops[at].first != jump->offset) {
+      if (program->loop_count == SHADER_MAX_LOOPS) {
+        return ERR(RESULT_OUT_OF_MEMORY, "the shader program has too many loops");
+      }
+      memmove(&program->loops[at + 1], &program->loops[at],
+              (program->loop_count - at) * sizeof(program->loops[0]));
+      program->loop_count++;
+      program->loops[at].first = (uint16_t)jump->offset;
+    }
+    program->loops[at].last = (uint16_t)i; /* they come in order */
+  }
+  /* Of two that cross, the outer one grows. What it takes in runs once more
+   * only if a jump goes there. */
+  bool changed = true;
+  while (changed) {
+    changed = false;
+    for (uint32_t outer = 0; outer < program->loop_count; outer++) {
+      for (uint32_t inner = outer + 1; inner < program->loop_count; inner++) {
+        Shader_Loop *a = &program->loops[outer];
+        const Shader_Loop *b = &program->loops[inner];
+        if (b->first > a->last || b->last <= a->last) continue;
+        a->last = b->last;
+        changed = true;
+      }
+    }
+  }
+  return OK;
+}
+
+static void mark_guarded(Shader_Program *program) {
+  for (uint32_t i = 0; i < program->block_count; i++) {
+    const Shader_Operation *jump = block_jump(program, i);
+    if (jump == NULL) continue;
+    uint32_t end = jump->offset;
+    for (uint32_t k = 0; end <= i && k < program->loop_count; k++) {
+      if (program->loops[k].first == end) end = program->loops[k].last + 1u;
+    }
+    for (uint32_t k = i + 1; k < end; k++) program->blocks[k].guarded = true;
+  }
 }
 
 /* What the header says: false if it is not one of `stage`. */
@@ -791,31 +1170,24 @@ Error shader_decompile(Shader_Stage stage, const uint8_t *bytes, uint32_t size,
     return ERR(RESULT_INVALID_ARGUMENT, "not a shader program header");
   }
   if (size > SHADER_MAX_BYTES) size = SHADER_MAX_BYTES;
+  out->bytes = SHADER_HEADER_BYTES;
   if (stage == SHADER_STAGE_FRAGMENT && !read_pixel_header(bytes, out)) {
     return ERR(RESULT_NOT_IMPLEMENTED, "fragment outputs other than one whole color");
   }
 
+  Flow flow = {.bytes = bytes, .word_count = (size - SHADER_HEADER_BYTES) / WORD_BYTES};
   Decoder decoder = {
       .program = out,
       .may_discard = stage == SHADER_STAGE_FRAGMENT &&
                      header_field(bytes, HEADER_PIXEL_DISCARDS_BIT, 1) != 0};
-  uint32_t offset = SHADER_HEADER_BYTES;
-  for (uint32_t index = 0; !decoder.ended; index++, offset += WORD_BYTES) {
-    if (size - offset < WORD_BYTES) {
-      return ERR(RESULT_INVALID_ARGUMENT, "the shader program does not end");
-    }
-    if (index % GROUP_WORDS == 0) continue;
-    if (out->operation_count == SHADER_MAX_OPERATIONS) {
-      return ERR(RESULT_OUT_OF_MEMORY, "the shader program is too long");
-    }
-    decoder.word = load_word(bytes + offset);
-    if (!decode_instruction(&decoder)) {
-      out->failed_offset = offset;
-      out->failed_word = decoder.word;
-      return ERR(RESULT_NOT_IMPLEMENTED, "a shader instruction that is not supported");
-    }
-  }
-  out->bytes = offset;
+  Error error = find_code(&flow, out);
+  out->bytes = SHADER_HEADER_BYTES + flow.looked_at * WORD_BYTES;
+  if (!error_is_ok(error)) return error;
+  error = decode_code(&flow, &decoder);
+  if (!error_is_ok(error)) return error;
+  error = find_loops(&flow, out);
+  if (!error_is_ok(error)) return error;
+  mark_guarded(out);
   forget_unread_inputs(out);
   return OK;
 }

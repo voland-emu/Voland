@@ -11,6 +11,8 @@
 #define SHIFT_LIMIT 32u
 /* The longest operand: "-abs(bitcast<f32>(c17[4095].w))", with room. */
 #define OPERAND_BYTES 64u
+/* With a loop's first block in `next`: go round. Above every block's number. */
+#define AGAIN 0x80000000u
 #define PREDICATE_BYTES 8u /* "false" */
 #define LOD_UNITS 256.0        /* in one level */
 #define MAX_LOD_BIAS (32 * 256) /* a texture's and a sampler's together */
@@ -22,6 +24,7 @@ typedef struct Writer {
   const Wgsl_Interface *shape;
   char *out;
   uint32_t capacity, bytes;
+  uint32_t block; /* that is being written */
   bool full, invalid;
 } Writer;
 
@@ -398,12 +401,12 @@ static bool sets_predicates(const Shader_Operation *operation) {
 }
 
 /* Whether it writes anything, or more. Most without a register do not. */
-static bool has_effect(const Shader_Operation *operation) {
+static bool has_effect(const Writer *writer, const Shader_Operation *operation) {
   switch ((Shader_Op)operation->op) {
     case SHADER_OP_STORE_ATTRIBUTE: /* reads its "destination" */
     case SHADER_OP_SAMPLE:          /* has another one */
     case SHADER_OP_DISCARD: return true;
-    case SHADER_OP_EXIT: return false;
+    case SHADER_OP_JUMP: return operation->offset != writer->block + 1;
     default: return operation->destination != SHADER_REGISTER_ZERO || sets_predicates(operation);
   }
 }
@@ -446,12 +449,15 @@ static void put_effect(Writer *writer, const Shader_Operation *operation) {
           predicate_text(operation->predicates[2]).text);
       break;
     case SHADER_OP_DISCARD: put(writer, "  discard;\n"); break;
-    case SHADER_OP_EXIT: break;
+    case SHADER_OP_JUMP:
+      put(writer, "  next = 0x%xu;\n",
+          operation->offset | (operation->offset <= writer->block ? AGAIN : 0u));
+      break;
   }
 }
 
 static void put_operation(Writer *writer, const Shader_Operation *operation) {
-  if (!has_effect(operation)) return;
+  if (!has_effect(writer, operation)) return;
   const bool conditional = !is_always(operation->only_if);
   if (conditional) put(writer, "  if (%s) {\n", predicate_text(operation->only_if).text);
   put_effect(writer, operation);
@@ -461,11 +467,19 @@ static void put_operation(Writer *writer, const Shader_Operation *operation) {
 /* What WGSL would refuse: see the header. */
 static bool samples_apart(const Shader_Program *program) {
   if (program->stage != SHADER_STAGE_FRAGMENT) return false;
-  for (uint32_t i = 0; i < program->operation_count; i++) {
-    const Shader_Operation *operation = &program->operations[i];
-    if (operation->op == SHADER_OP_SAMPLE && !is_always(operation->only_if) &&
-        (operation->detail == SHADER_DETAIL_AUTOMATIC || operation->detail == SHADER_DETAIL_BIAS)) {
-      return true;
+  for (uint32_t block = 0; block < program->block_count; block++) {
+    const Shader_Block *at = &program->blocks[block];
+    bool apart = at->guarded;
+    for (uint32_t i = 0; i < program->loop_count; i++) {
+      apart |= block >= program->loops[i].first && block <= program->loops[i].last;
+    }
+    for (uint32_t i = 0; i < at->operation_count; i++) {
+      const Shader_Operation *operation = &program->operations[at->first_operation + i];
+      if (operation->op == SHADER_OP_SAMPLE && (apart || !is_always(operation->only_if)) &&
+          (operation->detail == SHADER_DETAIL_AUTOMATIC ||
+           operation->detail == SHADER_DETAIL_BIAS)) {
+        return true;
+      }
     }
   }
   return false;
@@ -577,8 +591,24 @@ static void put_vertex_inputs(Writer *writer) {
 static void put_body(Writer *writer) {
   put_registers(writer);
   put_predicate_variables(writer);
-  for (uint32_t i = 0; i < writer->program->operation_count; i++) {
-    put_operation(writer, &writer->program->operations[i]);
+  const Shader_Program *program = writer->program;
+  if (program->block_count > 1) put(writer, "  var next = 0u;\n");
+  for (uint32_t block = 0; block < program->block_count; block++) {
+    const Shader_Block *at = &program->blocks[block];
+    writer->block = block;
+    for (uint32_t i = 0; i < program->loop_count; i++) {
+      if (program->loops[i].first == block) put(writer, "  loop {\n");
+    }
+    if (at->guarded) put(writer, "  if (next <= %uu) {\n", block);
+    for (uint32_t i = 0; i < at->operation_count; i++) {
+      put_operation(writer, &program->operations[at->first_operation + i]);
+    }
+    if (at->guarded) put(writer, "  }\n");
+    for (uint32_t i = program->loop_count; i-- > 0;) { /* inner ones first */
+      if (program->loops[i].last != block) continue;
+      put(writer, "  if (next != 0x%xu) { break; }\n  next = 0u;\n  }\n",
+          program->loops[i].first | AGAIN);
+    }
   }
 }
 

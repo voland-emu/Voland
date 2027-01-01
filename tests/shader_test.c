@@ -219,7 +219,8 @@ static void test_vectors(void) {
       fprintf(stderr, "vector \"%s\": %s\n", vector->name, error.message ? error.message : "differs");
       CHECK(false);
     }
-    CHECK(g_program.operations[1].op == SHADER_OP_EXIT);
+    CHECK(g_program.operations[1].op == SHADER_OP_JUMP && g_program.operations[1].offset == 1);
+    CHECK(g_program.block_count == 1 && !g_program.blocks[0].guarded && g_program.loop_count == 0);
     CHECK(g_program.bytes == program.size);
 
     /* The same word that never runs does nothing; under a real predicate it
@@ -409,7 +410,6 @@ static const Refused REFUSED[] = {
     {"ipa front facing", F, SA_IPA_CONSTANT(1, 0x3FC)},
     {"exit if", F, SA_EXIT ^ 1},
     {"exit if rgt", F, SA_EXIT | 0x10},
-    {"exit under a predicate", F, SA_IF(0, SA_EXIT)},
     {"kil in vertex", V, SA_KIL},
     {"kil if", F, SA_KIL ^ 1},
     {"fsetp logic 3", V, SA_FSETP(1, 7, 3, 1, 4) | SA_AT(3, 45)},
@@ -421,7 +421,27 @@ static const Refused REFUSED[] = {
     {"psetp logic 3", V, SA_PSETP(1, 7, 2, 3) | SA_AT(3, 45)},
     {"psetp first logic 3", V, SA_PSETP(1, 7, 2, 3) | SA_AT(3, 24)},
     {"sel c18", V, SA_SEL_C(1, 2, SA_C(18, 0), 1)},
-    {"bra", V, SA_OP(0xE240, 15)},
+    {"bra if", V, SA_BRA ^ 1},
+    {"bra c", V, SA_BRA | SA_AT(1, 5)},
+    {"ssy c", V, SA_SSY | SA_AT(1, 5)},
+    {"ssy under a predicate", V, SA_SSY | SA_AT(1, 16)},
+    {"sync alone", V, SA_SYNC},
+    {"sync if", V, SA_SYNC ^ 2},
+    {"brk alone", V, SA_BRK},
+    {"cont alone", V, SA_CONT},
+    {"brx", V, SA_OP(0xE250, 15)},
+    {"jmp", V, SA_OP(0xE210, 15)},
+    {"jmx", V, SA_OP(0xE200, 15)},
+    {"jcal", V, SA_OP(0xE220, 0)},
+    {"pexit", V, SA_OP(0xE230, 0)},
+    {"cal", V, SA_AT(0xE260, 48)},
+    {"pret", V, SA_AT(0xE270, 48)},
+    {"ret", V, SA_OP(0xE320, 15)},
+    {"longjmp", V, SA_OP(0xE310, 15)},
+    {"bra into itself", V, SA_BRA | SA_AT(0xFFFFF8, 20)},
+    {"bra to half an instruction", V, SA_BRA | SA_AT(4, 20)},
+    {"bra to hints", V, SA_BRA | SA_AT(0xFFFFE8, 20)},
+    {"bra to the header", V, SA_BRA | SA_AT(0xFFFF80, 20)},
     {"tex 1d", F, SA_OP(0xC038, 0)},
     {"tex 3d", F, SA_TEX(1, 2, 3, 0, 15) ^ SA_AT(3, 29)},
     {"tex cube", F, SA_TEX(1, 2, 3, 0, 15) | SA_AT(2, 29)},
@@ -467,6 +487,163 @@ static void test_refused(void) {
     CHECK(g_program.failed_word == REFUSED[i].word);
     /* The second word of the second group of four. */
     CHECK(g_program.failed_offset == SHADER_HEADER_BYTES + 6 * 8);
+  }
+}
+
+/* Control flow, drawn: a program as letters, and its blocks. */
+typedef struct Flow_Case {
+  const char *name;
+  const char *code;
+  const char *blocks;
+} Flow_Case;
+
+/* Code, one word each: `.` a move; jumps b (BRA), s y (SSY, SYNC), k r (PBK,
+ * BRK), c t (PCNT, CONT), x (EXIT); `?` or `!` behind one: under p0, or if not;
+ * then the instruction it goes to. A number stands alone.
+ * Blocks: how many moves, `*` guarded, `>n` a jump to block n, `?` and `!` as
+ * above; a loop in parentheses. */
+static const Flow_Case FLOWS[] = {
+    {"straight", ". . x", "2>1"},
+    {"exit early", ". x? . x", "1?>2 1*>2"},
+    {"if", "b? 3 . . . x", "0?>2 2* 1>3"}, /* b is 0, moves 1 to 3 */
+    {"if, else", "b! 3 . b 4 . . x", "0!>2 1*>3 1* 1>4"},
+    {"if, else, met by sync", "s 6 b? 4 . y . y . x", "0?>2 1*>3 1*>3 1>4"},
+    {"if with an early sync", "s 5 . y? . y . x", "1?>2 1*>2 1>3"},
+    {"nested if", "s 9 b? 8 s 7 b? 6 . y y . y . x", "0?>5 0*?>3 1*>4 0*>4 1* 0>6 1>7"},
+    {"do, while", ". . b? 1 . x", "1 (1?>1) 1>3"},
+    {"while", ". b? 5 . b 1 x . x", "1 (0?>3 1*>1) 1>4"},
+    {"a loop by pbk", "k 5 . r? . b 1 . x", "0 (1?>3 1*>1) 1>4"},
+    {"pbk and pcnt", "k 9 c 6 . t? . t . r? b 1 . x", "0 (1?>3 1*>3 1?>5 0*>1) 1>6"},
+    {"brk out of an if", "k 7 s 5 r? . y . b 1 . x", "0 (0?>4 1*>3 1*>1) 1>5"},
+    {"exit in a loop", ". x? . b 0 x", "(1?>2 1*>0)"},
+    {"nested loops", ". . . b? 2 . b? 1 . x", "1 (1 (1?>2) 1?>1) 1>5"},
+    {"loops with one end", ". . . b? 2 b? 1 . x", "1 (1 (1?>2) 0?>1) 1>5"},
+    {"into a loop", "b? 2 . . b? 1 . x", "0?>2 (1* 1?>1) 1>4"},
+    {"crossing loops", ". . b? 0 . b? 1 . x", "(1 (1?>0 1*?>1)) 1>4"},
+    {"unreachable code", ". b 3 0 . x 0 b 7", "1>1 1>2"},
+    {"a branch to the next one", ". b 2 . x", "1>1 1>2"},
+    {"never", ". b% 9 . x% . x", "3>1"},
+};
+
+static uint64_t flow_letter(char letter) {
+  switch (letter) {
+    case 'b': return SA_BRA;
+    case 's': return SA_SSY;
+    case 'y': return SA_SYNC;
+    case 'k': return SA_PBK;
+    case 'r': return SA_BRK;
+    case 'c': return SA_PCNT;
+    case 't': return SA_CONT;
+    case 'x': return SA_EXIT;
+    case '0': return 0; /* no instruction */
+    default: return SA_MOV(1, 2);
+  }
+}
+
+static void assemble_flow(Assembled *program, const char *code) {
+  begin(program, V);
+  for (const char *at = code; *at != '\0';) {
+    const char letter = *at++;
+    uint64_t word = flow_letter(letter);
+    if (*at == '?') word = SA_IF(0, word);
+    if (*at == '!') word = SA_IF(SA_NOT(0), word);
+    if (*at == '%') word |= SA_NEVER;
+    if (*at != ' ' && *at != '\0') at++;
+    if (strchr("bskc", letter) != NULL) {
+      word |= sa_to(program, (uint32_t)(*++at - '0'));
+      at++;
+    }
+    while (*at == ' ') at++;
+    sa_op(program, word);
+  }
+}
+
+static void describe_blocks(char *out, size_t size) {
+  size_t at = 0;
+  for (uint32_t i = 0; i < g_program.block_count; i++) {
+    const Shader_Block *block = &g_program.blocks[i];
+    uint32_t moves = block->operation_count;
+    const Shader_Operation *last = moves ? &g_program.operations[block->first_operation + moves - 1] : NULL;
+    if (last != NULL && last->op != SHADER_OP_JUMP) last = NULL;
+    if (last != NULL) moves--;
+    if (i > 0) at += (size_t)snprintf(out + at, size - at, " ");
+    for (uint32_t k = 0; k < g_program.loop_count; k++) {
+      if (g_program.loops[k].first == i) at += (size_t)snprintf(out + at, size - at, "(");
+    }
+    at += (size_t)snprintf(out + at, size - at, "%u%s", moves, block->guarded ? "*" : "");
+    if (last != NULL) {
+      const char *how = last->only_if.number == SHADER_PREDICATE_TRUE ? "" : last->only_if.negate ? "!" : "?";
+      at += (size_t)snprintf(out + at, size - at, "%s>%u", how, last->offset);
+    }
+    for (uint32_t k = 0; k < g_program.loop_count; k++) {
+      if (g_program.loops[k].last == i) at += (size_t)snprintf(out + at, size - at, ")");
+    }
+  }
+}
+
+static void test_flow(void) {
+  Assembled program;
+  char blocks[256];
+  bool all = true;
+  for (size_t i = 0; i < sizeof FLOWS / sizeof FLOWS[0]; i++) {
+    assemble_flow(&program, FLOWS[i].code);
+    const Error error = decompile(V, &program);
+    describe_blocks(blocks, sizeof blocks);
+    if (error_is_ok(error) && strcmp(blocks, FLOWS[i].blocks) == 0) continue;
+    fprintf(stderr, "flow \"%s\": %s, %s\n", FLOWS[i].name, error_is_ok(error) ? "ok" : error.message, blocks);
+    all = false;
+  }
+  CHECK(all);
+
+  static const char *const REFUSED_FLOWS[] = {
+      "b 1 . b 1",             /* no way out */
+      ". b? 3 x . b 3",        /* the same behind a branch */
+      "s 2 y? y . x",          /* the second sync has nothing left */
+      "b? 2 s 4 . x . x",      /* with and without an address on the stack */
+      "s 3 b 0 x x",           /* one more each round */
+      "k 3 y . x",             /* sync does not take a pbk's address */
+      "c 3 k 4 t . x",         /* nor does cont go past one */
+      "c 2 r . x",             /* no pbk below */
+  };
+  for (size_t i = 0; i < sizeof REFUSED_FLOWS / sizeof REFUSED_FLOWS[0]; i++) {
+    assemble_flow(&program, REFUSED_FLOWS[i]);
+    const Error error = decompile(V, &program);
+    if (error.code != RESULT_NOT_IMPLEMENTED) fprintf(stderr, "flow \"%s\"\n", REFUSED_FLOWS[i]);
+    CHECK(error.code == RESULT_NOT_IMPLEMENTED && g_program.failed_offset != 0);
+    CHECK(g_program.bytes > g_program.failed_offset && g_program.bytes <= program.size);
+  }
+  /* Past the end of what is there: it may be cut off. */
+  assemble_flow(&program, ". b? 9 x");
+  CHECK_CODE(decompile(V, &program), RESULT_INVALID_ARGUMENT);
+  assemble_flow(&program, "s 9 x");
+  CHECK_CODE(decompile(V, &program), RESULT_INVALID_ARGUMENT);
+  /* What fails far behind something that is not supported counts as well. */
+  assemble_flow(&program, "b? 3 0 x . x");
+  CHECK_CODE(decompile(V, &program), RESULT_NOT_IMPLEMENTED);
+  CHECK(g_program.failed_word == 0 && g_program.bytes == program.size);
+}
+
+/* As many blocks, loops and pushed addresses as there may be, and one more. */
+static void test_flow_limits(void) {
+  static Assembled program;
+  for (uint32_t more = 0; more < 2; more++) {
+    const Result expected = more ? RESULT_OUT_OF_MEMORY : RESULT_OK;
+    begin(&program, V); /* a predicated exit ends a block */
+    for (uint32_t i = 0; i < SHADER_MAX_BLOCKS - 1 + more; i++) sa_op(&program, SA_IF(0, SA_EXIT));
+    sa_op(&program, SA_EXIT);
+    CHECK_CODE(decompile(V, &program), expected);
+    CHECK(more || g_program.block_count == SHADER_MAX_BLOCKS);
+    begin(&program, V);
+    for (uint32_t i = 0; i < SHADER_MAX_LOOPS + more; i++) {
+      sa_op(&program, SA_IF(0, SA_BRA | sa_to(&program, program.instructions)));
+    }
+    sa_op(&program, SA_EXIT);
+    CHECK_CODE(decompile(V, &program), expected);
+    CHECK(more || g_program.loop_count == SHADER_MAX_LOOPS);
+    begin(&program, V);
+    for (uint32_t i = 0; i < 254 + more; i++) sa_op(&program, SA_SSY | sa_to(&program, 300));
+    while (program.instructions <= 300) sa_op(&program, SA_EXIT);
+    CHECK_CODE(decompile(V, &program), expected);
   }
 }
 
@@ -770,12 +947,28 @@ static void test_predicate_text(void) {
   LINES(k_directive, SA_IF(2, SA_TEX(1, 2, 9, 0, 1)));
   CHECK(strncmp(g_text, k_directive, strlen(k_directive)) == 0);
   LINES(k_directive, SA_IF(2, SA_TEX(1, 2, 9, 0, 1) | SA_TEX_LB));
+  LINES("  next = 0x2u;\n", SA_IF(2, SA_EXIT), SA_TEX(1, 2, 9, 0, 1)); /* passed by a jump */
+  CHECK(strstr(g_text, k_directive) != NULL);
+  LINES("  loop {\n  texel", SA_TEX(1, 2, 9, 0, 1), SA_IF(2, SA_BRA | SA_AT(0xFFFFF0, 20)));
+  CHECK(strstr(g_text, k_directive) != NULL);
+  LINES("  if (next <= 1u) {\n  r1 = r2;\n  }\n  texel", SA_IF(2, SA_BRA | SA_AT(8, 20)),
+        SA_MOV(1, 2), SA_TEX(1, 2, 9, 0, 1)); /* all have met again */
+  CHECK(strstr(g_text, k_directive) == NULL);
+  LINES("  var next = 0u;\n"
+        "  loop {\n"
+        "  r1 = r1 + 0x1u;\n"
+        "  if (p2) {\n  next = 0x2u;\n  }\n"
+        "  if (next <= 1u) {\n  next = 0x80000000u;\n  }\n"
+        "  if (next != 0x80000000u) { break; }\n  next = 0u;\n  }\n"
+        "  r3 = r1;\n",
+        SA_IADD_I(1, 1, 1), SA_IF(2, SA_BRA | SA_AT(16, 20)), SA_BRA | SA_AT(0xFFFFE8, 20), SA_MOV(3, 1));
   LINES("  r1 =", SA_IF(2, SA_TEX(1, 2, 9, 0, 1) | SA_TEX_LL), SA_TEX(1, 2, 9, 0, 1));
   CHECK(strstr(g_text, k_directive) == NULL);
 }
 
-/* The longest program there can be still fits WGSL_MAX_BYTES. */
-static void test_longest(void) {
+/* The longest program there can be still fits WGSL_MAX_BYTES, also with as many
+ * loops and blocks as possible. */
+static void test_longest(bool with_jumps) {
   static uint8_t bytes[SHADER_MAX_BYTES];
   Assembled program;
   begin(&program, V);
@@ -783,7 +976,11 @@ static void test_longest(void) {
   uint32_t at = SHADER_HEADER_BYTES;
   for (uint32_t i = 0; i < SHADER_MAX_OPERATIONS; i++) {
     Assembled one = {.size = 0};
-    sa_word(&one, i + 1 == SHADER_MAX_OPERATIONS
+    const uint32_t back = (uint32_t)(sa_place(i - 3) - sa_place(i) - 1) * 8;
+    const uint32_t jumps = i / 4; /* first those that go round, then all to the end */
+    if (with_jumps && i % 4 == 3 && jumps < SHADER_MAX_BLOCKS - 1) {
+      sa_word(&one, SA_IF(SA_NOT(5), jumps < SHADER_MAX_LOOPS ? SA_BRA | SA_AT(back & 0xFFFFFFu, 20) : SA_EXIT));
+    } else sa_word(&one, i + 1 == SHADER_MAX_OPERATIONS
                       ? SA_EXIT
                       : SA_IF(SA_NOT(5), SA_FSETP_C(1, 2, 200, 14, SA_C(17, 0xFFFC)) ^ SA_WITH(SA_NOT(6))) |
                             SA_AT(1, 45) | SA_AT(3, 43) | SA_AT(3, 6));
@@ -793,6 +990,7 @@ static void test_longest(void) {
   }
   CHECK_OK(shader_decompile(V, bytes, at, &g_program));
   CHECK(g_program.operation_count == SHADER_MAX_OPERATIONS);
+  CHECK(!with_jumps || (g_program.block_count > SHADER_MAX_BLOCKS - 8 && g_program.loop_count == SHADER_MAX_LOOPS));
   const Wgsl_Interface shape = {.constant_bytes = {[17] = SHADER_CONSTANT_BUFFER_MAX_BYTES}};
   uint32_t length = 0;
   CHECK_OK(wgsl_write(&g_program, &shape, g_text, sizeof g_text, &length));
@@ -801,7 +999,7 @@ static void test_longest(void) {
 static void test_random(void) {
   Assembled program;
   uint64_t state = 0x9E3779B97F4A7C15ull;
-  uint32_t accepted = 0;
+  uint32_t accepted = 0, with_jumps = 0;
   for (uint32_t i = 0; i < RANDOM_PROGRAMS; i++) {
     const Shader_Stage stage = i % 2 ? F : V;
     begin(&program, stage);
@@ -809,12 +1007,22 @@ static void test_random(void) {
       for (uint32_t k = 8; k < SHADER_HEADER_BYTES; k++) program.bytes[k] = (uint8_t)sa_random(&state);
     }
     for (uint32_t k = 0; k < 1 + i % 8; k++) {
+      const uint32_t what = (uint32_t)(sa_random(&state) % 8);
+      static const uint64_t k_jumps[] = {SA_BRA, SA_SSY, SA_PBK, SA_PCNT};
+      if (what < 2) {
+        const uint64_t jump = k_jumps[what == 0 ? 0 : sa_random(&state) % 4];
+        sa_op(&program, (jump == SA_BRA ? SA_IF(sa_random(&state) % 16, jump) : jump) |
+                            sa_to(&program, (uint32_t)(sa_random(&state) % (3 + i % 8))));
+        continue;
+      }
       sa_op(&program, i % 3 == 0 ? sa_random(&state) : sa_random_instruction(&state));
     }
     sa_op(&program, SA_EXIT);
     const Error error = decompile(stage, &program);
-    CHECK(error.code == RESULT_OK || error.code == RESULT_NOT_IMPLEMENTED);
+    CHECK(error.code == RESULT_OK || error.code == RESULT_NOT_IMPLEMENTED ||
+          error.code == RESULT_INVALID_ARGUMENT); /* a jump behind the end */
     if (!error_is_ok(error)) continue;
+    with_jumps += g_program.block_count > 1;
     accepted++;
     Wgsl_Interface shape = {0};
     memcpy(shape.varyings, g_program.interpolation, sizeof shape.varyings);
@@ -822,7 +1030,8 @@ static void test_random(void) {
     uint32_t bytes = 0;
     CHECK_OK(wgsl_write(&g_program, &shape, g_text, sizeof g_text, &bytes));
   }
-  printf("[" CHECK_NAME "] %u of %u random programs accepted\n", accepted, RANDOM_PROGRAMS);
+  printf("[" CHECK_NAME "] %u of %u random programs accepted, %u with jumps\n", accepted, RANDOM_PROGRAMS, with_jumps);
+  CHECK(with_jumps > RANDOM_PROGRAMS / 50);
   CHECK(accepted > RANDOM_PROGRAMS / 20);
 }
 
@@ -830,9 +1039,12 @@ int main(void) {
   test_vectors();
   test_samples();
   test_refused();
+  test_flow();
+  test_flow_limits();
   test_usage();
   test_headers();
-  test_longest();
+  test_longest(false);
+  test_longest(true);
   test_random();
   test_text();
   test_sample_text();

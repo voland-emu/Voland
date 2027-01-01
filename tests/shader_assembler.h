@@ -119,6 +119,14 @@
 #define SA_NE 5u
 #define SA_GE 6u
 #define SA_KIL SA_OP(0xE330, 15)
+/* Jumps; or in sa_to(program, n) for those that say where to. */
+#define SA_BRA SA_OP(0xE240, 15)
+#define SA_SSY SA_AT(0xE290, 48) /* these three have no predicate */
+#define SA_PBK SA_AT(0xE2A0, 48)
+#define SA_PCNT SA_AT(0xE2B0, 48)
+#define SA_SYNC SA_OP(0xF0F8, 15)
+#define SA_BRK SA_OP(0xE340, 15)
+#define SA_CONT SA_OP(0xE350, 15)
 #define SA_NOP SA_OP(0x50B0, SA_AT(15, 8))
 #define SA_DEPBAR SA_OP(0xF0F0, 0)
 #define SA_EXIT SA_OP(0xE300, 15)
@@ -180,6 +188,15 @@ static inline void sa_op(Assembled *program, uint64_t word) {
   sa_word(program, word);
 }
 
+/* Instruction n's place, in words from the first hints on. */
+static inline int32_t sa_place(uint32_t n) { return (int32_t)(1 + n + n / 3); }
+
+/* The target field of a jump that is added next: instruction n. */
+static inline uint64_t sa_to(const Assembled *program, uint32_t n) {
+  const int32_t distance = (sa_place(n) - sa_place(program->instructions) - 1) * 8;
+  return SA_AT((uint32_t)distance & 0xFFFFFFu, 20);
+}
+
 /* deko3d's first example: positions and colors, vec4[3] each, are in c1 and
  * the vertex number picks them. Color is attribute 0. */
 static inline void sa_table_vertex_program(Assembled *program) {
@@ -235,7 +252,7 @@ static const uint64_t SA_OPCODES[] = {
     SA_FSETP(0, 0, 0, 0, 0), SA_FSETP_C(0, 0, 0, 0, 0), SA_FSETP_I(0, 0, 0, 0, 0),
     SA_ISETP(0, 0, 0, 0, 0), SA_ISETP_C(0, 0, 0, 0, 0), SA_ISETP_I(0, 0, 0, 0, 0),
     SA_PSETP(0, 0, 0, 0), SA_SEL(0, 0, 0, 0), SA_SEL_C(0, 0, 0, 0), SA_SEL_I(0, 0, 0, 0),
-    SA_KIL,
+    SA_KIL, SA_SYNC, SA_BRK, SA_CONT, SA_EXIT,
 };
 
 static inline uint64_t sa_random(uint64_t *state) {

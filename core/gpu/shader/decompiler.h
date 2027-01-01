@@ -7,10 +7,28 @@
  * and 64-bit instructions, three after each word of scheduling hints, which
  * do not matter here. The header says what the program reads and writes.
  *
- * So far: vertex and fragment programs that run from top to bottom, with
- * arithmetic, comparisons, predicates, discard and two-dimensional textures.
- * Branches and everything not in Shader_Op are RESULT_NOT_IMPLEMENTED: the draw
- * is then skipped, never drawn wrongly.
+ * So far: vertex and fragment programs with arithmetic, comparisons,
+ * predicates, branches, loops, discard and two-dimensional textures.
+ * Everything not in Shader_Op is RESULT_NOT_IMPLEMENTED: the draw is then
+ * skipped, never drawn wrongly.
+ *
+ * Control flow. Only instructions that can be reached are decoded. They are
+ * cut into blocks, in the order of their addresses, and every jump is made
+ * one operation, SHADER_OP_JUMP, at the end of its block. Shading languages
+ * have no goto, so the list also says how to do without:
+ *   - a forward jump skips blocks. A block that some jump can pass is
+ *     `guarded`: it runs only if no jump is under way past it;
+ *   - a backward jump goes round a loop, a range of blocks that is run again
+ *     as a whole. Loops are nested or apart, never crossing.
+ * This works for any jumps, also into the middle of a loop, and keeps the
+ * guest's instructions once each and in order.
+ *
+ * SSY, PBK and PCNT push an address; SYNC, BRK and CONT pop it and go there.
+ * Each of these must have one known target: the same stack on every way to an
+ * instruction. BRK drops SSY and PCNT entries above its own, CONT drops SSY
+ * entries. Not taken: calls, indexed and absolute jumps, jumps that a condition
+ * code decides, a jump to a word of hints or out of the program, and a loop
+ * that no path leaves, which would hang the host's GPU.
  *
  * Textures. TEX and TEXS name a texture by where its handle is: a word of a
  * constant buffer, which one the channel says, not the program. Only the word's
@@ -32,12 +50,14 @@
 #include "common/result.h"
 
 /* Part of any cache's key: bumped when the output can change. */
-#define SHADER_DECOMPILER_VERSION 3u
+#define SHADER_DECOMPILER_VERSION 4u
 
 #define SHADER_HEADER_BYTES 80u
 /* The most of a program that is looked at, header included. */
 #define SHADER_MAX_BYTES (64u * 1024u)
 #define SHADER_MAX_OPERATIONS 2048u
+#define SHADER_MAX_BLOCKS 512u
+#define SHADER_MAX_LOOPS 64u
 #define SHADER_REGISTER_ZERO 255u /* reads 0, writes go nowhere */
 #define SHADER_PREDICATE_COUNT 7u
 #define SHADER_PREDICATE_TRUE 7u /* reads true, writes go nowhere */
@@ -82,7 +102,7 @@ typedef enum Shader_Op {
   SHADER_OP_PREDICATE_LOGIC, /* p = (a logic_first b) logic c, q = !(a logic_first b) logic c */
   SHADER_OP_SELECT,          /* d = predicate c ? a : b */
   SHADER_OP_DISCARD, /* fragment: writes nothing, but runs on, as its neighbors may need it */
-  SHADER_OP_EXIT,
+  SHADER_OP_JUMP,    /* go on at block `offset`; EXIT is one to block_count */
 } Shader_Op;
 
 /* What a comparison takes as true: any of these, the hardware's numbers. */
@@ -160,6 +180,17 @@ typedef struct Shader_Operation {
   Shader_Operand sources[3];
 } Shader_Operation;
 
+/* Operations that run one after another. A JUMP is always the last. */
+typedef struct Shader_Block {
+  uint16_t first_operation, operation_count;
+  bool guarded; /* a jump can pass it */
+} Shader_Block;
+
+/* Blocks `first` to `last`, run again after a JUMP to `first` from inside. */
+typedef struct Shader_Loop {
+  uint16_t first, last;
+} Shader_Loop;
+
 typedef enum Shader_Interpolation {
   SHADER_INTERPOLATION_NONE = 0, /* not read */
   SHADER_INTERPOLATION_FLAT,
@@ -169,9 +200,15 @@ typedef enum Shader_Interpolation {
 
 typedef struct Shader_Program {
   uint32_t stage; /* Shader_Stage */
-  uint32_t bytes; /* of the program, header included: what a cache compares */
+  /* Up to the end of the last instruction looked at, header included: what a
+   * cache compares. Also set after RESULT_NOT_IMPLEMENTED. */
+  uint32_t bytes;
   uint32_t operation_count;
   Shader_Operation operations[SHADER_MAX_OPERATIONS];
+  uint32_t block_count; /* 1 for a program that only ever runs straight down */
+  Shader_Block blocks[SHADER_MAX_BLOCKS];
+  uint32_t loop_count; /* by `first`, no two the same: an outer loop before its inner ones */
+  Shader_Loop loops[SHADER_MAX_LOOPS];
 
   /* What it uses. Component masks: bit 0 is x. */
   uint8_t generic_inputs[SHADER_GENERIC_COUNT];
@@ -196,10 +233,11 @@ typedef struct Shader_Program {
 
 /* Decodes the program at the start of `bytes`, which is a multiple of 8 and
  * may run on past the program's end. `out` is large: not for the stack.
- *   RESULT_INVALID_ARGUMENT  not a header of `stage`, or no end in `size`
+ *   RESULT_INVALID_ARGUMENT  not a header of `stage`, or it runs past `size`
  *   RESULT_NOT_IMPLEMENTED   it uses what is not supported, or more than
  *                            SHADER_TEXTURE_COUNT textures: failed_*
- *   RESULT_OUT_OF_MEMORY     more than SHADER_MAX_OPERATIONS */
+ *   RESULT_OUT_OF_MEMORY     more than SHADER_MAX_OPERATIONS, _BLOCKS or _LOOPS,
+ *                            or over 254 different addresses pushed */
 Error shader_decompile(Shader_Stage stage, const uint8_t *bytes, uint32_t size,
                        Shader_Program *out);
 

@@ -785,16 +785,12 @@ static uint32_t add_program(Guest_Draw *g, uint32_t stage, uint32_t size) {
     describe_program(program, g->translated);
     program->bytes = g->translated->bytes;
   } else {
-    /* What made it fail tells it from others. */
-    const uint32_t failed_at = g->translated->failed_offset;
-    program->bytes = size;
+    /* What was looked at until it failed tells it from others. */
     program->whole_window = error.code != RESULT_NOT_IMPLEMENTED;
-    if (!program->whole_window) {
-      program->bytes =
-          failed_at == 0 ? SHADER_HEADER_BYTES : failed_at + (uint32_t)sizeof(uint64_t);
-    }
+    program->bytes = program->whole_window ? size : g->translated->bytes;
     log_warn("[renderer] %s program not translated: %s (at 0x%x: 0x%016llx)",
-             stage == SHADER_STAGE_VERTEX ? "vertex" : "fragment", error.message, failed_at,
+             stage == SHADER_STAGE_VERTEX ? "vertex" : "fragment", error.message,
+             g->translated->failed_offset,
              (unsigned long long)g->translated->failed_word);
   }
   program->pool_offset = g->pool_used;
