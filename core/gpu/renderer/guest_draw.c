@@ -38,6 +38,7 @@
 #define PROGRAM_POOL_BYTES (512u * 1024u)
 #define PIPELINE_SLOTS (2u * GUEST_DRAW_PIPELINE_CAPACITY) /* open addressing */
 #define INDEX_CHUNK 256u
+#define TRIANGLE_VERTICES 3u
 #define TEXTURE_BUCKETS GUEST_DRAW_TEXTURE_CAPACITY
 #define TEXTURE_GROUP_SLOTS 256u
 #define LOD_UNITS 256.0f /* in one level */
@@ -674,6 +675,8 @@ typedef struct Plan {
   const Gpu_Draw_Stream *streams[MAX_VERTEX_BUFFERS];
   uint32_t reach[MAX_VERTEX_BUFFERS]; /* bytes into one vertex */
   uint32_t index_bytes;               /* as they are drawn; 0: no indices */
+  uint64_t count;                     /* of vertices or indices, as they are drawn */
+  int64_t index_offset;               /* from an index to a vertex in what is bound */
   uint64_t first_vertex, last_vertex; /* in the streams */
   uint64_t base_vertex;               /* the one at the start of the uploaded part */
   bool uses_blend_constant;
@@ -967,12 +970,19 @@ static bool plan_target(Guest_Draw *g, const Gpu_Command_Draw *record, Plan *pla
   return refuse(g, REASON_TARGET, "target format", record->format);
 }
 
+static bool is_fan(const Gpu_Command_Draw *record) {
+  return record->topology == MAXWELL_TOPOLOGY_TRIANGLE_FAN;
+}
+
 static bool plan_topology(Guest_Draw *g, const Gpu_Command_Draw *record, Plan *plan) {
   switch (record->topology) {
     case MAXWELL_TOPOLOGY_POINTS: plan->key.topology = WGPUPrimitiveTopology_PointList; break;
     case MAXWELL_TOPOLOGY_LINES: plan->key.topology = WGPUPrimitiveTopology_LineList; break;
     case MAXWELL_TOPOLOGY_LINE_STRIP: plan->key.topology = WGPUPrimitiveTopology_LineStrip; break;
-    case MAXWELL_TOPOLOGY_TRIANGLES: plan->key.topology = WGPUPrimitiveTopology_TriangleList; break;
+    case MAXWELL_TOPOLOGY_TRIANGLES:
+    case MAXWELL_TOPOLOGY_TRIANGLE_FAN: /* WebGPU has none: bind_indices makes a list of it */
+      plan->key.topology = WGPUPrimitiveTopology_TriangleList;
+      break;
     case MAXWELL_TOPOLOGY_TRIANGLE_STRIP:
       plan->key.topology = WGPUPrimitiveTopology_TriangleStrip;
       break;
@@ -1211,11 +1221,18 @@ static uint32_t index_at(const uint8_t *bytes, uint32_t size) {
   return value;
 }
 
-/* Reads up to INDEX_CHUNK indices; returns how many. */
-static uint32_t read_indices(const Parts *parts, uint32_t first, uint32_t out[INDEX_CHUNK]) {
+/* Reads up to INDEX_CHUNK indices; returns how many. Without an index buffer
+ * they are the vertices' numbers in what is bound. */
+static uint32_t read_indices(const Parts *parts, const Plan *plan, uint32_t first,
+                             uint32_t out[INDEX_CHUNK]) {
   const Gpu_Command_Draw *record = parts->record;
   const uint32_t left = record->count - first;
   const uint32_t count = left < INDEX_CHUNK ? left : INDEX_CHUNK;
+  if (record->index_bytes == 0) {
+    const uint32_t start = (uint32_t)(plan->first_vertex - plan->base_vertex) + first;
+    for (uint32_t i = 0; i < count; i++) out[i] = start + i;
+    return count;
+  }
   uint8_t bytes[INDEX_CHUNK * sizeof(uint32_t)];
   (void)gpu_ranges_read(parts->ranges + record->indices.first_range, record->indices.range_count,
                         (uint64_t)first * record->index_bytes, bytes,
@@ -1230,6 +1247,11 @@ static uint32_t read_indices(const Parts *parts, uint32_t first, uint32_t out[IN
 static bool plan_vertices(Guest_Draw *g, const Parts *parts, Plan *plan) {
   const Gpu_Command_Draw *record = parts->record;
   const uint32_t size = record->index_bytes;
+  plan->count = is_fan(record) ? (uint64_t)(record->count - (TRIANGLE_VERTICES - 1)) * TRIANGLE_VERTICES
+                               : record->count;
+  if ((size != 0 || is_fan(record)) && plan->count * WORD > GUEST_DRAW_STREAM_BYTES) {
+    return refuse(g, REASON_SIZE, "too many indices", record->count);
+  }
   if (size == 0) {
     plan->first_vertex = record->first;
     plan->last_vertex = (uint64_t)record->first + record->count - 1u;
@@ -1237,12 +1259,9 @@ static bool plan_vertices(Guest_Draw *g, const Parts *parts, Plan *plan) {
     if (size != 1 && size != 2 && size != 4) {
       return refuse(g, REASON_RECORD, "index size", size);
     }
-    if ((uint64_t)record->count * WORD > GUEST_DRAW_STREAM_BYTES) {
-      return refuse(g, REASON_SIZE, "too many indices", record->count);
-    }
     uint32_t lowest = UINT32_MAX, highest = 0, indices[INDEX_CHUNK];
     for (uint32_t done = 0; done < record->count;) {
-      const uint32_t count = read_indices(parts, done, indices);
+      const uint32_t count = read_indices(parts, plan, done, indices);
       for (uint32_t i = 0; i < count; i++) {
         if (indices[i] < lowest) lowest = indices[i];
         if (indices[i] > highest) highest = indices[i];
@@ -1270,6 +1289,11 @@ static bool plan_vertices(Guest_Draw *g, const Parts *parts, Plan *plan) {
       (int64_t)record->vertex_offset - (int64_t)plan->base_vertex < INT32_MIN) {
     return refuse(g, REASON_INDEX, "vertex number", (uint32_t)plan->last_vertex);
   }
+  if (size != 0) {
+    plan->index_offset = (int64_t)record->vertex_offset - (int64_t)plan->base_vertex;
+  } else if (is_fan(record)) {
+    plan->index_bytes = plan->last_vertex - plan->base_vertex > UINT16_MAX ? 4 : 2;
+  }
   return true;
 }
 
@@ -1278,7 +1302,7 @@ static uint64_t vertex_bytes(const Plan *plan, uint32_t buffer) {
 }
 
 /* An upper bound of what the draw takes of the stream buffer. */
-static uint64_t stream_needed(const Plan *plan, uint32_t count) {
+static uint64_t stream_needed(const Plan *plan) {
   uint64_t bytes = 2u * UNIFORM_ALIGNMENT; /* the environment, and once more to align it */
   for (uint32_t stage = 0; stage < STAGES; stage++) {
     for (uint32_t i = 0; i < SHADER_CONSTANT_BUFFER_COUNT; i++) {
@@ -1287,7 +1311,7 @@ static uint64_t stream_needed(const Plan *plan, uint32_t count) {
     }
   }
   for (uint32_t i = 0; i < plan->key.buffer_count; i++) bytes += vertex_bytes(plan, i) + 2u * WORD;
-  return bytes + (uint64_t)count * plan->index_bytes + 2u * WORD;
+  return bytes + plan->count * plan->index_bytes + 2u * WORD;
 }
 
 static bool make_plan(Guest_Draw *g, const Parts *parts, Plan *plan) {
@@ -1299,7 +1323,7 @@ static bool make_plan(Guest_Draw *g, const Parts *parts, Plan *plan) {
       !plan_attributes(g, parts, plan) || !plan_vertices(g, parts, plan)) {
     return false;
   }
-  if (stream_needed(plan, record->count) <= GUEST_DRAW_STREAM_BYTES) return true;
+  if (stream_needed(plan) <= GUEST_DRAW_STREAM_BYTES) return true;
   return refuse(g, REASON_SIZE, "more data than the stream buffer holds", record->count);
 }
 
@@ -2367,24 +2391,56 @@ static void bind_vertices(Guest_Draw *g, const Parts *parts, const Plan *plan) {
   }
 }
 
-static void bind_indices(Guest_Draw *g, const Parts *parts, const Plan *plan) {
-  const uint32_t total = parts->record->count;
-  const uint32_t start = stream_begin(g, total * plan->index_bytes, WORD);
-  uint32_t indices[INDEX_CHUNK];
-  for (uint32_t done = 0; done < total;) {
-    const uint32_t count = read_indices(parts, done, indices);
-    uint16_t narrow[INDEX_CHUNK];
-    const uint8_t *from = (const uint8_t *)indices;
-    if (plan->index_bytes == sizeof narrow[0]) {
-      for (uint32_t i = 0; i < count; i++) narrow[i] = (uint16_t)indices[i];
-      from = (const uint8_t *)narrow;
+/* A fan's corners so far: the first, which all triangles share, and the last. */
+typedef struct Fan {
+  uint32_t first, last;
+} Fan;
+
+/* The triangles that end in corners `start` and on. Each begins with the
+ * corner that WebGPU takes flat inputs from: the first but for the shared one.
+ * The order around it stays, and with it which side is the front. */
+static uint32_t fan_triangles(Fan *fan, uint32_t start, const uint32_t *corners, uint32_t count,
+                              uint32_t out[INDEX_CHUNK * TRIANGLE_VERTICES]) {
+  uint32_t made = 0;
+  for (uint32_t i = 0; i < count; i++) {
+    if (start + i == 0) fan->first = corners[i];
+    if (start + i >= TRIANGLE_VERTICES - 1) {
+      out[made++] = fan->last;
+      out[made++] = corners[i];
+      out[made++] = fan->first;
     }
-    const uint32_t bytes = count * plan->index_bytes;
-    for (uint32_t written = 0; written < bytes;) {
-      uint32_t size = bytes - written;
-      uint8_t *to = stream_room(g, &size);
-      memcpy(to, from + written, size);
-      written += size;
+    fan->last = corners[i];
+  }
+  return made;
+}
+
+static void stream_indices(Guest_Draw *g, const Plan *plan, const uint32_t *indices,
+                           uint32_t count) {
+  uint16_t narrow[INDEX_CHUNK * TRIANGLE_VERTICES];
+  const uint8_t *from = (const uint8_t *)indices;
+  if (plan->index_bytes == sizeof narrow[0]) {
+    for (uint32_t i = 0; i < count; i++) narrow[i] = (uint16_t)indices[i];
+    from = (const uint8_t *)narrow;
+  }
+  const uint32_t bytes = count * plan->index_bytes;
+  for (uint32_t written = 0; written < bytes;) {
+    uint32_t size = bytes - written;
+    uint8_t *to = stream_room(g, &size);
+    memcpy(to, from + written, size);
+    written += size;
+  }
+}
+
+static void bind_indices(Guest_Draw *g, const Parts *parts, const Plan *plan) {
+  const uint32_t start = stream_begin(g, (uint32_t)plan->count * plan->index_bytes, WORD);
+  Fan fan = {0};
+  for (uint32_t done = 0; done < parts->record->count;) {
+    uint32_t indices[INDEX_CHUNK], triangles[INDEX_CHUNK * TRIANGLE_VERTICES];
+    const uint32_t count = read_indices(parts, plan, done, indices);
+    if (is_fan(parts->record)) {
+      stream_indices(g, plan, triangles, fan_triangles(&fan, done, indices, count, triangles));
+    } else {
+      stream_indices(g, plan, indices, count);
     }
     done += count;
   }
@@ -2445,8 +2501,7 @@ static void encode_draw(Guest_Draw *g, const Parts *parts, const Plan *plan,
   } else {
     bind_indices(g, parts, plan);
     wgpuRenderPassEncoderDrawIndexed(
-        g->pass, record->count, 1, 0,
-        (int32_t)((int64_t)record->vertex_offset - (int64_t)plan->base_vertex), record->instance);
+        g->pass, (uint32_t)plan->count, 1, 0, (int32_t)plan->index_offset, record->instance);
   }
   const uint32_t right = record->scissor_x + record->scissor_width;
   const uint32_t bottom = record->scissor_y + record->scissor_height;
@@ -2469,12 +2524,13 @@ Guest_Draw_Result guest_draw_add(Guest_Draw *g, const Gpu_Command_Draw *record) 
     (void)refuse(g, REASON_RECORD, "bad record", record->header.size);
     return skipped(g);
   }
+  if (is_fan(record) && record->count < TRIANGLE_VERTICES) return skipped(g); /* nothing to see */
   if (g->open && (!fits_open_pass(g, &parts) || reads_target(g, &parts))) {
     return GUEST_DRAW_STORE_FIRST;
   }
   Plan plan;
   if (!make_plan(g, &parts, &plan)) return skipped(g);
-  if (stream_needed(&plan, record->count) > GUEST_DRAW_STREAM_BYTES - g->cursor) {
+  if (stream_needed(&plan) > GUEST_DRAW_STREAM_BYTES - g->cursor) {
     return GUEST_DRAW_STORE_FIRST;
   }
   if (!plan.programs[GPU_DRAW_STAGE_FRAGMENT]->has_color) plan.key.color_mask = 0;

@@ -4,7 +4,8 @@
  *
  *   the clear            51, 102, 153
  *   a triangle           from vertices, the upper left corner: 255, 128, 0
- *   a rectangle          x 36 to 47, y 8 to 23, a strip through 16-bit
+ *   a rectangle          x 36 to 47, y 8 to 23, its left half from a strip and
+ *                        its right half from a fan, both through 16-bit
  *                        indices, from the same vertices: 0, 255, 102
  *   two rectangles       x 50 to 55 and 56 to 61, y 4 to 27: a triangle over
  *                        everything whose corners are constants, scissored.
@@ -56,6 +57,7 @@
 #define GD_VERTEX_BYTES 24u
 #define GD_TRIANGLES 4u /* topologies */
 #define GD_STRIP 5u
+#define GD_FAN 6u
 #define GD_DEPTH_VA 0x10010000u /* object 3: pixels of 4 bytes, blocks of one GOB */
 #define GD_DEPTH_BYTES 0x2000u
 
@@ -173,10 +175,15 @@ static inline void gd_second_commands(GP_Words *w) {
   gp_methods(w, 0, 0x45A, 30, unused);
   GP_METHODS(w, 0, 0x700, GD_VERTEX_BYTES | 1u << 12, 0, va + GD_VERTICES);
   GP_METHODS(w, 0, 0x7C0, 0, va + GD_VERTICES + GD_VERTEX_COUNT * GD_VERTEX_BYTES - 1);
-  GP_METHODS(w, 0, 0x5F2, 0, va + GD_INDICES, 0, va + GD_INDICES + 7, 1);
+  GP_METHODS(w, 0, 0x5F2, 0, va + GD_INDICES, 0, va + GD_INDICES + 15, 1);
   gd_draw_arrays(w, GD_TRIANGLES, 3);
+  gd_scissor(w, 36, 42, 0, 0xFFFF);
   GP_METHODS(w, 0, 0x586, GD_STRIP);
   GP_METHODS(w, 0, 0x5F7, 0, 4);
+  GP_METHODS(w, 0, 0x585, 0);
+  gd_scissor(w, 42, 48, 0, 0xFFFF);
+  GP_METHODS(w, 0, 0x586, GD_FAN);
+  GP_METHODS(w, 0, 0x5F7, 4, 4);
   GP_METHODS(w, 0, 0x585, 0);
 
   GP_METHODS(w, 0, 0x811, GD_TABLE_PROGRAM);
@@ -284,7 +291,7 @@ static inline void gd_put_data(uint8_t *page) {
                              i < 3 ? 0.0f : 0.4f};
     memcpy(page + GD_VERTICES + i * GD_VERTEX_BYTES, vertex, sizeof vertex);
   }
-  const uint16_t indices[4] = {3, 4, 5, 6};
+  const uint16_t indices[8] = {3, 4, 5, 6, /* and around */ 3, 4, 6, 5};
   memcpy(page + GD_INDICES, indices, sizeof indices);
   const float positions[3][4] = {{-1, 1, 0.5f, 1}, {3, 1, 0.5f, 1}, {-1, -3, 0.5f, 1}};
   memcpy(page + GD_CONSTANTS, positions, sizeof positions);
