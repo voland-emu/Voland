@@ -26,9 +26,10 @@
  * SSY, PBK and PCNT push an address; SYNC, BRK and CONT pop it and go there.
  * Each of these must have one known target: the same stack on every way to an
  * instruction. BRK drops SSY and PCNT entries above its own, CONT drops SSY
- * entries. Not taken: calls, indexed and absolute jumps, jumps that a condition
- * code decides, a jump to a word of hints or out of the program, and a loop
- * that no path leaves, which would hang the host's GPU.
+ * entries. A jump to a word of hints goes to the instruction behind it. Not
+ * taken: calls, indexed and absolute jumps, jumps that a condition code
+ * decides, a jump out of the program, and a loop that no path leaves, which
+ * would hang the host's GPU.
  *
  * Sine, cosine and exponent. The hardware first brings the operand into a
  * format of its own (RRO), which only the function itself (MUFU) understands.
@@ -55,7 +56,7 @@
 #include "common/result.h"
 
 /* Part of any cache's key: bumped when the output can change. */
-#define SHADER_DECOMPILER_VERSION 6u
+#define SHADER_DECOMPILER_VERSION 7u
 
 #define SHADER_HEADER_BYTES 80u
 /* The most of a program that is looked at, header included. */

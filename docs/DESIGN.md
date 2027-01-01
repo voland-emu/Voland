@@ -1802,7 +1802,7 @@ Terminology fix carried through the codebase: games contain **Maxwell SASS / NVN
 - **NaN** is found by its bits. WGSL may assume that there is none, so its own comparisons cannot be trusted with one.
 - **Discard:** KIL drops the pixel, and the program runs on, as WGSL's `discard` does. That it runs on is how Mesa's compiler uses KIL. A KIL that the program header does not announce is refused.
 - **Sampling under a predicate:** WGSL refuses `textureSample` where neighboring pixels may differ in what they run. The hardware takes it, with an undefined mip level. Such a program turns the check off with `diagnostic(off, derivative_uniformity)`.
-- **Checked** on a real adapter: every comparison code with ordered, equal, infinite and NaN operands, and every way to combine three predicates. No program from a real compiler that uses them has been tried.
+- **Checked** on a real adapter: every comparison code with ordered, equal, infinite and NaN operands, and every way to combine three predicates.
 
 *As landed (v3.84), branches and loops.*
 
@@ -1812,7 +1812,7 @@ Terminology fix carried through the codebase: games contain **Maxwell SASS / NVN
 - **A loop that no path leaves is refused.** It would hang the host's GPU. One that merely never ends with the numbers it gets is not noticed; the browser or driver then resets the device.
 - **Sampling** with an automatic mip level in a guarded block or a loop turns WGSL's check off, as under a predicate.
 - **Limits:** 512 blocks, 64 loops, 254 different pushed addresses.
-- **Checked** by running 150,000 random programs with two interpreters, one for the microcode and one for the blocks and loops, and by drawing 150 on a real adapter. No program with jumps from a real compiler has been tried.
+- **Checked** by running 150,000 random programs with two interpreters, one for the microcode and one for the blocks and loops, and by drawing 150 on a real adapter.
 
 *As landed (v3.85), minimum, bit logic, conversions and results of comparisons.*
 
@@ -1820,7 +1820,7 @@ Terminology fix carried through the codebase: games contain **Maxwell SASS / NVN
 - **Float to integer** checks the range itself: too large or too small gives the nearest integer there is, and NaN gives 0. WGSL's own conversion stops at the last float before the limit (`0x7FFFFF80`), and what NaN gives depends on the browser.
 - **Minimum and maximum** of a number and NaN give the number. WGSL leaves that open, so NaN is found by its bits. Which zero comes from 0 and -0 is the host GPU's, also for F2F.
 - **Integer to float** rounds to nearest, halves to even; the other roundings are refused.
-- **Checked** bit for bit on a real adapter: each conversion with each rounding around the limits, halves, infinities and NaN, every way of LOP, and every comparison code. What the hardware does with NaN and out-of-range numbers is from documentation, not measured; no program from a real compiler that uses them has been tried.
+- **Checked** bit for bit on a real adapter: each conversion with each rounding around the limits, halves, infinities and NaN, every way of LOP, and every comparison code. What the hardware does with NaN and out-of-range numbers is from documentation, not measured.
 
 *As landed (v3.86), sine and the like, and the integer multiply.*
 
@@ -1829,6 +1829,14 @@ Terminology fix carried through the codebase: games contain **Maxwell SASS / NVN
 - **XMAD** multiplies two 16-bit halves and adds. Compilers build a 32-bit product from two or three. Each is translated by itself, so they are right in any order. `CSFU` and `.X` are refused.
 - **Precision** is the host GPU's, which WGSL promises for sine and cosine only between -pi and pi. The sine of infinity is the host's as well.
 - **Checked** on a real adapter: all 256 combinations of XMAD's options, and Mesa's two sequences against a * b + c; the functions against the C library (sine and cosine to 0.001 up to 1000, the exponent to 5e-5, the others to 1e-6), and their special values. What the hardware gives for these has not been measured.
+
+*As landed (v3.87), what real programs needed.*
+
+- **Nine compiled programs of a released homebrew** (Moonlight-Switch), and the copy of NanoVG's in another, showed two things that Voland's own tests had not. Seven of the nine translate now.
+- **A jump to a word of hints** goes to the first instruction behind it. Mesa's compiler names a group of instructions that way; v3.84 refused it.
+- **FMUL's scale,** 1/8 to 8, is a second multiplication by that power of two. Only a product that is out of range before it is scaled can differ from the hardware's.
+- **Still refused** of the nine: two that ask for a texture's size (TXQ) and fetch single texels (TLDS).
+- **Not seen in any of them:** sine, exponent, logarithm and XMAD. They are still tried only with Voland's own programs.
 
 ### ASTC texture transcoding
 
@@ -3011,7 +3019,7 @@ Build-verified: both the `native-noop` and `web` presets configure, compile, and
 ### Phase 4 — First Boot
 
 - [x] **GPU command ring** (§13): versioned records, CPU-side decode, GPU-side drain. *v3.69 to v3.72. Draws are recorded since v3.74.*
-- [x] Minimal shader path (stall-on-compile, no cache yet). *v3.73 to v3.75: translator, draw records, renderer (§13, as landed). Some blending is still skipped. Depth: v3.77. Blending: v3.78. Textures: v3.79 and v3.80. Predicates and discard: v3.83. Branches and loops: v3.84. Bit logic and conversions: v3.85. Functions and XMAD: v3.86.*
+- [x] Minimal shader path (stall-on-compile, no cache yet). *v3.73 to v3.75: translator, draw records, renderer (§13, as landed). Some blending is still skipped. Depth: v3.77. Blending: v3.78. Textures: v3.79 and v3.80. Predicates and discard: v3.83. Branches and loops: v3.84. Bit logic and conversions: v3.85. Functions and XMAD: v3.86. Jumps to hints and scaled products: v3.87.*
 - [ ] Black output from the NVDEC/VIC stub: read the command buffers far enough to find the output surface (§13; zeroed NV12 shows as green)
 - [x] **vi: + buffer queue (nvnflinger)** — the present contract; without it Phase 4 has no screen. *v3.64: §12 item 7 and §13, as landed. Frames are copied by the CPU; composition of several layers is not done.*
 - [x] fsp-srv (RomFS on decrypted input), hid: **shared-memory writer (N independent npads + style bits — enables same-console multiplayer, §20)**, applet, time (virtual-time-backed). *v3.65: applet and time have landed, with the `set:sys` and `apm` commands and the shared memory SVCs libnx needs (§12 items 8 and 11, as landed). v3.66: fsp-srv and hid complete the box (§12 item 5 and "hid: is a shared-memory service"). Motion, an SD card and saves are not in it.*
@@ -3147,9 +3155,13 @@ The format of this register is "what could go wrong," not "what will go wrong." 
 
 ---
 
-*Document version: 3.86.0*
+*Document version: 3.87.0*
 *Last updated: January 2027*
 *Maintained by: proxy-alt and Null6598*
+
+### Changelog v3.86 → v3.87 (summary)
+
+- **§13: shaders from a real compiler work.** A jump to a word of scheduling hints, which v3.84 refused, goes to the instruction behind it, and FMUL can scale its product.
 
 ### Changelog v3.85 → v3.86 (summary)
 

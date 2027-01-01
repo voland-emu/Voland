@@ -343,6 +343,15 @@ static const Case CASES[] = {
      {0.5f, 1.6f, 1.0f, 0.0f}},
     {"multiply", {SA_FMUL(0, 10, 11), SA_FMUL_C(1, 10, C(2)) | SA_AT(1, 48), SA_FMUL_I(2, 11, TWO), SA_FMUL32I(3, 12, 0x3E99999A)},
      {-3.75f, -6.0f, -5.0f, 1.2f}},
+    {"multiply and scale", {SA_FMUL(0, 10, 11) | SA_FMUL_SCALE(6), SA_FMUL_C(1, 10, C(2)) | SA_FMUL_SCALE(2),
+                            SA_FMUL_I(2, 11, TWO) | SA_FMUL_SCALE(4), SA_FMUL(3, 10, 12) | SA_FMUL_SCALE(3) | SA_SATURATE},
+     {-7.5f, 1.5f, -40.0f, 0.75f}}, /* saturated first it would be 0.125 */
+    /* r13 is 3, so p0 is false. */
+    {"multiply and scale, guarded", {SA_ISETP_I(0, 7, 13, SA_LT, 3), SA_MOV(0, 10), SA_MOV(1, 10),
+                                     SA_IF(0, SA_FMUL(0, 10, 11) | SA_FMUL_SCALE(5)),
+                                     SA_IF(SA_NOT(0), SA_FMUL(1, 1, 1) | SA_FMUL_SCALE(5)),
+                                     SA_FMUL(2, 10, 11) | SA_FMUL_SCALE(1), SA_MOV(3, SA_RZ)},
+     {1.5f, 9.0f, -1.875f, 0.0f}},
     {"fused", {SA_FFMA(0, 10, 11, 12), SA_FFMA_RC(1, 10, 11, C(2)) | SA_AT(1, 49), SA_FFMA_CR(2, 10, C(1), 12) | SA_AT(1, 48),
                SA_FFMA_I(3, 10, TWO, 11)},
      {0.25f, -7.75f, 7.75f, 0.5f}},

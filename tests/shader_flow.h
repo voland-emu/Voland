@@ -147,14 +147,16 @@ static inline void flow_assemble(const Flow_Program *program, Assembled *out) {
   for (uint32_t i = 0; i < program->count; i++) {
     const Flow_Instruction *at = &program->code[i];
     uint64_t word = 0;
+    /* Either way to name an instruction that starts a group. */
+    const uint64_t to = i % 2 == 0 ? sa_to(out, first + at->to) : sa_to_hints(out, first + at->to);
     switch ((Flow_Op)at->op) {
       case FLOW_ADD: word = SA_IADD_I(at->d, at->a, at->value); break;
       case FLOW_SET: word = SA_ISETP_I(at->d, 7, at->a, SA_LT, at->value) | SA_ISETP_SIGNED; break;
-      case FLOW_BRA: word = SA_BRA | sa_to(out, first + at->to); break;
+      case FLOW_BRA: word = SA_BRA | to; break;
       case FLOW_EXIT: word = SA_EXIT; break;
-      case FLOW_SSY: word = SA_SSY | sa_to(out, first + at->to); break;
-      case FLOW_PBK: word = SA_PBK | sa_to(out, first + at->to); break;
-      case FLOW_PCNT: word = SA_PCNT | sa_to(out, first + at->to); break;
+      case FLOW_SSY: word = SA_SSY | to; break;
+      case FLOW_PBK: word = SA_PBK | to; break;
+      case FLOW_PCNT: word = SA_PCNT | to; break;
       case FLOW_SYNC_: word = SA_SYNC; break;
       case FLOW_BRK: word = SA_BRK; break;
       case FLOW_CONT: word = SA_CONT; break;
