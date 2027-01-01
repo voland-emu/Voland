@@ -152,6 +152,59 @@ static const Vector VECTORS[] = {
     {"sel c !p", V, SA_SEL_C(1, 2, SA_C(3, 4), SA_NOT(0)), SELECTS(1, NOT(0), REG(2), CBUF(3, 4))},
     {"sel i", V, SA_SEL_I(1, 2, -1, 6), SELECTS(1, P(6), REG(2), IMM(0xFFFFFFFF))},
     {"kil", F, SA_KIL, OPERATION(DISCARD, 255, .offset = 0)},
+#define HALF(r, h) {.kind = SHADER_OPERAND_REGISTER, .value = (r), .half = SHADER_HALF_##h}
+    {"cos", V, SA_MUFU(1, SA_COSINE, 2),
+     OPERATION(FLOAT_COSINE, 1, .sources = {REG(2)})},
+    {"cos -|a| sat", V, SA_MUFU(1, SA_COSINE, 2) | SA_NEGATE_A | SA_ABSOLUTE_A | SA_SATURATE,
+     OPERATION(FLOAT_COSINE, 1, .saturate = true, .sources = {{.kind = SHADER_OPERAND_REGISTER, .value = 2, .absolute = true, .negate = true}})},
+    {"sin", V, SA_MUFU(1, SA_SINE, 2),
+     OPERATION(FLOAT_SINE, 1, .sources = {REG(2)})},
+    {"sin -|a| sat", V, SA_MUFU(1, SA_SINE, 2) | SA_NEGATE_A | SA_ABSOLUTE_A | SA_SATURATE,
+     OPERATION(FLOAT_SINE, 1, .saturate = true, .sources = {{.kind = SHADER_OPERAND_REGISTER, .value = 2, .absolute = true, .negate = true}})},
+    {"ex2", V, SA_MUFU(1, SA_EXPONENT, 2),
+     OPERATION(FLOAT_EXPONENT, 1, .sources = {REG(2)})},
+    {"ex2 -|a| sat", V, SA_MUFU(1, SA_EXPONENT, 2) | SA_NEGATE_A | SA_ABSOLUTE_A | SA_SATURATE,
+     OPERATION(FLOAT_EXPONENT, 1, .saturate = true, .sources = {{.kind = SHADER_OPERAND_REGISTER, .value = 2, .absolute = true, .negate = true}})},
+    {"lg2", V, SA_MUFU(1, SA_LOGARITHM, 2),
+     OPERATION(FLOAT_LOGARITHM, 1, .sources = {REG(2)})},
+    {"lg2 -|a| sat", V, SA_MUFU(1, SA_LOGARITHM, 2) | SA_NEGATE_A | SA_ABSOLUTE_A | SA_SATURATE,
+     OPERATION(FLOAT_LOGARITHM, 1, .saturate = true, .sources = {{.kind = SHADER_OPERAND_REGISTER, .value = 2, .absolute = true, .negate = true}})},
+    {"sqrt", V, SA_MUFU(1, SA_ROOT, 2),
+     OPERATION(FLOAT_SQUARE_ROOT, 1, .sources = {REG(2)})},
+    {"sqrt -|a| sat", V, SA_MUFU(1, SA_ROOT, 2) | SA_NEGATE_A | SA_ABSOLUTE_A | SA_SATURATE,
+     OPERATION(FLOAT_SQUARE_ROOT, 1, .saturate = true, .sources = {{.kind = SHADER_OPERAND_REGISTER, .value = 2, .absolute = true, .negate = true}})},
+    {"rro", V, SA_RRO(1, 2),
+     OPERATION(MOVE, 1, .sources = {REG(2)})},
+    {"rro ex2 -|a|", V, SA_RRO(1, 2) | SA_RRO_EXPONENT | SA_NEGATE_B | SA_ABSOLUTE_B,
+     OPERATION(MOVE, 1, .sources = {{.kind = SHADER_OPERAND_REGISTER, .value = 2, .absolute = true, .negate = true}})},
+    {"rro c", V, SA_RRO_C(1, SA_C(3, 8)),
+     OPERATION(MOVE, 1, .sources = {CBUF(3, 8)})},
+    {"rro -i", V, SA_RRO_I(1, 0x3FC00000) | SA_NEGATE_B,
+     OPERATION(MOVE, 1, .sources = {IMM(0xBFC00000)})},
+    {"xmad", V, SA_XMAD(1, 2, 3, 4),
+     OPERATION(INTEGER_HALF_MULTIPLY_ADD, 1, .sources = {HALF(2, LOW), HALF(3, LOW), REG(4)})},
+    {"xmad h1 a, s16 b, clo", V, SA_XMAD(1, 2, 3, 4) | SA_XMAD_A_HIGH | SA_XMAD_B_SIGNED | SA_XMAD_C(1),
+     OPERATION(INTEGER_HALF_MULTIPLY_ADD, 1, .sources = {HALF(2, HIGH), HALF(3, LOW_SIGNED), HALF(4, LOW)})},
+    {"xmad s16 a, h1 b, chi, psl", V, SA_XMAD(1, 2, 3, 4) | SA_XMAD_A_SIGNED | SA_XMAD_B_HIGH | SA_XMAD_C(2) | SA_XMAD_SHIFT,
+     OPERATION(INTEGER_HALF_MULTIPLY_ADD, 1, .shift = 16, .sources = {HALF(2, LOW_SIGNED), HALF(3, HIGH), HALF(4, HIGH)})},
+    {"xmad s16 h1 both, cbcc", V, SA_XMAD(1, 2, 3, 4) | SA_XMAD_A_HIGH | SA_XMAD_B_HIGH | SA_XMAD_A_SIGNED | SA_XMAD_B_SIGNED | SA_XMAD_C(4),
+     OPERATION(INTEGER_HALF_MULTIPLY_ADD, 1, .merge = SHADER_MERGE_ADD, .sources = {HALF(2, HIGH_SIGNED), HALF(3, HIGH_SIGNED), REG(4)})},
+    {"xmad mrg", V, SA_XMAD(1, 2, 3, 4) | SA_XMAD_MERGE,
+     OPERATION(INTEGER_HALF_MULTIPLY_ADD, 1, .merge = SHADER_MERGE_INSERT, .sources = {HALF(2, LOW), HALF(3, LOW), REG(4)})},
+    {"xmad mrg cbcc", V, SA_XMAD(1, 2, 3, 4) | SA_XMAD_MERGE | SA_XMAD_C(4),
+     OPERATION(INTEGER_HALF_MULTIPLY_ADD, 1, .merge = SHADER_MERGE_INSERT, .sources = {HALF(2, LOW), HALF(3, LOW), REG(4)})},
+    {"xmad i", V, SA_XMAD_I(1, 2, 0xFEDC, 4),
+     OPERATION(INTEGER_HALF_MULTIPLY_ADD, 1, .sources = {HALF(2, LOW), {.kind = SHADER_OPERAND_IMMEDIATE, .value = 0xFEDC, .half = SHADER_HALF_LOW}, REG(4)})},
+    {"xmad s16 i psl mrg chi", V, SA_XMAD_I(1, 2, 0xFEDC, 4) | SA_XMAD_A_HIGH | SA_XMAD_B_SIGNED | SA_XMAD_SHIFT | SA_XMAD_MERGE | SA_XMAD_C(2),
+     OPERATION(INTEGER_HALF_MULTIPLY_ADD, 1, .shift = 16, .merge = SHADER_MERGE_INSERT, .sources = {HALF(2, HIGH), {.kind = SHADER_OPERAND_IMMEDIATE, .value = 0xFEDC, .half = SHADER_HALF_LOW_SIGNED}, HALF(4, HIGH)})},
+    {"xmad cr", V, SA_XMAD_CR(1, 2, SA_C(3, 8), 4),
+     OPERATION(INTEGER_HALF_MULTIPLY_ADD, 1, .sources = {HALF(2, LOW), {.kind = SHADER_OPERAND_CONSTANT, .buffer = 3, .value = 8, .half = SHADER_HALF_LOW}, REG(4)})},
+    {"xmad cr psl mrg h1 clo", V, SA_XMAD_CR(1, 2, SA_C(3, 8), 4) | SA_XMAD_SHIFT_C | SA_XMAD_MERGE_C | SA_XMAD_A_HIGH | SA_XMAD_B_HIGH_C | SA_XMAD_C(1),
+     OPERATION(INTEGER_HALF_MULTIPLY_ADD, 1, .shift = 16, .merge = SHADER_MERGE_INSERT, .sources = {HALF(2, HIGH), {.kind = SHADER_OPERAND_CONSTANT, .buffer = 3, .value = 8, .half = SHADER_HALF_HIGH}, HALF(4, LOW)})},
+    {"xmad rc", V, SA_XMAD_RC(1, 2, 3, SA_C(3, 8)),
+     OPERATION(INTEGER_HALF_MULTIPLY_ADD, 1, .sources = {HALF(2, LOW), HALF(3, LOW), CBUF(3, 8)})},
+    {"xmad rc h1 s16 chi", V, SA_XMAD_RC(1, 2, 3, SA_C(3, 8)) | SA_XMAD_A_SIGNED | SA_XMAD_B_SIGNED | SA_XMAD_B_HIGH_C | SA_XMAD_C(2),
+     OPERATION(INTEGER_HALF_MULTIPLY_ADD, 1, .sources = {HALF(2, LOW_SIGNED), HALF(3, HIGH_SIGNED), {.kind = SHADER_OPERAND_CONSTANT, .buffer = 3, .value = 8, .half = SHADER_HALF_HIGH}})},
 #define PICKS(o, d, c, ...)                                                              \
   {.op = SHADER_OP_##o, .destination = (d), .count = 1, .only_if = NO_PREDICATE,         \
    .predicate_destination = 7, .predicate_destination_not = 7, .predicates = {P(7), P(7), c}, \
@@ -286,7 +339,8 @@ static Error decompile(Shader_Stage stage, const Assembled *program) {
 
 static bool same_operand(const Shader_Operand *a, const Shader_Operand *b) {
   return a->kind == b->kind && a->buffer == b->buffer && a->absolute == b->absolute &&
-         a->negate == b->negate && a->invert == b->invert && a->value == b->value;
+         a->negate == b->negate && a->invert == b->invert && a->value == b->value &&
+         a->half == b->half;
 }
 
 static bool same_predicate(const Shader_Predicate *a, const Shader_Predicate *b) {
@@ -299,7 +353,7 @@ static bool same_operation(const Shader_Operation *a, const Shader_Operation *b)
          a->shift == b->shift && a->components == b->components &&
          a->destination_high == b->destination_high && a->detail == b->detail && a->offset == b->offset &&
          same_predicate(&a->only_if, &b->only_if) && a->compare == b->compare &&
-         a->true_value == b->true_value && a->rounding == b->rounding &&
+         a->true_value == b->true_value && a->rounding == b->rounding && a->merge == b->merge &&
          a->logic_first == b->logic_first && a->logic == b->logic &&
          a->predicate_destination == b->predicate_destination &&
          a->predicate_destination_not == b->predicate_destination_not &&
@@ -469,7 +523,6 @@ static const Refused REFUSED[] = {
     {"ffma rounds down", V, SA_FFMA(1, 2, 3, 4) | SA_AT(1, 51)},
     {"ffma rounds up", V, SA_FFMA(1, 2, 3, 4) | SA_AT(2, 51)},
     {"ffma cc", V, SA_FFMA(1, 2, 3, 4) | SA_AT(1, 47)},
-    {"cos", V, SA_RCP(1, 2) ^ SA_AT(4, 20)},
     {"function 12", V, SA_RCP(1, 2) | SA_AT(8, 20)},
     {"rcp64h", V, SA_RCP(1, 2) | SA_AT(2, 20)},
     {"iadd po", V, SA_IADD(1, 2, 3) | SA_AT(3, 48)},
@@ -574,14 +627,30 @@ static const Refused REFUSED[] = {
     {"fcmp c18", V, SA_FCMP_RC(1, 2, 3, 1, SA_C(18, 0))},
     {"icmp c18", V, SA_ICMP_CR(1, 2, SA_C(18, 0), 1, 3)},
     {"lop3", V, SA_OP(0x5BE0, 0)},
-    {"xmad", V, SA_OP(0x5B00, 0)},
+    {"mufu 64-bit root", V, SA_MUFU(1, 7, 2)},
+    {"mufu 9", V, SA_MUFU(1, 9, 2)},
+    {"mufu 15", V, SA_MUFU(1, 15, 2)},
+    {"rro cc", V, SA_RRO(1, 2) | SA_AT(1, 47)},
+    {"xmad csfu", V, SA_XMAD(1, 2, 3, 4) | SA_XMAD_C(3)},
+    {"xmad mode 5", V, SA_XMAD(1, 2, 3, 4) | SA_XMAD_C(5)},
+    {"xmad mode 7", V, SA_XMAD(1, 2, 3, 4) | SA_XMAD_C(7)},
+    {"xmad x", V, SA_XMAD(1, 2, 3, 4) | SA_AT(1, 38)},
+    {"xmad cc", V, SA_XMAD(1, 2, 3, 4) | SA_AT(1, 47)},
+    {"xmad i csfu", V, SA_XMAD_I(1, 2, 3, 4) | SA_XMAD_C(3)},
+    {"xmad i x", V, SA_XMAD_I(1, 2, 3, 4) | SA_AT(1, 38)},
+    {"xmad i bit 56", V, SA_XMAD_I(1, 2, 3, 4) | SA_AT(1, 56)},
+    {"xmad cr csfu", V, SA_XMAD_CR(1, 2, SA_C(3, 8), 4) | SA_XMAD_C(3)},
+    {"xmad cr x", V, SA_XMAD_CR(1, 2, SA_C(3, 8), 4) | SA_AT(1, 54)},
+    {"xmad cr cc", V, SA_XMAD_CR(1, 2, SA_C(3, 8), 4) | SA_AT(1, 47)},
+    {"xmad c18", V, SA_XMAD_CR(1, 2, SA_C(18, 0), 4)},
+    {"xmad rc csfu", V, SA_XMAD_RC(1, 2, 3, SA_C(3, 8)) | SA_XMAD_C(3)},
+    {"xmad rc x", V, SA_XMAD_RC(1, 2, 3, SA_C(3, 8)) | SA_AT(1, 54)},
     {"bfe", V, SA_OP(0x5C00, 0)},
     {"bfi", V, SA_OP(0x5BF0, 0)},
     {"shf", V, SA_OP(0x5CF8, 0)},
     {"flo", V, SA_OP(0x5C30, 0)},
     {"popc", V, SA_OP(0x5C08, 0)},
     {"lea", V, SA_OP(0x5BD0, 0)},
-    {"rro", V, SA_OP(0x5C90, 0)},
     {"i2i", V, SA_OP(0x5CE0, 0)},
     {"sel c18", V, SA_SEL_C(1, 2, SA_C(18, 0), 1)},
     {"bra if", V, SA_BRA ^ 1},
@@ -1118,7 +1187,15 @@ static void test_predicate_text(void) {
         SA_F2F(1, 3) | SA_F2F_WHOLE | SA_AT(1, 39) | SA_SATURATE);
   LINES("  r1 = r3;\n", SA_F2F(1, 3));
   LINES("  r1 = bitcast<u32>(-bitcast<f32>(r3));\n", SA_F2F(1, 3) | SA_NEGATE_B);
+  LINES("  r1 = bitcast<u32>(saturate(sine(r2, -bitcast<f32>(r2))));\n", SA_MUFU(1, SA_SINE, 2) | SA_NEGATE_A | SA_SATURATE);
+  LINES("  r1 = bitcast<u32>(exponent(r2, bitcast<f32>(r2)));\n", SA_MUFU(1, SA_EXPONENT, 2));
+  LINES("  r1 = bitcast<u32>(abs(bitcast<f32>(r2)));\n", SA_RRO(1, 2) | SA_ABSOLUTE_B);
+  LINES("  r1 = (r2 & 0xffffu) * (r3 >> 16u) + r4;\n", SA_XMAD(1, 2, 3, 4) | SA_XMAD_B_HIGH);
+  LINES("  r1 = ((half_i32(r2) * half_i32(0xfedcu << 16u)) << 16u) + (r4 >> 16u);\n", SA_XMAD_I(1, 2, 0xFEDC, 4) | SA_XMAD_C(2) | SA_XMAD_SHIFT | SA_XMAD_A_SIGNED | SA_XMAD_B_SIGNED | SA_XMAD_A_HIGH);
+  LINES("  r1 = (((r1 & 0xffffu) * (r3 & 0xffffu) + rz) & 0xffffu) | (r3 << 16u);\n", SA_XMAD(1, 1, 3, 255) | SA_XMAD_MERGE);
   CHECK(strstr(g_text, "is_nan") == NULL);
+  LINES("  r1 = bitcast<u32>(logarithm(r2, abs(bitcast<f32>(r2))));\n", SA_MUFU(1, SA_LOGARITHM, 2) | SA_ABSOLUTE_A);
+  CHECK(strstr(g_text, "fn is_nan") != NULL && strstr(g_text, "fn root") == NULL);
   LINES("  r1 = to_i32(r3, trunc(-bitcast<f32>(r3)));\n",
         SA_F2I(1, 3) | SA_F2I_SIGNED | SA_AT(3, 39) | SA_NEGATE_B);
   CHECK(strstr(g_text, "fn is_nan") != NULL && strstr(g_text, "fn to_i32") != NULL &&
@@ -1153,7 +1230,7 @@ static void test_predicate_text(void) {
 
 /* The longest program there can be still fits WGSL_MAX_BYTES, also with as many
  * loops and blocks as possible. */
-static void test_longest(bool with_jumps, bool with_numbers) {
+static void test_longest(bool with_jumps, uint64_t word) {
   static uint8_t bytes[SHADER_MAX_BYTES];
   Assembled program;
   begin(&program, V);
@@ -1167,10 +1244,7 @@ static void test_longest(bool with_jumps, bool with_numbers) {
       sa_word(&one, SA_IF(SA_NOT(5), jumps < SHADER_MAX_LOOPS ? SA_BRA | SA_AT(back & 0xFFFFFFu, 20) : SA_EXIT));
     } else sa_word(&one, i + 1 == SHADER_MAX_OPERATIONS
                       ? SA_EXIT
-                      : with_numbers
-                          ? SA_IF(SA_NOT(5), SA_FMNMX_C(200, 200, SA_C(17, 0xFFFC), SA_NOT(6))) | SA_AT(3, 45) | SA_AT(3, 48)
-                      : SA_IF(SA_NOT(5), SA_FSETP_C(1, 2, 200, 14, SA_C(17, 0xFFFC)) ^ SA_WITH(SA_NOT(6))) |
-                            SA_AT(1, 45) | SA_AT(3, 43) | SA_AT(3, 6));
+                      : SA_IF(SA_NOT(5), word));
     if (i % 3 == 0) at += 8;
     memcpy(bytes + at, one.bytes, 8);
     at += 8;
@@ -1230,9 +1304,13 @@ int main(void) {
   test_flow_limits();
   test_usage();
   test_headers();
-  test_longest(false, false);
-  test_longest(true, false);
-  test_longest(true, true);
+  const uint64_t compares = (SA_FSETP_C(1, 2, 200, 14, SA_C(17, 0xFFFC)) ^ SA_WITH(SA_NOT(6))) |
+                            SA_AT(1, 45) | SA_AT(3, 43) | SA_AT(3, 6);
+  test_longest(false, compares);
+  test_longest(true, compares);
+  test_longest(true, SA_FMNMX_C(200, 200, SA_C(17, 0xFFFC), SA_NOT(6)) | SA_AT(3, 45) | SA_AT(3, 48));
+  test_longest(true, SA_XMAD_CR(200, 200, SA_C(17, 0xFFFC), 200) | SA_XMAD_A_HIGH | SA_XMAD_B_HIGH_C |
+                         SA_XMAD_A_SIGNED | SA_XMAD_B_SIGNED | SA_XMAD_SHIFT_C | SA_XMAD_MERGE_C | SA_XMAD_C(2));
   test_random();
   test_text();
   test_sample_text();

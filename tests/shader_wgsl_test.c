@@ -694,6 +694,124 @@ static void test_comparison_results(Gpu *gpu) {
   }
 }
 
+static uint32_t half_word(uint32_t word, bool is_high, bool is_signed) {
+  const uint32_t half = is_high ? word >> 16 : word & 0xFFFFu;
+  return is_signed && (half & 0x8000u) != 0 ? half | 0xFFFF0000u : half;
+}
+
+static void test_half_multiply_add(Gpu *gpu) {
+  static const uint32_t WORDS[4] = {0, 0xFFFFFFFF, 0x80007FFF, 0x7FFF8000};
+  static const uint32_t MODES[4] = {0, 1, 2, 4};
+  uint64_t random = 0x9E3779B97F4A7C15ull;
+  Word_Case cases[16];
+  for (uint32_t k = 0; k < 256; k++) {
+    const bool a_high = k & 1u, b_high = k >> 1 & 1u, a_signed = k >> 2 & 1u, b_signed = k >> 3 & 1u;
+    const bool shifts = k >> 4 & 1u, inserts = k >> 5 & 1u;
+    const uint32_t mode = MODES[k >> 6];
+    for (uint32_t i = 0; i < 16; i++) {
+      const uint32_t a = i < 8 ? WORDS[i % 4] : (uint32_t)sa_random(&random);
+      const uint32_t b = i < 4 ? WORDS[i] : (uint32_t)sa_random(&random), c = (uint32_t)sa_random(&random);
+      uint32_t d = half_word(a, a_high, a_signed) * half_word(b, b_high, b_signed);
+      if (shifts) d <<= 16;
+      d += mode == 1 ? c & 0xFFFFu : mode == 2 ? c >> 16 : c;
+      if (inserts) d = (d & 0xFFFFu) | b << 16;
+      else if (mode == 4) d += b << 16;
+      cases[i] = (Word_Case){.a = a, .b = b, .c = c, .expected = d};
+    }
+    const uint64_t code = SA_XMAD(13, 10, 11, 12) | SA_XMAD_C(mode) | (a_high ? SA_XMAD_A_HIGH : 0) |
+                          (b_high ? SA_XMAD_B_HIGH : 0) | (a_signed ? SA_XMAD_A_SIGNED : 0) |
+                          (b_signed ? SA_XMAD_B_SIGNED : 0) | (shifts ? SA_XMAD_SHIFT : 0) |
+                          (inserts ? SA_XMAD_MERGE : 0);
+    check_words(gpu, "xmad", &code, 1, cases, 16);
+  }
+
+  /* What Mesa's compiler makes of a * b + c, and of a * 0xFEDC + c. */
+  static const uint64_t WHOLE[3] = {
+      SA_XMAD(14, 10, 11, 12), SA_XMAD(15, 10, 11, SA_RZ) | SA_XMAD_B_HIGH | SA_XMAD_MERGE,
+      SA_XMAD(13, 10, 15, 14) | SA_XMAD_A_HIGH | SA_XMAD_B_HIGH | SA_XMAD_SHIFT | SA_XMAD_C(4)};
+  static const uint64_t SMALL[2] = {SA_XMAD_I(14, 10, 0xFEDC, 12),
+                                    SA_XMAD_I(13, 10, 0xFEDC, 14) | SA_XMAD_A_HIGH | SA_XMAD_SHIFT};
+  for (uint32_t k = 0; k < 2; k++) {
+    Word_Case many[64];
+    for (uint32_t i = 0; i < 64; i++) {
+      const uint32_t a = i < 16 ? WORDS[i % 4] : (uint32_t)sa_random(&random);
+      const uint32_t b = i < 16 ? WORDS[i / 4] : (uint32_t)sa_random(&random), c = (uint32_t)sa_random(&random);
+      many[i] = (Word_Case){.a = a, .b = b, .c = c, .expected = a * (k == 0 ? b : 0xFEDCu) + c};
+    }
+    check_words(gpu, "a 32-bit product", k == 0 ? WHOLE : SMALL, k == 0 ? 3 : 2, many, 64);
+  }
+}
+
+static void test_functions(Gpu *gpu) {
+  static const uint8_t VARYINGS[SHADER_GENERIC_COUNT] = {0};
+  static const float ANGLES[16] = {0, 0.5f, -0.5f, 1.5707964f, 3.1415927f, -3.1415927f, 4, 6.2831855f,
+                                   -7.5f, 10, 31.4f, -47.1f, 100, 314.25f, -500, 1000};
+  static const float EXPONENTS[16] = {0, 1, -1, 0.5f, -0.5f, 0.001f, 3.3f, -3.3f, 10, 23.7f, -23.7f, 64.25f, -64.25f, 127, 127.9f, -125};
+  static const float POSITIVE[16] = {1, 2, 0.5f, 1.0001f, 0.9999f, 3, 10, 1e-3f, 1e3f, 1e-10f, 1e10f, 1e-30f, 1e30f, 1.2e-38f, 3.4e38f, 4};
+  static const struct {
+    const char *name;
+    uint32_t function;
+    const float *values;
+    double absolute, relative; /* how wrong it may be: a little over what WGSL allows */
+  } FUNCTIONS[5] = {{"cos", SA_COSINE, ANGLES, 1e-3, 0}, {"sin", SA_SINE, ANGLES, 1e-3, 0},
+                    {"ex2", SA_EXPONENT, EXPONENTS, 0, 5e-5}, {"lg2", SA_LOGARITHM, POSITIVE, 1e-6, 1e-6},
+                    {"sqrt", SA_ROOT, POSITIVE, 0, 1e-6}};
+  Assembled vertex, fragment;
+  sa_table_vertex_program(&vertex);
+  for (uint32_t k = 0; k < 20; k++) {
+    const uint32_t which = k / 4, function = FUNCTIONS[which].function;
+    const float *values = FUNCTIONS[which].values + 4 * (k % 4);
+    uint32_t constants[CONSTANT_BYTES / sizeof(uint32_t)] = {0};
+    float pixel[4];
+    memcpy(constants, values, 4 * sizeof *values);
+    sa_begin_fragment(&fragment);
+    for (uint32_t i = 0; i < 4; i++) {
+      if (function <= SA_EXPONENT) {
+        sa_op(&fragment, SA_RRO_C(i, C(i)) | (function == SA_EXPONENT ? SA_RRO_EXPONENT : 0));
+      } else {
+        sa_op(&fragment, SA_MOV_C(i, C(i)));
+      }
+      sa_op(&fragment, SA_MUFU(i, function, i));
+    }
+    sa_op(&fragment, SA_EXIT);
+    draw_pixel(gpu, &vertex, &fragment, VARYINGS, VERTEX_CONSTANTS, constants, pixel);
+    for (uint32_t i = 0; i < 4; i++) {
+      const double x = (double)values[i];
+      const double expected = function == SA_COSINE ? cos(x) : function == SA_SINE ? sin(x) : function == SA_EXPONENT ? exp2(x)
+                              : function == SA_LOGARITHM ? log2(x) : sqrt(x);
+      const double error = fabs((double)pixel[i] - expected);
+      if (!(error <= FUNCTIONS[which].absolute + FUNCTIONS[which].relative * fabs(expected))) {
+        fprintf(stderr, "%s of %.9g is %.9g, not %.9g\n", FUNCTIONS[which].name, x, (double)pixel[i], expected);
+        CHECK(false);
+      }
+    }
+  }
+
+  /* Where there is only one answer. Any NaN counts as this one. */
+  enum { NAN_BITS = 0x7FC00000, INFINITE = 0x7F800000, MINUS_ONE = (int)0xBF800000u, MINUS_INFINITE = (int)0xFF800000u };
+  static const struct {
+    const char *name;
+    uint32_t function;
+    Word_Case cases[6];
+  } SPECIAL[6] = {
+      {"sqrt", SA_ROOT, {{.a = 0}, {.a = INFINITE, .expected = INFINITE}, {.a = (uint32_t)MINUS_ONE, .expected = NAN_BITS},
+                         {.a = (uint32_t)MINUS_INFINITE, .expected = NAN_BITS}, {.a = NAN_BITS, .expected = NAN_BITS}, {.a = 0xFFC00001, .expected = NAN_BITS}}},
+      {"rsq", SA_INVERSE_ROOT, {{.a = 0, .expected = INFINITE}, {.a = INFINITE}, {.a = (uint32_t)MINUS_ONE, .expected = NAN_BITS},
+                         {.a = (uint32_t)MINUS_INFINITE, .expected = NAN_BITS}, {.a = NAN_BITS, .expected = NAN_BITS}, {.a = 0xFFC00001, .expected = NAN_BITS}}},
+      {"lg2", SA_LOGARITHM, {{.a = 0, .expected = (uint32_t)MINUS_INFINITE}, {.a = INFINITE, .expected = INFINITE}, {.a = (uint32_t)MINUS_ONE, .expected = NAN_BITS},
+                         {.a = (uint32_t)MINUS_INFINITE, .expected = NAN_BITS}, {.a = NAN_BITS, .expected = NAN_BITS}, {.a = 0xFFC00001, .expected = NAN_BITS}}},
+      {"ex2", SA_EXPONENT, {{.a = 0, .expected = 0x3F800000}, {.a = INFINITE, .expected = INFINITE}, {.a = (uint32_t)MINUS_INFINITE},
+                         {.a = 0x43480000, .expected = INFINITE}, {.a = 0xC3480000}, {.a = NAN_BITS, .expected = NAN_BITS}}},
+      {"sin", SA_SINE, {{.a = 0}, {.a = NAN_BITS, .expected = NAN_BITS}, {.a = 0xFFC00001, .expected = NAN_BITS}}},
+      {"cos", SA_COSINE, {{.a = 0, .expected = 0x3F800000}, {.a = NAN_BITS, .expected = NAN_BITS}, {.a = 0xFFC00001, .expected = NAN_BITS}}},
+  };
+  for (uint32_t k = 0; k < 6; k++) {
+    const uint64_t code[4] = {SA_RRO(13, 10), SA_MUFU(13, SPECIAL[k].function, 13), SA_MOV32I(14, NAN_BITS),
+                              SA_FCMP(13, 14, 13, 8, 13)};
+    check_words(gpu, SPECIAL[k].name, code, 4, SPECIAL[k].cases, k < 4 ? 6 : 3);
+  }
+}
+
 static bool combine(uint32_t logic, bool a, bool b) {
   return logic == 0 ? a && b : logic == 1 ? a || b : a != b;
 }
@@ -987,6 +1105,8 @@ int main(void) {
   test_min_max(&gpu);
   test_bit_logic(&gpu);
   test_comparison_results(&gpu);
+  test_half_multiply_add(&gpu);
+  test_functions(&gpu);
   test_discard(&gpu);
   test_sampling(&gpu);
   test_conditional_sample(&gpu);

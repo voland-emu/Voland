@@ -455,6 +455,47 @@ static void put_bit_logic(Writer *writer, const Shader_Operation *operation) {
   put(writer, "  r%u = %s %c %s;\n", operation->destination, a.text, sign, b.text);
 }
 
+static Operand_Text half_text(const Writer *writer, const Shader_Operand *operand) {
+  static const struct {
+    const char *before, *after;
+  } k_halves[] = {
+      [SHADER_HALF_BOTH] = {"", ""},
+      [SHADER_HALF_LOW] = {"(", " & 0xffffu)"},
+      [SHADER_HALF_HIGH] = {"(", " >> 16u)"},
+      [SHADER_HALF_LOW_SIGNED] = {"half_i32(", " << 16u)"},
+      [SHADER_HALF_HIGH_SIGNED] = {"half_i32(", ")"},
+  };
+  const Operand_Text bits = bits_text(writer, operand);
+  Operand_Text result;
+  snprintf(result.text, sizeof(result.text), "%s%.40s%s", k_halves[operand->half].before, bits.text,
+           k_halves[operand->half].after);
+  return result;
+}
+
+static void put_half_multiply_add(Writer *writer, const Shader_Operation *operation) {
+  const Operand_Text a = half_text(writer, &operation->sources[0]);
+  const Operand_Text b = half_text(writer, &operation->sources[1]);
+  const Operand_Text c = half_text(writer, &operation->sources[2]);
+  const Operand_Text b_bits = bits_text(writer, &operation->sources[1]);
+  const bool shifts = operation->shift != 0, inserts = operation->merge == SHADER_MERGE_INSERT;
+  put(writer, "  r%u = %s%s%s * %s", operation->destination, inserts ? "((" : "",
+      shifts ? "((" : "", a.text, b.text);
+  if (shifts) put(writer, ") << %uu)", operation->shift);
+  put(writer, " + %s", c.text);
+  if (inserts) put(writer, ") & 0xffffu) | (%s << 16u)", b_bits.text);
+  if (operation->merge == SHADER_MERGE_ADD) put(writer, " + (%s << 16u)", b_bits.text);
+  put(writer, ";\n");
+}
+
+/* Functions of one float that check what it is. */
+static void put_function(Writer *writer, const Shader_Operation *operation,
+                                 const char *name) {
+  const Operand_Text bits = bits_text(writer, &operation->sources[0]);
+  char format[sizeof(bits.text) + 24];
+  snprintf(format, sizeof(format), "%s(%s, A)", name, bits.text);
+  put_float_operation(writer, operation, format);
+}
+
 /* What is needed of these is written in front of the program. Arguments
  * called `bits` are a float's before its modifiers: compilers may assume that
  * a calculated one is not NaN. */
@@ -483,6 +524,32 @@ static const struct {
      "  if (value >= 2147483648.0) { return 0x7fffffffu; }\n"
      "  if (value <= -2147483648.0) { return 0x80000000u; }\n"
      "  return bitcast<u32>(i32(value));\n}\n"},
+    {SHADER_OP_FLOAT_SQUARE_ROOT,
+     "fn root(bits: u32, value: f32) -> f32 {\n"
+     "  if (is_nan(bits) || value < 0.0) { return not_a_number(bits); }\n"
+     "  return sqrt(value);\n}\n"},
+    {SHADER_OP_FLOAT_INVERSE_ROOT,
+     "fn inverse_root(bits: u32, value: f32) -> f32 {\n"
+     "  if (is_nan(bits) || value < 0.0) { return not_a_number(bits); }\n"
+     "  return inverseSqrt(value);\n}\n"},
+    {SHADER_OP_FLOAT_LOGARITHM,
+     "fn logarithm(bits: u32, value: f32) -> f32 {\n"
+     "  if (is_nan(bits) || value < 0.0) { return not_a_number(bits); }\n"
+     "  return log2(value);\n}\n"},
+    {SHADER_OP_FLOAT_SINE,
+     "fn sine(bits: u32, value: f32) -> f32 {\n"
+     "  if (is_nan(bits)) { return not_a_number(bits); }\n"
+     "  return sin(value);\n}\n"},
+    {SHADER_OP_FLOAT_COSINE,
+     "fn cosine(bits: u32, value: f32) -> f32 {\n"
+     "  if (is_nan(bits)) { return not_a_number(bits); }\n"
+     "  return cos(value);\n}\n"},
+    {SHADER_OP_FLOAT_EXPONENT,
+     "fn exponent(bits: u32, value: f32) -> f32 {\n"
+     "  if (is_nan(bits)) { return not_a_number(bits); }\n"
+     "  return exp2(value);\n}\n"},
+    {SHADER_OP_INTEGER_HALF_MULTIPLY_ADD, /* the high half, with its sign */
+     "fn half_i32(bits: u32) -> u32 { return bitcast<u32>(bitcast<i32>(bits) >> 16u); }\n"},
 };
 
 static const char *const ROUNDING_TEXT[] = {
@@ -538,8 +605,14 @@ static void put_effect(Writer *writer, const Shader_Operation *operation) {
     case SHADER_OP_FLOAT_FUSED: put_float_operation(writer, operation, "fma(A, B, C)"); break;
     case SHADER_OP_FLOAT_RECIPROCAL: put_float_operation(writer, operation, "1.0 / A"); break;
     case SHADER_OP_FLOAT_INVERSE_ROOT:
-      put_float_operation(writer, operation, "inverseSqrt(A)");
+      put_function(writer, operation, "inverse_root");
       break;
+    case SHADER_OP_FLOAT_SQUARE_ROOT: put_function(writer, operation, "root"); break;
+    case SHADER_OP_FLOAT_LOGARITHM: put_function(writer, operation, "logarithm"); break;
+    case SHADER_OP_FLOAT_SINE: put_function(writer, operation, "sine"); break;
+    case SHADER_OP_FLOAT_COSINE: put_function(writer, operation, "cosine"); break;
+    case SHADER_OP_FLOAT_EXPONENT: put_function(writer, operation, "exponent"); break;
+    case SHADER_OP_INTEGER_HALF_MULTIPLY_ADD: put_half_multiply_add(writer, operation); break;
     case SHADER_OP_INTEGER_ADD:
       put(writer, "  r%u = %s + %s;\n", operation->destination, a.text, b.text);
       break;
@@ -625,12 +698,27 @@ static bool uses(const Shader_Program *program, Shader_Op op) {
   return false;
 }
 
+static bool uses_any(const Shader_Program *program, const Shader_Op *ops, size_t count) {
+  for (size_t i = 0; i < count; i++) {
+    if (uses(program, ops[i])) return true;
+  }
+  return false;
+}
+
 static void put_functions(Writer *writer) {
+  static const Shader_Op k_checked[] = {
+      SHADER_OP_FLOAT_SQUARE_ROOT, SHADER_OP_FLOAT_INVERSE_ROOT, SHADER_OP_FLOAT_LOGARITHM,
+      SHADER_OP_FLOAT_SINE,        SHADER_OP_FLOAT_COSINE,       SHADER_OP_FLOAT_EXPONENT};
+  static const Shader_Op k_others[] = {
+      SHADER_OP_FLOAT_COMPARE, SHADER_OP_FLOAT_CHOOSE, SHADER_OP_FLOAT_MIN_MAX,
+      SHADER_OP_FLOAT_TO_INTEGER, SHADER_OP_FLOAT_TO_INTEGER_SIGNED};
   const Shader_Program *program = writer->program;
-  if (uses(program, SHADER_OP_FLOAT_COMPARE) || uses(program, SHADER_OP_FLOAT_CHOOSE) ||
-      uses(program, SHADER_OP_FLOAT_MIN_MAX) || uses(program, SHADER_OP_FLOAT_TO_INTEGER) ||
-      uses(program, SHADER_OP_FLOAT_TO_INTEGER_SIGNED)) {
+  const bool is_checked = uses_any(program, k_checked, sizeof(k_checked) / sizeof(k_checked[0]));
+  if (is_checked || uses_any(program, k_others, sizeof(k_others) / sizeof(k_others[0]))) {
     put(writer, "fn is_nan(bits: u32) -> bool { return (bits & 0x7fffffffu) > 0x7f800000u; }\n");
+  }
+  if (is_checked) { /* a constant NaN is an error */
+    put(writer, "fn not_a_number(bits: u32) -> f32 { return bitcast<f32>(bits | 0x7fc00000u); }\n");
   }
   for (size_t i = 0; i < sizeof(FUNCTIONS) / sizeof(FUNCTIONS[0]); i++) {
     if (uses(program, FUNCTIONS[i].op)) put(writer, "%s", FUNCTIONS[i].text);
