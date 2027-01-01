@@ -54,6 +54,7 @@
 #define TEXTURE_BITS 13u
 
 #define FLOAT_SIGN 0x80000000u
+#define FLOAT_ONE 0x3F800000u
 #define BIT(n) (1ull << (n))
 
 #define ATTRIBUTE_GENERIC_END (SHADER_ATTRIBUTE_GENERIC + SHADER_GENERIC_COUNT * 16u)
@@ -65,7 +66,7 @@ typedef enum Form {
   FORM_SHORT,        /* 20 bits, signed */
   FORM_SHORT_FLOAT,  /* the top 20 bits of a float */
   FORM_LONG,         /* 32 bits */
-  FORM_CONSTANT_ADD, /* fused only: the constant is what is added */
+  FORM_CONSTANT_ADD, /* of three sources, the constant is the last */
 } Form;
 
 typedef struct Decoder {
@@ -193,6 +194,14 @@ static void modify_integer(Shader_Operand *operand, bool negate) {
   operand->negate = negate;
 }
 
+static void invert_bits(Shader_Operand *operand, bool invert) {
+  if (operand->kind == SHADER_OPERAND_IMMEDIATE) {
+    if (invert) operand->value = ~operand->value;
+    return;
+  }
+  operand->invert = invert;
+}
+
 /* The instructions. Each returns false for what is not supported; bits that
  * rule an instruction out by themselves are in the table below. */
 
@@ -312,6 +321,99 @@ static bool decode_shift_left(Decoder *decoder) { return shift_by(decoder, SHADE
 static bool decode_shift_right(Decoder *decoder) {
   return shift_by(decoder,
                   has(decoder, 48) ? SHADER_OP_SHIFT_RIGHT_SIGNED : SHADER_OP_SHIFT_RIGHT);
+}
+
+static bool decode_float_min_max(Decoder *decoder) {
+  Shader_Operand a = register_operand(decoder, SOURCE_A_BIT), b;
+  if (!flexible_operand(decoder, &b)) return false;
+  modify_float(&a, has(decoder, 46), has(decoder, 48));
+  modify_float(&b, has(decoder, 49), has(decoder, 45));
+  Shader_Operation *operation = append(decoder, SHADER_OP_FLOAT_MIN_MAX);
+  operation->predicates[2] = predicate_at(decoder, PREDICATE_SOURCE_BIT);
+  operation->sources[0] = a;
+  operation->sources[1] = b;
+  return true;
+}
+
+static bool decode_integer_min_max(Decoder *decoder) {
+  Shader_Operand b;
+  if (!flexible_operand(decoder, &b)) return false;
+  Shader_Operation *operation =
+      append(decoder, has(decoder, 48) ? SHADER_OP_INTEGER_MIN_MAX_SIGNED : SHADER_OP_INTEGER_MIN_MAX);
+  operation->predicates[2] = predicate_at(decoder, PREDICATE_SOURCE_BIT);
+  operation->sources[0] = register_operand(decoder, SOURCE_A_BIT);
+  operation->sources[1] = b;
+  return true;
+}
+
+static bool decode_bit_logic(Decoder *decoder) {
+  enum { PASS_B = SHADER_LOGIC_COUNT };
+  /* What the result's predicate says: nothing, anything, zero, not zero. */
+  static const uint8_t k_tests[4] = {
+      0, SHADER_COMPARE_LESS | SHADER_COMPARE_EQUAL | SHADER_COMPARE_GREATER, SHADER_COMPARE_EQUAL,
+      SHADER_COMPARE_GREATER};
+  const bool is_long = decoder->form == FORM_LONG;
+  const uint32_t logic = field(decoder->word, is_long ? 53 : 41, 2);
+  Shader_Operand a = register_operand(decoder, SOURCE_A_BIT), b;
+  if (!flexible_operand(decoder, &b)) return false;
+  invert_bits(&a, has(decoder, is_long ? 55 : 39));
+  invert_bits(&b, has(decoder, is_long ? 56 : 40));
+  if (logic == PASS_B) { /* zero or b */
+    a = (Shader_Operand){.kind = SHADER_OPERAND_REGISTER, .value = SHADER_REGISTER_ZERO};
+  }
+  Shader_Operation *operation = append(decoder, SHADER_OP_BIT_LOGIC);
+  operation->logic = (uint8_t)(logic == PASS_B ? SHADER_LOGIC_OR : logic);
+  if (!is_long) {
+    operation->predicate_destination = (uint8_t)field(decoder->word, 48, 3);
+    operation->compare = k_tests[field(decoder->word, 44, 2)];
+  }
+  operation->sources[0] = a;
+  operation->sources[1] = b;
+  return true;
+}
+
+/* Conversions: log2 of the result's and the source's bytes, 32 bits both. */
+static bool converts_words(const Decoder *decoder) {
+  enum { SIZE_32 = 2 };
+  return field(decoder->word, 8, 2) == SIZE_32 && field(decoder->word, 10, 2) == SIZE_32;
+}
+
+static bool decode_float_to_integer(Decoder *decoder) {
+  Shader_Operand a;
+  if (!converts_words(decoder) || !flexible_operand(decoder, &a)) return false;
+  modify_float(&a, has(decoder, 49), has(decoder, 45));
+  Shader_Operation *operation = append(
+      decoder, has(decoder, 12) ? SHADER_OP_FLOAT_TO_INTEGER_SIGNED : SHADER_OP_FLOAT_TO_INTEGER);
+  operation->rounding = (uint8_t)field(decoder->word, 39, 2);
+  operation->sources[0] = a;
+  return true;
+}
+
+static bool decode_integer_to_float(Decoder *decoder) {
+  Shader_Operand a;
+  if (!converts_words(decoder) || !flexible_operand(decoder, &a)) return false;
+  modify_integer(&a, has(decoder, 45));
+  append(decoder, has(decoder, 13) ? SHADER_OP_INTEGER_TO_FLOAT_SIGNED : SHADER_OP_INTEGER_TO_FLOAT)
+      ->sources[0] = a;
+  return true;
+}
+
+/* A float to a float: rounded to a whole number, or only its modifiers. */
+static bool decode_float_to_float(Decoder *decoder) {
+  const uint32_t rounding = field(decoder->word, 39, 2);
+  const bool is_whole = has(decoder, 42);
+  Shader_Operand a;
+  if (!converts_words(decoder) || !flexible_operand(decoder, &a)) return false;
+  if (!is_whole && rounding != SHADER_ROUNDING_NEAREST && rounding != SHADER_ROUNDING_TO_ZERO) {
+    return false;
+  }
+  modify_float(&a, has(decoder, 49), has(decoder, 45));
+  Shader_Operation *operation =
+      append(decoder, is_whole ? SHADER_OP_FLOAT_ROUND : SHADER_OP_MOVE);
+  if (is_whole) operation->rounding = (uint8_t)rounding;
+  operation->saturate = has(decoder, 50);
+  operation->sources[0] = a;
+  return true;
 }
 
 /* Whether registers from `first` on exist. Register 255 stands for itself
@@ -579,6 +681,74 @@ static bool predicate_results(Decoder *decoder, Shader_Op op, Shader_Operation *
   return true;
 }
 
+/* The same for those that set a register, to 1.0 or to all ones. */
+static bool register_result(Decoder *decoder, Shader_Op op, bool is_float, Shader_Operation **out) {
+  const uint32_t logic = field(decoder->word, 45, 2);
+  if (logic >= SHADER_LOGIC_COUNT) return false;
+  Shader_Operation *operation = append(decoder, op);
+  operation->logic = (uint8_t)logic;
+  operation->predicates[2] = predicate_at(decoder, PREDICATE_SOURCE_BIT);
+  operation->true_value = is_float ? FLOAT_ONE : UINT32_MAX;
+  *out = operation;
+  return true;
+}
+
+static bool decode_float_set(Decoder *decoder) {
+  Shader_Operand a = register_operand(decoder, SOURCE_A_BIT), b;
+  Shader_Operation *operation;
+  if (!flexible_operand(decoder, &b)) return false;
+  modify_float(&a, has(decoder, 54), has(decoder, 43));
+  modify_float(&b, has(decoder, 44), has(decoder, 53));
+  if (!register_result(decoder, SHADER_OP_FLOAT_COMPARE, has(decoder, 52), &operation)) return false;
+  operation->compare = (uint8_t)field(decoder->word, 48, 4);
+  operation->sources[0] = a;
+  operation->sources[1] = b;
+  return true;
+}
+
+static bool decode_integer_set(Decoder *decoder) {
+  Shader_Operand b;
+  Shader_Operation *operation;
+  if (!flexible_operand(decoder, &b)) return false;
+  if (!register_result(decoder,
+                       has(decoder, 48) ? SHADER_OP_INTEGER_COMPARE_SIGNED
+                                        : SHADER_OP_INTEGER_COMPARE,
+                       has(decoder, 44), &operation)) {
+    return false;
+  }
+  operation->compare = (uint8_t)field(decoder->word, 49, 3);
+  operation->sources[0] = register_operand(decoder, SOURCE_A_BIT);
+  operation->sources[1] = b;
+  return true;
+}
+
+/* One of two, by comparing a third with 0. */
+static bool choose(Decoder *decoder, Shader_Op op, uint32_t compare) {
+  Shader_Operand b, c = register_operand(decoder, SOURCE_C_BIT);
+  if (!flexible_operand(decoder, &b)) return false;
+  if (decoder->form == FORM_CONSTANT_ADD) {
+    const Shader_Operand constant = b;
+    b = c;
+    c = constant;
+  }
+  Shader_Operation *operation = append(decoder, op);
+  operation->compare = (uint8_t)compare;
+  operation->sources[0] = register_operand(decoder, SOURCE_A_BIT);
+  operation->sources[1] = b;
+  operation->sources[2] = c;
+  return true;
+}
+
+static bool decode_float_choose(Decoder *decoder) {
+  return choose(decoder, SHADER_OP_FLOAT_CHOOSE, field(decoder->word, 48, 4));
+}
+
+static bool decode_integer_choose(Decoder *decoder) {
+  return choose(decoder,
+                has(decoder, 48) ? SHADER_OP_INTEGER_CHOOSE_SIGNED : SHADER_OP_INTEGER_CHOOSE,
+                field(decoder->word, 49, 3));
+}
+
 static bool decode_float_compare(Decoder *decoder) {
   Shader_Operand a = register_operand(decoder, SOURCE_A_BIT), b;
   Shader_Operation *operation;
@@ -658,6 +828,13 @@ typedef struct Instruction {
 #define INTEGER_COMPARE_REFUSED BIT(43) /* the upper half of 64 bits */
 #define SHIFT_LEFT_REFUSED (BIT(43) | BIT(47))
 #define SHIFT_RIGHT_REFUSED (BIT(40) | BIT(44) | BIT(47))
+#define INTEGER_MIN_MAX_REFUSED (BIT(43) | BIT(44) | BIT(47)) /* parts of 64 bits */
+#define BIT_LOGIC_REFUSED (BIT(43) | BIT(47))
+/* Half of a 64-bit or 16-bit source, or one byte of it. */
+#define FLOAT_TO_INTEGER_REFUSED (BIT(41) | BIT(47))
+#define FLOAT_TO_FLOAT_REFUSED (BIT(41) | BIT(47))
+#define INTEGER_TO_FLOAT_REFUSED (BIT(39) | BIT(40) | BIT(41) | BIT(42) | BIT(47) | BIT(49))
+#define INTEGER_SET_REFUSED (BIT(43) | BIT(47))
 #define ATTRIBUTE_REFUSED (BIT(31) | BIT(32)) /* per patch; an output read back */
 /* An array, derivatives of a whole quad, a depth to compare with, offsets. */
 #define SAMPLE_REFUSED (BIT(28) | BIT(35) | BIT(50) | BIT(54))
@@ -676,6 +853,27 @@ static const Instruction INSTRUCTIONS[] = {
     THREE_FORMS(0x0048000000000000u, SHIFT_LEFT_REFUSED, FORM_SHORT, decode_shift_left),
     THREE_FORMS(0x0028000000000000u, SHIFT_RIGHT_REFUSED, FORM_SHORT, decode_shift_right),
     THREE_FORMS(0x00A0000000000000u, 0, FORM_SHORT, decode_select),
+    THREE_FORMS(0x0060000000000000u, BIT(47), FORM_SHORT_FLOAT, decode_float_min_max),
+    THREE_FORMS(0x0020000000000000u, INTEGER_MIN_MAX_REFUSED, FORM_SHORT, decode_integer_min_max),
+    THREE_FORMS(0x0040000000000000u, BIT_LOGIC_REFUSED, FORM_SHORT, decode_bit_logic),
+    {0x0400000000000000u, 0xFC00000000000000u, BIT(52) | BIT(57), FORM_LONG, decode_bit_logic},
+    THREE_FORMS(0x00B0000000000000u, FLOAT_TO_INTEGER_REFUSED, FORM_SHORT_FLOAT, decode_float_to_integer),
+    THREE_FORMS(0x00B8000000000000u, INTEGER_TO_FLOAT_REFUSED, FORM_SHORT, decode_integer_to_float),
+    THREE_FORMS(0x00A8000000000000u, FLOAT_TO_FLOAT_REFUSED, FORM_SHORT_FLOAT, decode_float_to_float),
+    {0x5800000000000000u, 0xFF00000000000000u, BIT(47), FORM_REGISTER, decode_float_set},
+    {0x4800000000000000u, 0xFF00000000000000u, BIT(47), FORM_CONSTANT, decode_float_set},
+    {0x3000000000000000u, 0xFE00000000000000u, BIT(47), FORM_SHORT_FLOAT, decode_float_set},
+    {0x5B50000000000000u, 0xFFF0000000000000u, INTEGER_SET_REFUSED, FORM_REGISTER, decode_integer_set},
+    {0x4B50000000000000u, 0xFFF0000000000000u, INTEGER_SET_REFUSED, FORM_CONSTANT, decode_integer_set},
+    {0x3650000000000000u, 0xFEF0000000000000u, INTEGER_SET_REFUSED, FORM_SHORT, decode_integer_set},
+    {0x5BA0000000000000u, 0xFFF0000000000000u, 0, FORM_REGISTER, decode_float_choose},
+    {0x4BA0000000000000u, 0xFFF0000000000000u, 0, FORM_CONSTANT, decode_float_choose},
+    {0x53A0000000000000u, 0xFFF0000000000000u, 0, FORM_CONSTANT_ADD, decode_float_choose},
+    {0x36A0000000000000u, 0xFEF0000000000000u, 0, FORM_SHORT_FLOAT, decode_float_choose},
+    {0x5B40000000000000u, 0xFFF0000000000000u, 0, FORM_REGISTER, decode_integer_choose},
+    {0x4B40000000000000u, 0xFFF0000000000000u, 0, FORM_CONSTANT, decode_integer_choose},
+    {0x5340000000000000u, 0xFFF0000000000000u, 0, FORM_CONSTANT_ADD, decode_integer_choose},
+    {0x3640000000000000u, 0xFEF0000000000000u, 0, FORM_SHORT, decode_integer_choose},
     {0x5BB0000000000000u, 0xFFF0000000000000u, 0, FORM_REGISTER, decode_float_compare},
     {0x4BB0000000000000u, 0xFFF0000000000000u, 0, FORM_CONSTANT, decode_float_compare},
     {0x36B0000000000000u, 0xFEF0000000000000u, 0, FORM_SHORT_FLOAT, decode_float_compare},

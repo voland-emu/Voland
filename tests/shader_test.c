@@ -152,6 +152,110 @@ static const Vector VECTORS[] = {
     {"sel c !p", V, SA_SEL_C(1, 2, SA_C(3, 4), SA_NOT(0)), SELECTS(1, NOT(0), REG(2), CBUF(3, 4))},
     {"sel i", V, SA_SEL_I(1, 2, -1, 6), SELECTS(1, P(6), REG(2), IMM(0xFFFFFFFF))},
     {"kil", F, SA_KIL, OPERATION(DISCARD, 255, .offset = 0)},
+#define PICKS(o, d, c, ...)                                                              \
+  {.op = SHADER_OP_##o, .destination = (d), .count = 1, .only_if = NO_PREDICATE,         \
+   .predicate_destination = 7, .predicate_destination_not = 7, .predicates = {P(7), P(7), c}, \
+   __VA_ARGS__}
+    {"fmnmx", V, SA_FMNMX(1, 2, 3, 7),
+     PICKS(FLOAT_MIN_MAX, 1, P(7), .sources = {REG(2), REG(3)})},
+    {"fmnmx ftz !p2", V, SA_FMNMX(1, 2, 3, SA_NOT(2)) | SA_AT(1, 44),
+     PICKS(FLOAT_MIN_MAX, 1, NOT(2), .sources = {REG(2), REG(3)})},
+    {"fmnmx -a |b|", V, SA_FMNMX(1, 2, 3, 7) | SA_NEGATE_A | SA_ABSOLUTE_B,
+     PICKS(FLOAT_MIN_MAX, 1, P(7), .sources = {NEG(2), ABS(3)})},
+    {"fmnmx |a| -c", V, SA_FMNMX_C(1, 2, SA_C(3, 8), 0) | SA_ABSOLUTE_A | SA_NEGATE_B,
+     PICKS(FLOAT_MIN_MAX, 1, P(0), .sources = {ABS(2), {.kind = SHADER_OPERAND_CONSTANT, .buffer = 3, .value = 8, .negate = true}})},
+    {"fmnmx i", V, SA_FMNMX_I(1, 2, 0xBF800000, 15),
+     PICKS(FLOAT_MIN_MAX, 1, NOT(7), .sources = {REG(2), IMM(0xBF800000)})},
+    {"imnmx", V, SA_IMNMX(1, 2, 3, 7),
+     PICKS(INTEGER_MIN_MAX, 1, P(7), .sources = {REG(2), REG(3)})},
+    {"imnmx s32 c", V, SA_IMNMX_C(1, 2, SA_C(3, 8), 15) | SA_SIGNED,
+     PICKS(INTEGER_MIN_MAX_SIGNED, 1, NOT(7), .sources = {REG(2), CBUF(3, 8)})},
+    {"imnmx i p1", V, SA_IMNMX_I(1, 2, -3, 1),
+     PICKS(INTEGER_MIN_MAX, 1, P(1), .sources = {REG(2), IMM(0xFFFFFFFD)})},
+    {"lop and", V, SA_LOP(1, 2, SA_AND, 3),
+     OPERATION(BIT_LOGIC, 1, .logic = SHADER_LOGIC_AND, .sources = {REG(2), REG(3)})},
+    {"lop or ~a c", V, SA_LOP_C(1, 2, SA_OR, SA_C(3, 8)) | SA_LOP_INVERT_A,
+     OPERATION(BIT_LOGIC, 1, .logic = SHADER_LOGIC_OR, .sources = {{.kind = SHADER_OPERAND_REGISTER, .value = 2, .invert = true}, CBUF(3, 8)})},
+    {"lop xor ~b", V, SA_LOP(1, 2, SA_XOR, 3) | SA_LOP_INVERT_B,
+     OPERATION(BIT_LOGIC, 1, .logic = SHADER_LOGIC_XOR, .sources = {REG(2), {.kind = SHADER_OPERAND_REGISTER, .value = 3, .invert = true}})},
+    {"lop ~i", V, SA_LOP_I(1, 2, SA_AND, 0xF) | SA_LOP_INVERT_B,
+     OPERATION(BIT_LOGIC, 1, .logic = SHADER_LOGIC_AND, .sources = {REG(2), IMM(0xFFFFFFF0)})},
+    {"lop pass b", V, SA_LOP(1, 2, SA_PASS_B, 3) | SA_LOP_INVERT_A | SA_LOP_INVERT_B,
+     OPERATION(BIT_LOGIC, 1, .logic = SHADER_LOGIC_OR, .sources = {REG(255), {.kind = SHADER_OPERAND_REGISTER, .value = 3, .invert = true}})},
+    {"lop p0 never", V, SA_LOP(1, 2, SA_AND, 3) ^ SA_LOP_TEST(0, 0),
+     {.op = SHADER_OP_BIT_LOGIC, .destination = 1, .count = 1, .only_if = NO_PREDICATE, .compare = 0,
+      .predicate_destination = 0, .predicate_destination_not = 7, .predicates = {P(7), P(7), P(7)}, .sources = {REG(2), REG(3)}}},
+    {"lop p1 always", V, SA_LOP(1, 2, SA_AND, 3) ^ SA_LOP_TEST(1, 1),
+     {.op = SHADER_OP_BIT_LOGIC, .destination = 1, .count = 1, .only_if = NO_PREDICATE, .compare = 7,
+      .predicate_destination = 1, .predicate_destination_not = 7, .predicates = {P(7), P(7), P(7)}, .sources = {REG(2), REG(3)}}},
+    {"lop p2 zero", V, SA_LOP(1, 2, SA_AND, 3) ^ SA_LOP_TEST(2, 2),
+     {.op = SHADER_OP_BIT_LOGIC, .destination = 1, .count = 1, .only_if = NO_PREDICATE, .compare = SHADER_COMPARE_EQUAL,
+      .predicate_destination = 2, .predicate_destination_not = 7, .predicates = {P(7), P(7), P(7)}, .sources = {REG(2), REG(3)}}},
+    {"lop p3 not zero", V, SA_LOP(1, 2, SA_AND, 3) ^ SA_LOP_TEST(3, 3),
+     {.op = SHADER_OP_BIT_LOGIC, .destination = 1, .count = 1, .only_if = NO_PREDICATE, .compare = SHADER_COMPARE_GREATER,
+      .predicate_destination = 3, .predicate_destination_not = 7, .predicates = {P(7), P(7), P(7)}, .sources = {REG(2), REG(3)}}},
+    {"lop32i", V, SA_LOP32I(1, 2, SA_XOR, 0x12345678),
+     OPERATION(BIT_LOGIC, 1, .logic = SHADER_LOGIC_XOR, .sources = {REG(2), IMM(0x12345678)})},
+    {"lop32i ~a ~i", V, SA_LOP32I(1, 2, SA_OR, 0x0000FFFF) | SA_AT(3, 55),
+     OPERATION(BIT_LOGIC, 1, .logic = SHADER_LOGIC_OR, .sources = {{.kind = SHADER_OPERAND_REGISTER, .value = 2, .invert = true}, IMM(0xFFFF0000)})},
+    {"f2i u32", V, SA_F2I(1, 3),
+     OPERATION(FLOAT_TO_INTEGER, 1, .sources = {REG(3)})},
+    {"f2i s32 floor -|a|", V, SA_F2I(1, 3) | SA_F2I_SIGNED | SA_AT(1, 39) | SA_NEGATE_B | SA_ABSOLUTE_B,
+     OPERATION(FLOAT_TO_INTEGER_SIGNED, 1, .rounding = SHADER_ROUNDING_DOWN, .sources = {{.kind = SHADER_OPERAND_REGISTER, .value = 3, .absolute = true, .negate = true}})},
+    {"f2i ceil c", V, SA_F2I_C(1, SA_C(3, 8)) | SA_AT(2, 39) | SA_AT(1, 44),
+     OPERATION(FLOAT_TO_INTEGER, 1, .rounding = SHADER_ROUNDING_UP, .sources = {CBUF(3, 8)})},
+    {"f2i s32 trunc i", V, SA_F2I_I(1, 0xC0200000) | SA_F2I_SIGNED | SA_AT(3, 39),
+     OPERATION(FLOAT_TO_INTEGER_SIGNED, 1, .rounding = SHADER_ROUNDING_TO_ZERO, .sources = {IMM(0xC0200000)})},
+    {"i2f u32", V, SA_I2F(1, 3),
+     OPERATION(INTEGER_TO_FLOAT, 1, .sources = {REG(3)})},
+    {"i2f s32 -c", V, SA_I2F_C(1, SA_C(3, 8)) | SA_I2F_SIGNED | SA_NEGATE_B,
+     OPERATION(INTEGER_TO_FLOAT_SIGNED, 1, .sources = {{.kind = SHADER_OPERAND_CONSTANT, .buffer = 3, .value = 8, .negate = true}})},
+    {"i2f s32 i", V, SA_I2F_I(1, -7) | SA_I2F_SIGNED,
+     OPERATION(INTEGER_TO_FLOAT_SIGNED, 1, .sources = {IMM(0xFFFFFFF9)})},
+    {"f2f", V, SA_F2F(1, 3),
+     OPERATION(MOVE, 1, .sources = {REG(3)})},
+    {"f2f pass -|a| sat", V, SA_F2F(1, 3) | SA_AT(3, 39) | SA_NEGATE_B | SA_ABSOLUTE_B | SA_SATURATE,
+     OPERATION(MOVE, 1, .saturate = true, .sources = {{.kind = SHADER_OPERAND_REGISTER, .value = 3, .absolute = true, .negate = true}})},
+    {"f2f round", V, SA_F2F(1, 3) | SA_F2F_WHOLE | SA_AT(0, 39),
+     OPERATION(FLOAT_ROUND, 1, .rounding = SHADER_ROUNDING_NEAREST, .sources = {REG(3)})},
+    {"f2f floor", V, SA_F2F_C(1, SA_C(3, 8)) | SA_F2F_WHOLE | SA_AT(1, 39),
+     OPERATION(FLOAT_ROUND, 1, .rounding = SHADER_ROUNDING_DOWN, .sources = {CBUF(3, 8)})},
+    {"f2f ceil", V, SA_F2F_I(1, 0x3FC00000) | SA_F2F_WHOLE | SA_AT(2, 39),
+     OPERATION(FLOAT_ROUND, 1, .rounding = SHADER_ROUNDING_UP, .sources = {IMM(0x3FC00000)})},
+    {"f2f trunc", V, SA_F2F(1, 3) | SA_F2F_WHOLE | SA_AT(3, 39),
+     OPERATION(FLOAT_ROUND, 1, .rounding = SHADER_ROUNDING_TO_ZERO, .sources = {REG(3)})},
+    {"fset", V, SA_FSET(1, 2, SA_LT, 3),
+     PICKS(FLOAT_COMPARE, 1, P(7), .compare = 1, .true_value = UINT32_MAX, .sources = {REG(2), REG(3)})},
+    {"fset bf ftz -a |b|", V, SA_FSET(1, 2, 9, 3) | SA_FSET_ONE | SA_AT(1, 55) | SA_AT(3, 43),
+     PICKS(FLOAT_COMPARE, 1, P(7), .compare = 9, .true_value = ONE, .sources = {NEG(2), ABS(3)})},
+    {"fset |a| -b or p3", V, (SA_FSET(1, 2, SA_GE, 3) ^ SA_WITH(3)) | SA_AT(1, 45) | SA_AT(3, 53),
+     PICKS(FLOAT_COMPARE, 1, P(3), .compare = 6, .true_value = UINT32_MAX, .logic = SHADER_LOGIC_OR, .sources = {ABS(2), NEG(3)})},
+    {"fset c", V, SA_FSET_C(1, 2, SA_EQ, SA_C(3, 8)),
+     PICKS(FLOAT_COMPARE, 1, P(7), .compare = 2, .true_value = UINT32_MAX, .sources = {REG(2), CBUF(3, 8)})},
+    {"fset i xor !p1", V, (SA_FSET_I(1, 2, 15, 0xBF800000) ^ SA_WITH(SA_NOT(1))) | SA_AT(2, 45) | SA_FSET_ONE,
+     PICKS(FLOAT_COMPARE, 1, NOT(1), .compare = 15, .true_value = ONE, .logic = SHADER_LOGIC_XOR, .sources = {REG(2), IMM(0xBF800000)})},
+    {"iset", V, SA_ISET(1, 2, SA_LE, 3),
+     PICKS(INTEGER_COMPARE, 1, P(7), .compare = 3, .true_value = UINT32_MAX, .sources = {REG(2), REG(3)})},
+    {"iset s32 bf c", V, SA_ISET_C(1, 2, SA_NE, SA_C(3, 8)) | SA_SIGNED | SA_ISET_ONE,
+     PICKS(INTEGER_COMPARE_SIGNED, 1, P(7), .compare = 5, .true_value = ONE, .sources = {REG(2), CBUF(3, 8)})},
+    {"iset i or !p0", V, (SA_ISET_I(1, 2, 7, -1) ^ SA_WITH(SA_NOT(0))) | SA_AT(1, 45),
+     PICKS(INTEGER_COMPARE, 1, NOT(0), .compare = 7, .true_value = UINT32_MAX, .logic = SHADER_LOGIC_OR, .sources = {REG(2), IMM(0xFFFFFFFF)})},
+    {"fcmp", V, SA_FCMP(1, 2, 3, SA_LT, 4),
+     OPERATION(FLOAT_CHOOSE, 1, .compare = 1, .sources = {REG(2), REG(3), REG(4)})},
+    {"fcmp ftz cr", V, SA_FCMP_CR(1, 2, SA_C(3, 8), 15, 4) | SA_AT(1, 47),
+     OPERATION(FLOAT_CHOOSE, 1, .compare = 15, .sources = {REG(2), CBUF(3, 8), REG(4)})},
+    {"fcmp rc", V, SA_FCMP_RC(1, 2, 3, 8, SA_C(3, 8)),
+     OPERATION(FLOAT_CHOOSE, 1, .compare = 8, .sources = {REG(2), REG(3), CBUF(3, 8)})},
+    {"fcmp i", V, SA_FCMP_I(1, 2, 0xBF800000, SA_GE, 4),
+     OPERATION(FLOAT_CHOOSE, 1, .compare = 6, .sources = {REG(2), IMM(0xBF800000), REG(4)})},
+    {"icmp", V, SA_ICMP(1, 2, 3, SA_EQ, 4),
+     OPERATION(INTEGER_CHOOSE, 1, .compare = 2, .sources = {REG(2), REG(3), REG(4)})},
+    {"icmp s32 cr", V, SA_ICMP_CR(1, 2, SA_C(3, 8), SA_LT, 4) | SA_SIGNED,
+     OPERATION(INTEGER_CHOOSE_SIGNED, 1, .compare = 1, .sources = {REG(2), CBUF(3, 8), REG(4)})},
+    {"icmp rc", V, SA_ICMP_RC(1, 2, 3, 7, SA_C(3, 8)),
+     OPERATION(INTEGER_CHOOSE, 1, .compare = 7, .sources = {REG(2), REG(3), CBUF(3, 8)})},
+    {"icmp s32 i", V, SA_ICMP_I(1, 2, -2, SA_GT, 4) | SA_SIGNED,
+     OPERATION(INTEGER_CHOOSE_SIGNED, 1, .compare = 4, .sources = {REG(2), IMM(0xFFFFFFFE), REG(4)})},
 };
 
 /* Sampling at registers (2, 3), or as the case says. */
@@ -182,7 +286,7 @@ static Error decompile(Shader_Stage stage, const Assembled *program) {
 
 static bool same_operand(const Shader_Operand *a, const Shader_Operand *b) {
   return a->kind == b->kind && a->buffer == b->buffer && a->absolute == b->absolute &&
-         a->negate == b->negate && a->value == b->value;
+         a->negate == b->negate && a->invert == b->invert && a->value == b->value;
 }
 
 static bool same_predicate(const Shader_Predicate *a, const Shader_Predicate *b) {
@@ -195,6 +299,7 @@ static bool same_operation(const Shader_Operation *a, const Shader_Operation *b)
          a->shift == b->shift && a->components == b->components &&
          a->destination_high == b->destination_high && a->detail == b->detail && a->offset == b->offset &&
          same_predicate(&a->only_if, &b->only_if) && a->compare == b->compare &&
+         a->true_value == b->true_value && a->rounding == b->rounding &&
          a->logic_first == b->logic_first && a->logic == b->logic &&
          a->predicate_destination == b->predicate_destination &&
          a->predicate_destination_not == b->predicate_destination_not &&
@@ -420,6 +525,64 @@ static const Refused REFUSED[] = {
     {"isetp twice p0", V, SA_ISETP(0, 0, 3, 1, 4)},
     {"psetp logic 3", V, SA_PSETP(1, 7, 2, 3) | SA_AT(3, 45)},
     {"psetp first logic 3", V, SA_PSETP(1, 7, 2, 3) | SA_AT(3, 24)},
+    {"fmnmx cc", V, SA_FMNMX(1, 2, 3, 7) | SA_AT(1, 47)},
+    {"fmnmx c18", V, SA_FMNMX_C(1, 2, SA_C(18, 0), 7)},
+    {"imnmx xlo", V, SA_IMNMX(1, 2, 3, 7) | SA_AT(1, 43)},
+    {"imnmx xmed", V, SA_IMNMX(1, 2, 3, 7) | SA_AT(2, 43)},
+    {"imnmx xhi", V, SA_IMNMX(1, 2, 3, 7) | SA_AT(3, 43)},
+    {"imnmx cc", V, SA_IMNMX(1, 2, 3, 7) | SA_AT(1, 47)},
+    {"lop x", V, SA_LOP(1, 2, SA_AND, 3) | SA_AT(1, 43)},
+    {"lop cc", V, SA_LOP(1, 2, SA_AND, 3) | SA_AT(1, 47)},
+    {"lop32i x", V, SA_LOP32I(1, 2, SA_AND, 3) | SA_AT(1, 57)},
+    {"lop32i cc", V, SA_LOP32I(1, 2, SA_AND, 3) | SA_AT(1, 52)},
+    {"f2i to 8 bits", V, SA_F2I(1, 3) ^ SA_AT(2, 8)},
+    {"f2i to 16 bits", V, SA_F2I(1, 3) ^ SA_AT(3, 8)},
+    {"f2i to 64 bits", V, SA_F2I(1, 3) ^ SA_AT(1, 8)},
+    {"f2i from 8 bits", V, SA_F2I(1, 3) ^ SA_AT(2, 10)},
+    {"f2i from 16 bits", V, SA_F2I(1, 3) ^ SA_AT(3, 10)},
+    {"f2i from 64 bits", V, SA_F2I(1, 3) ^ SA_AT(1, 10)},
+    {"f2i cc", V, SA_F2I(1, 3) | SA_AT(1, 47)},
+    {"f2i upper half", V, SA_F2I(1, 3) | SA_AT(1, 41)},
+    {"i2f to 8 bits", V, SA_I2F(1, 3) ^ SA_AT(2, 8)},
+    {"i2f to 16 bits", V, SA_I2F(1, 3) ^ SA_AT(3, 8)},
+    {"i2f to 64 bits", V, SA_I2F(1, 3) ^ SA_AT(1, 8)},
+    {"i2f from 8 bits", V, SA_I2F(1, 3) ^ SA_AT(2, 10)},
+    {"i2f from 16 bits", V, SA_I2F(1, 3) ^ SA_AT(3, 10)},
+    {"i2f from 64 bits", V, SA_I2F(1, 3) ^ SA_AT(1, 10)},
+    {"i2f cc", V, SA_I2F(1, 3) | SA_AT(1, 47)},
+    {"i2f upper half", V, SA_I2F(1, 3) | SA_AT(1, 41)},
+    {"f2f to 8 bits", V, SA_F2F(1, 3) ^ SA_AT(2, 8)},
+    {"f2f to 16 bits", V, SA_F2F(1, 3) ^ SA_AT(3, 8)},
+    {"f2f to 64 bits", V, SA_F2F(1, 3) ^ SA_AT(1, 8)},
+    {"f2f from 8 bits", V, SA_F2F(1, 3) ^ SA_AT(2, 10)},
+    {"f2f from 16 bits", V, SA_F2F(1, 3) ^ SA_AT(3, 10)},
+    {"f2f from 64 bits", V, SA_F2F(1, 3) ^ SA_AT(1, 10)},
+    {"f2f cc", V, SA_F2F(1, 3) | SA_AT(1, 47)},
+    {"f2f upper half", V, SA_F2F(1, 3) | SA_AT(1, 41)},
+    {"i2f byte 2", V, SA_I2F(1, 3) | SA_AT(2, 41)},
+    {"i2f |a|", V, SA_I2F(1, 3) | SA_ABSOLUTE_B},
+    {"i2f rounding 1", V, SA_I2F(1, 3) | SA_AT(1, 39)},
+    {"i2f rounding 2", V, SA_I2F(1, 3) | SA_AT(2, 39)},
+    {"i2f rounding 3", V, SA_I2F(1, 3) | SA_AT(3, 39)},
+    {"f2f rounds down", V, SA_F2F(1, 3) | SA_AT(1, 39)},
+    {"f2f rounds up", V, SA_F2F(1, 3) | SA_AT(2, 39)},
+    {"fset logic 3", V, SA_FSET(1, 2, 1, 3) | SA_AT(3, 45)},
+    {"fset cc", V, SA_FSET(1, 2, 1, 3) | SA_AT(1, 47)},
+    {"iset x", V, SA_ISET(1, 2, 1, 3) | SA_AT(1, 43)},
+    {"iset cc", V, SA_ISET(1, 2, 1, 3) | SA_AT(1, 47)},
+    {"iset logic 3", V, SA_ISET(1, 2, 1, 3) | SA_AT(3, 45)},
+    {"fcmp c18", V, SA_FCMP_RC(1, 2, 3, 1, SA_C(18, 0))},
+    {"icmp c18", V, SA_ICMP_CR(1, 2, SA_C(18, 0), 1, 3)},
+    {"lop3", V, SA_OP(0x5BE0, 0)},
+    {"xmad", V, SA_OP(0x5B00, 0)},
+    {"bfe", V, SA_OP(0x5C00, 0)},
+    {"bfi", V, SA_OP(0x5BF0, 0)},
+    {"shf", V, SA_OP(0x5CF8, 0)},
+    {"flo", V, SA_OP(0x5C30, 0)},
+    {"popc", V, SA_OP(0x5C08, 0)},
+    {"lea", V, SA_OP(0x5BD0, 0)},
+    {"rro", V, SA_OP(0x5C90, 0)},
+    {"i2i", V, SA_OP(0x5CE0, 0)},
     {"sel c18", V, SA_SEL_C(1, 2, SA_C(18, 0), 1)},
     {"bra if", V, SA_BRA ^ 1},
     {"bra c", V, SA_BRA | SA_AT(1, 5)},
@@ -940,6 +1103,28 @@ static void test_predicate_text(void) {
         SA_ISETP_I(1, 7, 3, SA_LE, -5) | SA_ISETP_SIGNED);
   LINES("  test = p0 != !p3;\n", SA_PSETP(1, 7, 0, SA_NOT(3)) | SA_AT(2, 24));
   LINES("  r1 = select(r3, r2, !p4);\n", SA_SEL(1, 2, 3, SA_NOT(4)));
+  LINES("  test = r2 < r3;\n  other = p3;\n  r1 = select(0u, 0xffffffffu, test || other);\n",
+        (SA_ISET(1, 2, SA_LT, 3) ^ SA_WITH(3)) | SA_AT(1, 45));
+  LINES("  test = r2 == r3;\n  r1 = select(0u, 0x3f800000u, test);\n", SA_ISET(1, 2, SA_EQ, 3) | SA_ISET_ONE);
+  LINES("  r1 = select(r3, r2, bitcast<i32>(r4) >= bitcast<i32>(rz));\n", SA_ICMP(1, 2, 3, SA_GE, 4) | SA_SIGNED);
+  LINES("  r1 = min_max_u32(!p4, r2, 0xfu);\n", SA_IMNMX_I(1, 2, 15, SA_NOT(4)));
+  LINES("  r1 = min_max_i32(true, bitcast<i32>(r2), bitcast<i32>(r3));\n", SA_IMNMX(1, 2, 3, 7) | SA_SIGNED);
+  /* The predicate comes from the operands, which the result may replace. */
+  LINES("  p0 = (r2 & 0x1u) > 0u;\n  r2 = r2 & 0x1u;\n", SA_LOP_I(2, 2, SA_AND, 1) ^ SA_LOP_TEST(0, 3));
+  LINES("  p1 = (~r2 ^ r3) == 0u;\n", (SA_LOP(255, 2, SA_XOR, 3) | SA_LOP_INVERT_A) ^ SA_LOP_TEST(1, 2));
+  LINES("  r1 = rz | ~r3;\n", SA_LOP(1, 2, SA_PASS_B, 3) | SA_LOP_INVERT_B);
+  LINES("  r1 = bitcast<u32>(f32(bitcast<i32>((0u - r3))));\n", SA_I2F(1, 3) | SA_I2F_SIGNED | SA_NEGATE_B);
+  LINES("  r1 = bitcast<u32>(saturate(floor(bitcast<f32>(r3))));\n",
+        SA_F2F(1, 3) | SA_F2F_WHOLE | SA_AT(1, 39) | SA_SATURATE);
+  LINES("  r1 = r3;\n", SA_F2F(1, 3));
+  LINES("  r1 = bitcast<u32>(-bitcast<f32>(r3));\n", SA_F2F(1, 3) | SA_NEGATE_B);
+  CHECK(strstr(g_text, "is_nan") == NULL);
+  LINES("  r1 = to_i32(r3, trunc(-bitcast<f32>(r3)));\n",
+        SA_F2I(1, 3) | SA_F2I_SIGNED | SA_AT(3, 39) | SA_NEGATE_B);
+  CHECK(strstr(g_text, "fn is_nan") != NULL && strstr(g_text, "fn to_i32") != NULL &&
+        strstr(g_text, "fn to_u32") == NULL);
+  LINES("  r1 = min_max(p2, r2, 0x7f800000u, bitcast<f32>(r2), bitcast<f32>(rz | 0x7f800000u));\n",
+        SA_FMNMX_I(1, 2, 0x7F800000, 2));
   LINES("  if (!p6) {\n  discard;\n  }\n", SA_IF(SA_NOT(6), SA_KIL));
   LINES("  if (p2) {\n  r1 = r2;\n  }\n  r3 = r1;\n", SA_IF(2, SA_MOV(1, 2)), SA_MOV(3, 1));
   CHECK(strstr(g_text, "is_nan") == NULL && strstr(g_text, k_directive) == NULL);
@@ -968,7 +1153,7 @@ static void test_predicate_text(void) {
 
 /* The longest program there can be still fits WGSL_MAX_BYTES, also with as many
  * loops and blocks as possible. */
-static void test_longest(bool with_jumps) {
+static void test_longest(bool with_jumps, bool with_numbers) {
   static uint8_t bytes[SHADER_MAX_BYTES];
   Assembled program;
   begin(&program, V);
@@ -982,6 +1167,8 @@ static void test_longest(bool with_jumps) {
       sa_word(&one, SA_IF(SA_NOT(5), jumps < SHADER_MAX_LOOPS ? SA_BRA | SA_AT(back & 0xFFFFFFu, 20) : SA_EXIT));
     } else sa_word(&one, i + 1 == SHADER_MAX_OPERATIONS
                       ? SA_EXIT
+                      : with_numbers
+                          ? SA_IF(SA_NOT(5), SA_FMNMX_C(200, 200, SA_C(17, 0xFFFC), SA_NOT(6))) | SA_AT(3, 45) | SA_AT(3, 48)
                       : SA_IF(SA_NOT(5), SA_FSETP_C(1, 2, 200, 14, SA_C(17, 0xFFFC)) ^ SA_WITH(SA_NOT(6))) |
                             SA_AT(1, 45) | SA_AT(3, 43) | SA_AT(3, 6));
     if (i % 3 == 0) at += 8;
@@ -1043,8 +1230,9 @@ int main(void) {
   test_flow_limits();
   test_usage();
   test_headers();
-  test_longest(false);
-  test_longest(true);
+  test_longest(false, false);
+  test_longest(true, false);
+  test_longest(true, true);
   test_random();
   test_text();
   test_sample_text();

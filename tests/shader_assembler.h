@@ -112,6 +112,73 @@
 #define SA_SEL(d, a, b, p) SA_OP(0x5CA0, SA_R0(d) | SA_R8(a) | SA_R20(b) | SA_AT(p, 39))
 #define SA_SEL_C(d, a, c, p) SA_OP(0x4CA0, SA_R0(d) | SA_R8(a) | (c) | SA_AT(p, 39))
 #define SA_SEL_I(d, a, i, p) SA_OP(0x38A0, SA_R0(d) | SA_R8(a) | SA_I20(i) | SA_AT(p, 39))
+/* d = p ? min(a, b) : max(a, b) */
+#define SA_FMNMX(d, a, b, p) SA_OP(0x5C60, SA_R0(d) | SA_R8(a) | SA_R20(b) | SA_AT(p, 39))
+#define SA_FMNMX_C(d, a, c, p) SA_OP(0x4C60, SA_R0(d) | SA_R8(a) | (c) | SA_AT(p, 39))
+#define SA_FMNMX_I(d, a, f, p) SA_OP(0x3860, SA_R0(d) | SA_R8(a) | SA_F20(f) | SA_AT(p, 39))
+#define SA_IMNMX(d, a, b, p) SA_OP(0x5C20, SA_R0(d) | SA_R8(a) | SA_R20(b) | SA_AT(p, 39))
+#define SA_IMNMX_C(d, a, c, p) SA_OP(0x4C20, SA_R0(d) | SA_R8(a) | (c) | SA_AT(p, 39))
+#define SA_IMNMX_I(d, a, i, p) SA_OP(0x3820, SA_R0(d) | SA_R8(a) | SA_I20(i) | SA_AT(p, 39))
+#define SA_SIGNED SA_AT(1, 48) /* imnmx, iset, icmp */
+/* d = a <how> b; the result's predicate goes nowhere, or to SA_LOP_TEST. */
+#define SA_AND 0u
+#define SA_OR 1u
+#define SA_XOR 2u
+#define SA_PASS_B 3u
+#define SA_LOP(d, a, how, b) SA_OP(0x5C47, SA_R0(d) | SA_R8(a) | SA_AT(how, 41) | SA_R20(b))
+#define SA_LOP_C(d, a, how, c) SA_OP(0x4C47, SA_R0(d) | SA_R8(a) | SA_AT(how, 41) | (c))
+#define SA_LOP_I(d, a, how, i) SA_OP(0x3847, SA_R0(d) | SA_R8(a) | SA_AT(how, 41) | SA_I20(i))
+#define SA_LOP32I(d, a, how, i) SA_OP(0x0400, SA_R0(d) | SA_R8(a) | SA_AT(how, 53) | SA_I32(i))
+#define SA_LOP_INVERT_A SA_AT(1, 39)
+#define SA_LOP_INVERT_B SA_AT(1, 40)
+/* xor it in: p is never, always, whether it is zero, or not (0 to 3) */
+#define SA_LOP_TEST(p, test) (SA_AT(7, 48) ^ SA_AT(p, 48) ^ SA_AT(test, 44))
+/* Conversions, 32 bits both; the rounding is SA_AT(0 to 3, 39). */
+#define SA_WORDS (SA_AT(2, 8) | SA_AT(2, 10))
+#define SA_F2I(d, b) SA_OP(0x5CB0, SA_R0(d) | SA_WORDS | SA_R20(b))
+#define SA_F2I_C(d, c) SA_OP(0x4CB0, SA_R0(d) | SA_WORDS | (c))
+#define SA_F2I_I(d, f) SA_OP(0x38B0, SA_R0(d) | SA_WORDS | SA_F20(f))
+#define SA_F2I_SIGNED SA_AT(1, 12)
+#define SA_I2F(d, b) SA_OP(0x5CB8, SA_R0(d) | SA_WORDS | SA_R20(b))
+#define SA_I2F_C(d, c) SA_OP(0x4CB8, SA_R0(d) | SA_WORDS | (c))
+#define SA_I2F_I(d, i) SA_OP(0x38B8, SA_R0(d) | SA_WORDS | SA_I20(i))
+#define SA_I2F_SIGNED SA_AT(1, 13)
+#define SA_F2F(d, b) SA_OP(0x5CA8, SA_R0(d) | SA_WORDS | SA_R20(b))
+#define SA_F2F_C(d, c) SA_OP(0x4CA8, SA_R0(d) | SA_WORDS | (c))
+#define SA_F2F_I(d, f) SA_OP(0x38A8, SA_R0(d) | SA_WORDS | SA_F20(f))
+#define SA_F2F_WHOLE SA_AT(1, 42)
+/* d = a <compare> b and pt: all ones, or 1.0 */
+#define SA_FSET(d, a, compare, b) \
+  SA_OP(0x5800, SA_R0(d) | SA_R8(a) | SA_AT(compare, 48) | SA_R20(b) | SA_AT(7, 39))
+#define SA_FSET_C(d, a, compare, c) \
+  SA_OP(0x4800, SA_R0(d) | SA_R8(a) | SA_AT(compare, 48) | (c) | SA_AT(7, 39))
+#define SA_FSET_I(d, a, compare, f) \
+  SA_OP(0x3000, SA_R0(d) | SA_R8(a) | SA_AT(compare, 48) | SA_F20(f) | SA_AT(7, 39))
+#define SA_FSET_ONE SA_AT(1, 52)
+#define SA_ISET(d, a, compare, b) \
+  SA_OP(0x5B50, SA_R0(d) | SA_R8(a) | SA_AT(compare, 49) | SA_R20(b) | SA_AT(7, 39))
+#define SA_ISET_C(d, a, compare, c) \
+  SA_OP(0x4B50, SA_R0(d) | SA_R8(a) | SA_AT(compare, 49) | (c) | SA_AT(7, 39))
+#define SA_ISET_I(d, a, compare, i) \
+  SA_OP(0x3650, SA_R0(d) | SA_R8(a) | SA_AT(compare, 49) | SA_I20(i) | SA_AT(7, 39))
+#define SA_ISET_ONE SA_AT(1, 44)
+/* d = c <compare> 0 ? a : b; _CR has b in a constant, _RC has c there */
+#define SA_FCMP(d, a, b, compare, c) \
+  SA_OP(0x5BA0, SA_R0(d) | SA_R8(a) | SA_R20(b) | SA_AT(compare, 48) | SA_R39(c))
+#define SA_FCMP_CR(d, a, cb, compare, c) \
+  SA_OP(0x4BA0, SA_R0(d) | SA_R8(a) | (cb) | SA_AT(compare, 48) | SA_R39(c))
+#define SA_FCMP_RC(d, a, b, compare, cb) \
+  SA_OP(0x53A0, SA_R0(d) | SA_R8(a) | SA_R39(b) | SA_AT(compare, 48) | (cb))
+#define SA_FCMP_I(d, a, f, compare, c) \
+  SA_OP(0x36A0, SA_R0(d) | SA_R8(a) | SA_F20(f) | SA_AT(compare, 48) | SA_R39(c))
+#define SA_ICMP(d, a, b, compare, c) \
+  SA_OP(0x5B40, SA_R0(d) | SA_R8(a) | SA_R20(b) | SA_AT(compare, 49) | SA_R39(c))
+#define SA_ICMP_CR(d, a, cb, compare, c) \
+  SA_OP(0x4B40, SA_R0(d) | SA_R8(a) | (cb) | SA_AT(compare, 49) | SA_R39(c))
+#define SA_ICMP_RC(d, a, b, compare, cb) \
+  SA_OP(0x5340, SA_R0(d) | SA_R8(a) | SA_R39(b) | SA_AT(compare, 49) | (cb))
+#define SA_ICMP_I(d, a, i, compare, c) \
+  SA_OP(0x3640, SA_R0(d) | SA_R8(a) | SA_I20(i) | SA_AT(compare, 49) | SA_R39(c))
 #define SA_LT 1u
 #define SA_EQ 2u
 #define SA_LE 3u
@@ -253,6 +320,15 @@ static const uint64_t SA_OPCODES[] = {
     SA_ISETP(0, 0, 0, 0, 0), SA_ISETP_C(0, 0, 0, 0, 0), SA_ISETP_I(0, 0, 0, 0, 0),
     SA_PSETP(0, 0, 0, 0), SA_SEL(0, 0, 0, 0), SA_SEL_C(0, 0, 0, 0), SA_SEL_I(0, 0, 0, 0),
     SA_KIL, SA_SYNC, SA_BRK, SA_CONT, SA_EXIT,
+    SA_FMNMX(0, 0, 0, 0), SA_FMNMX_C(0, 0, 0, 0), SA_FMNMX_I(0, 0, 0, 0),
+    SA_IMNMX(0, 0, 0, 0), SA_IMNMX_C(0, 0, 0, 0), SA_IMNMX_I(0, 0, 0, 0),
+    SA_LOP(0, 0, 0, 0), SA_LOP_C(0, 0, 0, 0), SA_LOP_I(0, 0, 0, 0), SA_LOP32I(0, 0, 0, 0),
+    SA_F2I(0, 0), SA_F2I_C(0, 0), SA_F2I_I(0, 0), SA_I2F(0, 0), SA_I2F_C(0, 0), SA_I2F_I(0, 0),
+    SA_F2F(0, 0), SA_F2F_C(0, 0), SA_F2F_I(0, 0) | SA_F2F_WHOLE,
+    SA_FSET(0, 0, 0, 0), SA_FSET_C(0, 0, 0, 0), SA_FSET_I(0, 0, 0, 0),
+    SA_ISET(0, 0, 0, 0), SA_ISET_C(0, 0, 0, 0), SA_ISET_I(0, 0, 0, 0),
+    SA_FCMP(0, 0, 0, 0, 0), SA_FCMP_CR(0, 0, 0, 0, 0), SA_FCMP_RC(0, 0, 0, 0, 0), SA_FCMP_I(0, 0, 0, 0, 0),
+    SA_ICMP(0, 0, 0, 0, 0), SA_ICMP_CR(0, 0, 0, 0, 0), SA_ICMP_RC(0, 0, 0, 0, 0), SA_ICMP_I(0, 0, 0, 0, 0),
 };
 
 static inline uint64_t sa_random(uint64_t *state) {

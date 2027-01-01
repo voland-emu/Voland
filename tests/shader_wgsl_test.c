@@ -501,6 +501,199 @@ static void test_comparisons(Gpu *gpu) {
   }
 }
 
+/* One calculation: registers 10 to 12 to register 13, as bits. */
+typedef struct Word_Case {
+  uint32_t a, b, c, expected;
+} Word_Case;
+#define WORD_CASES 16u /* in one pixel: what fills c1 */
+
+/* Draws a pixel that has a bit for every wrong result. */
+static void check_words(Gpu *gpu, const char *name, const uint64_t *code, uint32_t code_count,
+                        const Word_Case *cases, uint32_t count) {
+  static const uint8_t VARYINGS[SHADER_GENERIC_COUNT] = {0};
+  Assembled vertex, fragment;
+  float pixel[4];
+  sa_table_vertex_program(&vertex);
+  for (uint32_t done = 0; done < count; done += WORD_CASES) {
+    const uint32_t now = count - done < WORD_CASES ? count - done : WORD_CASES;
+    uint32_t constants[CONSTANT_BYTES / sizeof(uint32_t)] = {0}, wrong;
+    memcpy(constants, cases + done, now * sizeof *cases);
+    sa_begin_fragment(&fragment);
+    sa_op(&fragment, SA_MOV32I(0, 0x3F800000));
+    for (uint32_t i = 0; i < now; i++) {
+      for (uint32_t k = 0; k < 3; k++) sa_op(&fragment, SA_MOV_C(10 + k, C(4 * i + k)));
+      for (uint32_t k = 0; k < code_count; k++) sa_op(&fragment, code[k]);
+      sa_op(&fragment, SA_ISETP_C(6, 7, 13, SA_NE, C(4 * i + 3)));
+      sa_op(&fragment, SA_IF(6, SA_IADD_I(0, 0, 1u << i)));
+    }
+    sa_op(&fragment, SA_EXIT);
+    draw_pixel(gpu, &vertex, &fragment, VARYINGS, VERTEX_CONSTANTS, constants, pixel);
+    memcpy(&wrong, pixel, sizeof wrong);
+    for (uint32_t i = 0; wrong != 0x3F800000 && i < now; i++) {
+      if ((wrong >> i & 1u) == 0) continue;
+      const Word_Case *at = &cases[done + i];
+      fprintf(stderr, "%s of %08x, %08x, %08x is not %08x\n", name, at->a, at->b, at->c, at->expected);
+    }
+    if (wrong != 0x3F800000) fprintf(stderr, "%s\n", g_text);
+    CHECK(wrong == 0x3F800000);
+  }
+}
+
+static float as_float(uint32_t bits) {
+  float value;
+  memcpy(&value, &bits, sizeof value);
+  return value;
+}
+
+static uint32_t as_bits(float value) {
+  uint32_t bits;
+  memcpy(&bits, &value, sizeof bits);
+  return bits;
+}
+
+static double round_by(uint32_t rounding, double value) {
+  if (rounding == 1) return floor(value);
+  if (rounding == 2) return ceil(value);
+  if (rounding == 3) return trunc(value);
+  const double down = floor(value), rest = value - down; /* halves to even */
+  if (rest != 0.5) return rest < 0.5 ? down : down + 1;
+  return fmod(down, 2) == 0 ? down : down + 1;
+}
+
+static const uint32_t FLOATS[] = {
+    0x00000000, 0x80000000, 0x3E800000, 0xBE800000, 0x3F000000, 0xBF000000, 0x3F7FFFFF, 0xBF7FFFFF,
+    0x3FC00000, 0xBFC00000, 0x40200000, 0xC0200000, 0x40600000, 0x42F6E979, 0x4B000001, 0xCB000001,
+    0x4EFFFFFF, 0x4F000000, 0x4F000001, 0xCEFFFFFF, 0xCF000000, 0xCF000001, 0x4F7FFFFF, 0x4F800000,
+    0x4F800001, 0x7F7FFFFF, 0xFF7FFFFF, 0x7F800000, 0xFF800000, 0x7FC00000, 0xFFC00001, 0x3F800000};
+#define FLOAT_COUNT (sizeof FLOATS / sizeof FLOATS[0])
+
+static void test_conversions(Gpu *gpu) {
+  Word_Case cases[FLOAT_COUNT];
+  for (uint32_t k = 0; k < 16; k++) {
+    const uint32_t rounding = k % 4;
+    const bool is_signed = (k & 4u) != 0, modified = (k & 8u) != 0; /* -|x| */
+    for (uint32_t i = 0; i < FLOAT_COUNT; i++) {
+      const uint32_t bits = modified ? FLOATS[i] | 0x80000000u : FLOATS[i];
+      const double low = is_signed ? -2147483648.0 : 0, high = is_signed ? 2147483647.0 : 4294967295.0;
+      double value = 0;
+      if (!isnan(as_float(bits))) value = isinf(as_float(bits)) ? (double)as_float(bits) : round_by(rounding, (double)as_float(bits));
+      value = value < low ? low : value > high ? high : value;
+      cases[i] = (Word_Case){.a = FLOATS[i], .expected = is_signed ? (uint32_t)(int32_t)value : (uint32_t)value};
+    }
+    const uint64_t code = SA_F2I(13, 10) | SA_AT(rounding, 39) | (is_signed ? SA_F2I_SIGNED : 0) |
+                          (modified ? SA_NEGATE_B | SA_ABSOLUTE_B : 0);
+    check_words(gpu, is_signed ? "f2i s32" : "f2i u32", &code, 1, cases, FLOAT_COUNT);
+  }
+
+  for (uint32_t k = 0; k < 8; k++) { /* f2f; which zero a negative number gives is open */
+    const uint32_t rounding = k % 4;
+    const bool saturate = k >= 4;
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < FLOAT_COUNT; i++) {
+      const double value = (double)as_float(FLOATS[i]);
+      if (isnan(value)) continue;
+      double whole = isinf(value) ? value : round_by(rounding, value);
+      if (whole == 0 && (FLOATS[i] >> 31) != 0) continue;
+      if (saturate) whole = whole < 0 ? 0 : whole > 1 ? 1 : whole;
+      cases[count++] = (Word_Case){.a = FLOATS[i], .expected = as_bits((float)whole)};
+    }
+    const uint64_t code = SA_F2F(13, 10) | SA_F2F_WHOLE | SA_AT(rounding, 39) | (saturate ? SA_SATURATE : 0);
+    check_words(gpu, "f2f", &code, 1, cases, count);
+  }
+
+  static const uint32_t INTEGERS[16] = {0, 1, 0xFFFFFFFF, 0x7FFFFFFF, 0x80000000, 0x80000001, 0x00FFFFFF, 0x01000000,
+                                        0x01000001, 0x01000002, 0x01000003, 0xFEFFFFFF, 0xFEFFFFFD, 0xFFFFFF7F, 0xFFFFFF80, 12345};
+  for (uint32_t k = 0; k < 4; k++) {
+    const bool is_signed = (k & 1u) != 0, negate = (k & 2u) != 0;
+    for (uint32_t i = 0; i < 16; i++) {
+      const uint32_t value = negate ? 0u - INTEGERS[i] : INTEGERS[i];
+      cases[i] = (Word_Case){.a = INTEGERS[i], .expected = as_bits(is_signed ? (float)(int32_t)value : (float)value)};
+    }
+    const uint64_t code = SA_I2F(13, 10) | (is_signed ? SA_I2F_SIGNED : 0) | (negate ? SA_NEGATE_B : 0);
+    check_words(gpu, is_signed ? "i2f s32" : "i2f u32", &code, 1, cases, 16);
+  }
+}
+
+static void test_min_max(Gpu *gpu) {
+  static const uint32_t VALUES[8] = {0x3F800000, 0xBF800000, 0x40490FDB, 0, 0x7F800000, 0xFF800000, 0x7FC00000, 0xFF7FFFFF};
+  static const uint32_t WHOLE[8] = {0, 1, 0xFFFFFFFF, 0x7FFFFFFF, 0x80000000, 0x80000001, 5, 0xFFFFFFFB};
+  Word_Case cases[64];
+  for (uint32_t k = 0; k < 6; k++) { /* p1 is whether register 12 is not 0 */
+    const uint32_t kind = k % 3;
+    const bool is_min = k >= 3;
+    for (uint32_t i = 0; i < 64; i++) {
+      const uint32_t a = (kind == 0 ? VALUES : WHOLE)[i % 8], b = (kind == 0 ? VALUES : WHOLE)[i / 8];
+      bool takes_a;
+      if (kind == 0) {
+        const float x = as_float(a), y = as_float(b);
+        takes_a = isnan(y) || (!isnan(x) && (is_min ? x < y : x > y));
+      } else if (kind == 1) {
+        takes_a = is_min ? a < b : a > b;
+      } else {
+        takes_a = is_min ? (int32_t)a < (int32_t)b : (int32_t)a > (int32_t)b;
+      }
+      cases[i] = (Word_Case){.a = a, .b = b, .c = is_min, .expected = takes_a ? a : b};
+    }
+    const uint64_t code[2] = {SA_ISETP_I(1, 7, 12, SA_NE, 0),
+                              kind == 0 ? SA_FMNMX(13, 10, 11, 1) : SA_IMNMX(13, 10, 11, 1) | (kind == 2 ? SA_SIGNED : 0)};
+    check_words(gpu, kind == 0 ? "fmnmx" : "imnmx", code, 2, cases, 64);
+  }
+}
+
+static uint32_t logic_of(uint32_t how, uint32_t a, uint32_t b) {
+  return how == SA_AND ? a & b : how == SA_OR ? a | b : how == SA_XOR ? a ^ b : b;
+}
+
+static void test_bit_logic(Gpu *gpu) {
+  uint64_t random = 0xD1B54A32D192ED03ull;
+  Word_Case cases[16];
+  for (uint32_t k = 0; k < 64; k++) { /* 4 logics, 4 inversions, 4 predicates */
+    const uint32_t how = k % 4, test = k / 16;
+    for (uint32_t i = 0; i < 16; i++) {
+      const uint32_t a = (uint32_t)sa_random(&random), b = i % 4 == 0 ? a : i % 4 == 1 ? ~a : (uint32_t)sa_random(&random);
+      const uint32_t result = logic_of(how, k & 4u ? ~a : a, k & 8u ? ~b : b);
+      const bool is_set = test == 1 || (test == 2 && result == 0) || (test == 3 && result != 0);
+      cases[i] = (Word_Case){.a = a, .b = b, .expected = result + (is_set ? 1 : 0)};
+    }
+    const uint64_t word = SA_LOP(13, 10, how, 11) | (k & 4u ? SA_LOP_INVERT_A : 0) | (k & 8u ? SA_LOP_INVERT_B : 0);
+    const uint64_t code[2] = {word ^ SA_LOP_TEST(1, test), SA_IF(1, SA_IADD_I(13, 13, 1))};
+    check_words(gpu, "lop", code, 2, cases, 16);
+  }
+}
+
+/* fset, iset, fcmp, icmp: every comparison code, both kinds of true. */
+static void test_comparison_results(Gpu *gpu) {
+  enum { LESS = 1, EQUAL = 2, GREATER = 4, UNORDERED = 8 };
+  static const uint32_t VALUES[4] = {0xBF800000, 0, 0x40000000, 0x7FC00000};
+  Word_Case cases[16];
+  for (uint32_t k = 0; k < 96; k++) {
+    const bool chooses = k >= 48;
+    const uint32_t compare = k % 16, kind = k / 16 % 3; /* floats, unsigned, signed */
+    const bool is_one = compare % 3 == 1;
+    for (uint32_t i = 0; i < 16; i++) {
+      const uint32_t a = VALUES[i % 4], b = VALUES[i / 4], left = chooses ? 0x80000000u ^ a : a, right = chooses ? 0 : b;
+      uint32_t outcome;
+      if (kind == 0) {
+        const float x = as_float(left), y = as_float(right);
+        outcome = isnan(x) || isnan(y) ? UNORDERED : x < y ? LESS : x > y ? GREATER : EQUAL;
+      } else if (kind == 1) {
+        outcome = left < right ? LESS : left > right ? GREATER : EQUAL;
+      } else {
+        outcome = (int32_t)left < (int32_t)right ? LESS : left == right ? EQUAL : GREATER;
+      }
+      const bool holds = (outcome & (kind == 0 ? compare : compare % 8)) != 0;
+      cases[i] = (Word_Case){.a = a, .b = b, .c = left,
+                             .expected = chooses ? (holds ? a : b) : !holds ? 0 : is_one ? 0x3F800000u : UINT32_MAX};
+    }
+    const uint64_t is_signed = kind == 2 ? SA_SIGNED : 0;
+    const uint64_t code =
+        chooses ? (kind == 0 ? SA_FCMP(13, 10, 11, compare, 12) : SA_ICMP(13, 10, 11, compare % 8, 12) | is_signed)
+        : kind == 0 ? SA_FSET(13, 10, compare, 11) | (is_one ? SA_FSET_ONE : 0)
+                    : SA_ISET(13, 10, compare % 8, 11) | is_signed | (is_one ? SA_ISET_ONE : 0);
+    check_words(gpu, chooses ? "fcmp, icmp" : "fset, iset", &code, 1, cases, 16);
+  }
+}
+
 static bool combine(uint32_t logic, bool a, bool b) {
   return logic == 0 ? a && b : logic == 1 ? a || b : a != b;
 }
@@ -790,6 +983,10 @@ int main(void) {
   test_interpolation(&gpu);
   test_comparisons(&gpu);
   test_predicate_logic(&gpu);
+  test_conversions(&gpu);
+  test_min_max(&gpu);
+  test_bit_logic(&gpu);
+  test_comparison_results(&gpu);
   test_discard(&gpu);
   test_sampling(&gpu);
   test_conditional_sample(&gpu);

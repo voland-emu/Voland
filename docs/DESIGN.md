@@ -1791,7 +1791,7 @@ Terminology fix carried through the codebase: games contain **Maxwell SASS / NVN
 
 *As landed (v3.73), the translator, for programs that run from top to bottom.* The draws call it (v3.75, under the renderer below).
 
-- **`shader/decompiler.{h,c}`**: microcode to a list of operations, plus what the program reads and writes. It knows moves, float and integer arithmetic, shifts, constant buffers, attributes and interpolation. Everything else but texture sampling (v3.79, below), predicates, discard (v3.83, below) and jumps (v3.84, below) is refused with the instruction's offset and word, so that a draw is skipped rather than drawn wrongly. Encodings are from envytools and NVIDIA's `cla097sph.h`.
+- **`shader/decompiler.{h,c}`**: microcode to a list of operations, plus what the program reads and writes. It knows moves, float and integer arithmetic, shifts, constant buffers, attributes and interpolation. Everything else but texture sampling (v3.79, below), predicates, discard (v3.83, below), jumps (v3.84, below), bit logic and number conversions (v3.85, below) is refused with the instruction's offset and word, so that a draw is skipped rather than drawn wrongly. Encodings are from envytools and NVIDIA's `cla097sph.h`.
 - **`shader/backends/wgsl.{h,c}`**: that list as WGSL. Registers are `u32` variables. The guest's viewport is applied in the vertex shader. Attributes and varyings get counted locations, because WebGPU promises 16 and Maxwell has 32.
 - **Differences from the hardware:** NaN payloads, denormals, and the last bit of a reciprocal or a fused multiply-add are the host GPU's. A flat varying takes the first vertex's value, WebGPU's only choice; the draws must refuse the other convention.
 - **Checked** against instructions assembled by hand from the published encodings, and by drawing with the result on a real adapter. No shader from a real compiler has been tried.
@@ -1813,6 +1813,14 @@ Terminology fix carried through the codebase: games contain **Maxwell SASS / NVN
 - **Sampling** with an automatic mip level in a guarded block or a loop turns WGSL's check off, as under a predicate.
 - **Limits:** 512 blocks, 64 loops, 254 different pushed addresses.
 - **Checked** by running 150,000 random programs with two interpreters, one for the microcode and one for the blocks and loops, and by drawing 150 on a real adapter. No program with jumps from a real compiler has been tried.
+
+*As landed (v3.85), minimum, bit logic, conversions and results of comparisons.*
+
+- **Taken:** FMNMX, IMNMX, LOP, LOP32I, FSET, ISET, FCMP, ICMP, I2F, F2I, and F2F from 32 bits to 32, all with 32-bit operands. Conversions of 8, 16 and 64 bits, the `.X` and `.CC` forms, LOP3, bit fields and wide shifts are refused.
+- **Float to integer** checks the range itself: too large or too small gives the nearest integer there is, and NaN gives 0. WGSL's own conversion stops at the last float before the limit (`0x7FFFFF80`), and what NaN gives depends on the browser.
+- **Minimum and maximum** of a number and NaN give the number. WGSL leaves that open, so NaN is found by its bits. Which zero comes from 0 and -0 is the host GPU's, also for F2F.
+- **Integer to float** rounds to nearest, halves to even; the other roundings are refused.
+- **Checked** bit for bit on a real adapter: each conversion with each rounding around the limits, halves, infinities and NaN, every way of LOP, and every comparison code. What the hardware does with NaN and out-of-range numbers is from documentation, not measured; no program from a real compiler that uses them has been tried.
 
 ### ASTC texture transcoding
 
@@ -2995,7 +3003,7 @@ Build-verified: both the `native-noop` and `web` presets configure, compile, and
 ### Phase 4 — First Boot
 
 - [x] **GPU command ring** (§13): versioned records, CPU-side decode, GPU-side drain. *v3.69 to v3.72. Draws are recorded since v3.74.*
-- [x] Minimal shader path (stall-on-compile, no cache yet). *v3.73 to v3.75: translator, draw records, renderer (§13, as landed). Some blending is still skipped. Depth: v3.77. Blending: v3.78. Textures: v3.79 and v3.80. Predicates and discard: v3.83. Branches and loops: v3.84.*
+- [x] Minimal shader path (stall-on-compile, no cache yet). *v3.73 to v3.75: translator, draw records, renderer (§13, as landed). Some blending is still skipped. Depth: v3.77. Blending: v3.78. Textures: v3.79 and v3.80. Predicates and discard: v3.83. Branches and loops: v3.84. Bit logic and conversions: v3.85.*
 - [ ] Black output from the NVDEC/VIC stub: read the command buffers far enough to find the output surface (§13; zeroed NV12 shows as green)
 - [x] **vi: + buffer queue (nvnflinger)** — the present contract; without it Phase 4 has no screen. *v3.64: §12 item 7 and §13, as landed. Frames are copied by the CPU; composition of several layers is not done.*
 - [x] fsp-srv (RomFS on decrypted input), hid: **shared-memory writer (N independent npads + style bits — enables same-console multiplayer, §20)**, applet, time (virtual-time-backed). *v3.65: applet and time have landed, with the `set:sys` and `apm` commands and the shared memory SVCs libnx needs (§12 items 8 and 11, as landed). v3.66: fsp-srv and hid complete the box (§12 item 5 and "hid: is a shared-memory service"). Motion, an SD card and saves are not in it.*
@@ -3131,9 +3139,13 @@ The format of this register is "what could go wrong," not "what will go wrong." 
 
 ---
 
-*Document version: 3.84.0*
-*Last updated: December 2026*
+*Document version: 3.85.0*
+*Last updated: January 2027*
 *Maintained by: proxy-alt and Null6598*
+
+### Changelog v3.84 → v3.85 (summary)
+
+- **§13: shaders can convert numbers.** FMNMX, IMNMX, LOP, LOP32I, FSET, ISET, FCMP, ICMP, I2F, F2I and F2F, with 32-bit operands. Conversions to integers check range and NaN themselves, because WGSL's differ between browsers.
 
 ### Changelog v3.83 → v3.84 (summary)
 
