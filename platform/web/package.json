@@ -18,13 +18,14 @@
     "e2e": "playwright test"
   },
   "dependencies": {
-    "solid-js": "^1.9.18"
+    "@solidjs/web": "^2.0.6",
+    "solid-js": "^2.0.6"
   },
   "devDependencies": {
     "@playwright/test": "^1.65.0",
+    "@solidjs/vite-plugin": "^3.0.1",
     "@webgpu/types": "^0.1.74",
     "typescript": "^7.0.2",
-    "vite": "^8.3.7",
-    "vite-plugin-solid": "^2.11.17"
+    "vite": "^8.3.7"
   }
 }

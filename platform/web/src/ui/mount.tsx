@@ -3,7 +3,7 @@
  * Splitting the Solid runtime into its own chunk keeps the boot path - the
  * part that runs inside a black screen - small and fast.
  */
-import { render } from "solid-js/web";
+import { render } from "@solidjs/web";
 import App from "./App";
 import type { LoadResult } from "../load-error";
 import "./shell.css";
