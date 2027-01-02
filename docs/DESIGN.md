@@ -335,6 +335,7 @@ voland/
                                        # is unavailable in SharedWorkers)
       compatibility.shared-worker.ts   # game compatibility DB
     sw.ts                    # service worker
+    build-files.ts           # Vite plugin: hashed C modules, file list in index.html (§16)
     src/
       main.ts  router.ts  store/  components/  styles/
       sync/                  # SaveSyncBackend + google-drive / onedrive /
@@ -2408,7 +2409,20 @@ The CPU Worker handles these between slices, so a message waits at most one slic
 
 ### Service Worker
 
-Cache strategy unchanged from v2 (shell cache-first, `.wasm` aggressively cache-first, `/api/` network-only, rest network-first) with `addCrossOriginIsolationHeaders()` applied to every served response.
+The worker serves **one whole build, the newest one** (v3.91), with `addCrossOriginIsolationHeaders()` applied to every served response:
+
+| Request | Strategy |
+|---|---|
+| Navigation, any route | `index.html` from the network, past the browser's HTTP cache; the stored one when the server can't be reached or answers with an error |
+| `/assets/` | cache-first: every name there is made from the file's contents |
+| `/api/` | network only |
+| Anything else | network-first |
+
+- **JavaScript, core and renderer come from the same build.** `index.html` names the page's JavaScript, and that names the C modules. For this the production build (`platform/web/build-files.ts`) puts the four module files into `/assets/core-<hash>/`, with one hash over all four. If a deploy lands while a page loads, a file of the old build is missing and the load fails. It never gets the new build's file instead, and a reload repairs it.
+- **The stored page always works offline.** `index.html` lists its build's files in `<meta name="voland-files">`. The worker stores a new `index.html` only once it has all of them, and until then keeps the previous build, whole. It then deletes the files that neither of the two builds uses.
+- **`/core/` stays in the build's output** as an unhashed copy of `public/core`, which the browser tests read. The page doesn't use it.
+
+*Deviation from v2 (v3.91):* v2 had the shell and `.wasm` cache-first. Returning visitors then kept the first `index.html` they had ever loaded, and after a deploy its scripts were gone from the server. A navigation now costs one small request.
 
 **The core module streams, and that constrains how it is served** (v3.32). Emscripten's glue loads `switch_core.wasm` with `instantiateStreaming` when it can; this has to be confirmed on the first web build that serves the core.
 - Every engine rejects the stream unless the response is CORS-same-origin, has an OK status, and is typed `application/wasm`.
@@ -3167,9 +3181,13 @@ The format of this register is "what could go wrong," not "what will go wrong." 
 
 ---
 
-*Document version: 3.89.0*
+*Document version: 3.91.0*
 *Last updated: January 2027*
 *Maintained by: proxy-alt and Null6598*
+
+### Changelog v3.89 → v3.91 (summary)
+
+- **§16: the service worker serves the newest build, whole.** `index.html` is network-first, the C modules have content-hashed names, and a build is kept for offline use only once it is complete. *Deviation:* the shell and `.wasm` were cache-first. (v3.90 is https://github.com/voland-emu/Voland/pull/118.)
 
 ### Changelog v3.88 → v3.89 (summary)
 

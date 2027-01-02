@@ -158,11 +158,16 @@ test.describe("no renderer", () => {
   test.use({ serviceWorkers: "block" }); // it would answer before route() is asked
 
   test("without a renderer the core does the GPU's work", async ({ page, browserName }) => {
-    await page.context().route("**/core/switch_renderer.js*", (route) => route.abort());
+    let blocked = 0;
+    await page.context().route("**/switch_renderer.js*", (route) => {
+      blocked += 1;
+      return route.abort();
+    });
     await boot(page, browserName, false);
     await load(page, "gpu.nro", gpuProgram());
     await expect.poll(() => frameCounters(page), { timeout: 15_000 }).toEqual({ published: 1, consumed: 0 });
     expect(await gpuCommands(page)).toBeUndefined();
+    expect(blocked).toBeGreaterThan(0);
   });
 });
 
