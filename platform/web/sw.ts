@@ -5,23 +5,26 @@
  *    should set these at the server/hosting-config level; the SW path is
  *    the fallback for self-hosters who can't - and requires one reload on
  *    first visit before it can control the page (handled in main.ts).
- * 2. Cache strategy: app shell cache-first (navigations always resolve to
- *    the cached shell, so client-side routing survives a hard refresh at
- *    e.g. /game/:titleId), `.wasm` aggressively cache-first, `/api/`
- *    network-only, everything else network-first.
+ * 2. Serve one whole build, the newest one (see "Service Worker" there):
+ *    - Navigations: index.html from the network, else the stored one. Any
+ *      route gets it, so client-side routing survives a hard refresh at
+ *      e.g. /game/:titleId.
+ *    - /assets/: cache-first. Every name there, the C modules' included, is
+ *      made from the file's contents (build-files.ts), so index.html decides
+ *      which JavaScript, core and renderer run, and they belong together.
+ *    - /api/: network only. Everything else: network-first.
  *
- * Phase 0 has no build-time precache manifest (that needs a bundler
- * plugin, e.g. vite-plugin-pwa, which is not wired up yet) - caches are
- * filled lazily as requests are served rather than precached at install.
+ * index.html is stored only after every file it lists, so the stored page
+ * always works offline.
  */
 
 const sw: ServiceWorkerGlobalScope = globalThis as unknown as ServiceWorkerGlobalScope;
 
-const SHELL_CACHE = "voland-shell-v1";
-/* v2: the core moved up to make room for the renderer module (§13). A cached
- * older core beside a new renderer would share addresses with it. */
-const WASM_CACHE = "voland-wasm-v2";
+const CACHE = "voland-v3";
 const SHELL_URL = "/index.html";
+const ASSETS_PATH = "/assets/";
+/* What build-files.ts writes into index.html. */
+const FILE_LIST_PATTERN = /<meta name="voland-files" content="([^"]*)"/;
 
 /* COOP must be strict "same-origin" - "same-origin-allow-popups" never
  * yields crossOriginIsolated in shipping Chromium regardless of COEP (see
@@ -44,18 +47,85 @@ function addCrossOriginIsolationHeaders(response: Response): Response {
   });
 }
 
-async function cacheFirst(request: Request, cacheName: string): Promise<Response> {
-  const cache = await sw.caches.open(cacheName);
-  const cached = await cache.match(request);
-  if (cached) return addCrossOriginIsolationHeaders(cached);
+/** Downloads of assets under way, so that the page and storeShell() asking
+ * for the same file share one. */
+const downloads = new Map<string, Promise<Response>>();
 
-  const response = await fetch(request);
-  if (response.ok) await cache.put(request, response.clone());
+async function downloadAsset(url: string): Promise<Response> {
+  const response = await fetch(url);
+  // Hosts set up for client-side routes answer a missing file with the page.
+  const isPage = response.headers.get("Content-Type")?.startsWith("text/html") ?? false;
+  if (isPage) return new Response(null, { status: 404, statusText: "Not Found" });
+  if (response.ok) {
+    const cache = await sw.caches.open(CACHE);
+    await cache.put(url, response.clone());
+  }
+  return response;
+}
+
+async function asset(url: string): Promise<Response> {
+  const cache = await sw.caches.open(CACHE);
+  const cached = await cache.match(url);
+  if (cached) return cached;
+
+  const underWay = downloads.get(url);
+  if (underWay) return (await underWay).clone();
+
+  const download = downloadAsset(url).finally(() => downloads.delete(url));
+  downloads.set(url, download);
+  return (await download).clone();
+}
+
+/** The URLs of the assets an index.html lists, or null if it is not one of ours. */
+function listedFiles(html: string): readonly string[] | null {
+  const list = FILE_LIST_PATTERN.exec(html)?.[1];
+  return list === undefined ? null : list.split(" ").filter(path => path !== "").map(path => new URL(path, location.origin).href);
+}
+
+/** Makes `shell` the page that is served offline, once all its files are
+ * here. Until then, and if one cannot be had, the previous one stays. */
+async function storeShell(shell: Response): Promise<void> {
+  const html = await shell.clone().text();
+  const files = listedFiles(html);
+  if (!files) return;
+
+  const cache = await sw.caches.open(CACHE);
+  const previous = await cache.match(SHELL_URL);
+  const previousHtml = await previous?.text();
+
+  const responses = await Promise.all(files.map(asset));
+  if (!responses.every(response => response.ok)) return;
+  if (previousHtml === html) return;
+  await cache.put(SHELL_URL, shell);
+
+  // A page of the previous build may still be open, so its files stay too.
+  const kept = new Set([...files, ...(listedFiles(previousHtml ?? "") ?? [])]);
+  const stale = (await cache.keys()).filter(({ url }) => new URL(url).pathname.startsWith(ASSETS_PATH) && !kept.has(url));
+  await Promise.all(stale.map(request => cache.delete(request)));
+}
+
+async function navigate(event: FetchEvent): Promise<Response> {
+  const cache = await sw.caches.open(CACHE);
+  let response: Response;
+  try {
+    // "no-cache": the browser's own HTTP cache must not answer with an old page.
+    response = await fetch(SHELL_URL, { cache: "no-cache" });
+  } catch (e) {
+    const cached = await cache.match(SHELL_URL);
+    if (cached) return addCrossOriginIsolationHeaders(cached);
+    throw e;
+  }
+  if (!response.ok) {
+    return addCrossOriginIsolationHeaders((await cache.match(SHELL_URL)) ?? response);
+  }
+  event.waitUntil(storeShell(response.clone()).catch((e: unknown) => {
+    console.warn("this build is not stored for offline use:", e);
+  }));
   return addCrossOriginIsolationHeaders(response);
 }
 
 async function networkFirst(request: Request): Promise<Response> {
-  const cache = await sw.caches.open(SHELL_CACHE);
+  const cache = await sw.caches.open(CACHE);
   try {
     const response = await fetch(request);
     if (response.ok) await cache.put(request, response.clone());
@@ -73,8 +143,7 @@ sw.addEventListener("install", () => {
 
 sw.addEventListener("activate", (event: ExtendableEvent) => {
   event.waitUntil((async () => {
-    const current: ReadonlyArray<string> = [SHELL_CACHE, WASM_CACHE];
-    const stale = (await sw.caches.keys()).filter(name => name.startsWith("voland-") && !current.includes(name));
+    const stale = (await sw.caches.keys()).filter(name => name.startsWith("voland-") && name !== CACHE);
     await Promise.all(stale.map(name => sw.caches.delete(name)));
     await sw.clients.claim();
   })());
@@ -89,15 +158,13 @@ sw.addEventListener("fetch", (event: FetchEvent) => {
     return;
   }
 
-  if (url.pathname.endsWith(".wasm")) {
-    event.respondWith(cacheFirst(event.request, WASM_CACHE));
+  if (event.request.mode === "navigate") {
+    event.respondWith(navigate(event));
     return;
   }
 
-  if (event.request.mode === "navigate") {
-    // Navigation API + client-side routing (§16): every navigate request
-    // resolves to the cached shell so a hard refresh at any route works.
-    event.respondWith(cacheFirst(new Request(SHELL_URL), SHELL_CACHE));
+  if (url.pathname.startsWith(ASSETS_PATH)) {
+    event.respondWith(asset(event.request.url).then(addCrossOriginIsolationHeaders));
     return;
   }
 

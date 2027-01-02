@@ -2,6 +2,8 @@ import { fileURLToPath } from "node:url";
 import { defineConfig } from "vite";
 import solid from "@solidjs/vite-plugin";
 
+import { buildFiles } from "./build-files.ts";
+
 /** Mirrors tsconfig.json's "paths" - Rollup/Vite don't read tsconfig
  * path mapping on their own, so the alias has to be declared twice. */
 const alias = {
@@ -32,7 +34,7 @@ const crossOriginIsolationHeaders = {
 };
 
 export default defineConfig({
-  plugins: [solid()],
+  plugins: [solid(), buildFiles()],
   resolve: {
     alias,
   },

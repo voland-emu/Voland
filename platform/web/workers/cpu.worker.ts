@@ -8,7 +8,8 @@
  * backend, §24) emits `switch_core.js` + `switch_core.wasm` as an
  * EXPORT_ES6 module. The build pipeline is expected to place (copy or
  * symlink) that output at `platform/web/public/core/switch_core.js` so
- * Vite serves it as a static asset; that copy step is CI plumbing, not
+ * Vite serves it as a static asset, in a production build under a name made
+ * from its contents (build-files.ts); that copy step is CI plumbing, not
  * part of this design and not wired up in this repository yet. Until it
  * is, the dynamic import below fails and this worker reports a clear
  * "error" message instead of a fake "ready" - Phase 0's boot path is
@@ -18,6 +19,7 @@
 import type { CpuBackendId, SwitchCoreExports } from "@bindings/core";
 import { ResultCode } from "@bindings/core";
 import { CPU_BACKEND_DISPLAY_NAMES } from "@bindings/core";
+import { CORE_BASE_URL } from "@bindings/core-url";
 import { CONTROL_WAKE_WORD, controlRegionView, readMemoryLayout } from "@bindings/layout";
 import type { CPUToMainMessage, MainToCPUMessage } from "@bindings/protocol";
 import { waitForIdle } from "@/gpu-drain";
@@ -38,7 +40,7 @@ function log(level: "debug" | "info" | "warn" | "error", message: string): void 
  * -sIMPORTED_MEMORY) and resolves to the instantiated module's exports. */
 type CoreModuleFactory = (options: { wasmMemory: WebAssembly.Memory }) => Promise<SwitchCoreExports>;
 
-const CORE_MODULE_URL = "/core/switch_core.js";
+const CORE_MODULE_URL = `${CORE_BASE_URL}switch_core.js`;
 
 async function loadCoreModule(memory: WebAssembly.Memory): Promise<SwitchCoreExports> {
   const factory = (await import(/* @vite-ignore */ CORE_MODULE_URL)).default as CoreModuleFactory;

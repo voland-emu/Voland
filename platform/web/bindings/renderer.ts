@@ -6,8 +6,9 @@
  */
 
 import type { DrainState } from "../src/gpu-drain.ts";
+import { CORE_BASE_URL } from "./core-url.ts";
 
-export const RENDERER_MODULE_URL = "/core/switch_renderer.js";
+export const RENDERER_MODULE_URL = `${CORE_BASE_URL}switch_renderer.js`;
 
 /** emdawnwebgpu's handle table: a browser object in, a C handle out. */
 interface HandleTable {
