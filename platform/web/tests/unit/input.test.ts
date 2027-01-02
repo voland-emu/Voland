@@ -25,7 +25,7 @@ const REST: PadState = { buttons: 0, axes: [0, 0, 0, 0] };
 
 function gamepad(index: number, pressed: readonly number[] = [], axes: readonly number[] = [0, 0, 0, 0]): GamepadSnapshot {
   return {
-    index, connected: true, mapping: "standard", axes,
+    id: "test", index, connected: true, mapping: "standard", axes,
     buttons: Array.from({ length: 17 }, (_, i) => ({ pressed: pressed.includes(i) })),
   };
 }
@@ -44,8 +44,22 @@ test("each Standard Gamepad button is the Switch button in the same place", () =
   assert.equal(padFromGamepad(gamepad(0, [0, 1, 9])).buttons, 0x403);
 });
 
+test("a Pro Controller in Safari has its face buttons by label", () => {
+  const inSafari = (pressed: number): GamepadSnapshot =>
+    ({ ...gamepad(0, [pressed]), id: "Pro Controller Extended Gamepad" });
+  /* A, B, X, Y; the rest is as on any pad. */
+  [0x1, 0x2, 0x4, 0x8].forEach((bits, index) =>
+    assert.equal(padFromGamepad(inSafari(index)).buttons, bits, `button ${index}`));
+  for (let index = 4; index < 17; index += 1) {
+    assert.equal(padFromGamepad(inSafari(index)).buttons, padFromGamepad(gamepad(0, [index])).buttons, `button ${index}`);
+  }
+  /* Chrome's name for it, where the numbers are positions. */
+  const inChrome = { ...gamepad(0, [1]), id: "Pro Controller (STANDARD GAMEPAD Vendor: 057e Product: 2009)" };
+  assert.equal(padFromGamepad(inChrome).buttons, 0x1);
+});
+
 test("a gamepad with fewer buttons and axes has the rest at rest", () => {
-  const small = { index: 0, connected: true, mapping: "standard", buttons: [{ pressed: true }], axes: [1] };
+  const small = { id: "test", index: 0, connected: true, mapping: "standard", buttons: [{ pressed: true }], axes: [1] };
   assert.deepEqual(padFromGamepad(small), { buttons: 0x2, axes: [FULL, 0, 0, 0] });
 });
 

@@ -4,7 +4,8 @@
  *
  * Buttons are matched by position, not by label: the bottom face button of
  * any pad is the Switch's B. The Standard Gamepad layout is itself
- * positional, so a Switch Pro Controller needs no table of its own.
+ * positional, so a Switch Pro Controller needs no table of its own, except
+ * in Safari, which numbers that one's face buttons by label.
  *
  * Pure: src/input-capture.ts reads the browser and writes the region, so
  * tests/unit/input.test.ts runs this under Node.
@@ -20,6 +21,7 @@ export interface PadState {
 
 /** The part of the browser's Gamepad that is read. */
 export interface GamepadSnapshot {
+  readonly id: string;
   readonly index: number;
   readonly connected: boolean;
   readonly mapping: string;
@@ -47,6 +49,17 @@ const GAMEPAD_BUTTONS: readonly number[] = [
   INPUT_BUTTON.Minus, INPUT_BUTTON.Plus,
   INPUT_BUTTON.StickL, INPUT_BUTTON.StickR,
   INPUT_BUTTON.Up, INPUT_BUTTON.Down, INPUT_BUTTON.Left, INPUT_BUTTON.Right,
+];
+
+/* Safari has button 0 be Apple's "Button A" and so on. On this controller
+ * Apple goes by the label, so 0 is A, on the right, and not the bottom one.
+ * Other browsers number it by position, and call it something else. */
+const SAFARI_PRO_CONTROLLER_ID = "Pro Controller Extended Gamepad";
+const LABELLED_FACE_BUTTONS: readonly number[] = [
+  INPUT_BUTTON.A, INPUT_BUTTON.B, INPUT_BUTTON.X, INPUT_BUTTON.Y,
+];
+const SAFARI_PRO_CONTROLLER_BUTTONS: readonly number[] = [
+  ...LABELLED_FACE_BUTTONS, ...GAMEPAD_BUTTONS.slice(LABELLED_FACE_BUTTONS.length),
 ];
 
 /* KeyboardEvent.code -> Switch button: physical keys, whatever the layout. */
@@ -108,7 +121,8 @@ function stick(x: number, y: number): readonly [number, number] {
 
 /** Reads a gamepad with the "standard" mapping, whose sticks have down positive. */
 export function padFromGamepad(gamepad: GamepadSnapshot): PadState {
-  const buttons = GAMEPAD_BUTTONS.reduce(
+  const table = gamepad.id === SAFARI_PRO_CONTROLLER_ID ? SAFARI_PRO_CONTROLLER_BUTTONS : GAMEPAD_BUTTONS;
+  const buttons = table.reduce(
     (held, button, index) => (gamepad.buttons[index]?.pressed === true ? held | button : held), 0);
   const [leftX = 0, leftY = 0, rightX = 0, rightY = 0] = gamepad.axes;
   return { buttons, axes: [...stick(leftX, -leftY), ...stick(rightX, -rightY)] };

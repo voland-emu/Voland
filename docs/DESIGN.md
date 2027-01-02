@@ -2596,7 +2596,7 @@ Switch A/B and X/Y are swapped relative to the Standard Gamepad (Xbox) layout, s
 
 *As landed (v3.68).* `src/input.ts` has the mapping (pure functions) and `src/input-capture.ts` the loop. Each rAF the main thread reads the gamepads and the held keys, and writes the slots whose state changed.
 
-- **Gamepads:** only those with the browser's `standard` mapping, which is itself positional, so a Pro Controller needs no table of its own. Others are ignored with a line in the log, since their button order is unknown. The guide button is not passed on. Sticks get a radial dead zone of 0.1 and are held to the rim.
+- **Gamepads:** only those with the browser's `standard` mapping, which is itself positional, so a Pro Controller needs no table of its own, except in Safari (v3.90): there buttons 0 to 3 are Apple's buttons A, B, X and Y, which on a Pro Controller go by the label. It is recognized by the id Safari gives it. Others are ignored with a line in the log, since their button order is unknown. The guide button is not passed on. Sticks get a radial dead zone of 0.1 and are held to the rim.
 - **Slots:** a new gamepad takes the first free slot and keeps it until it is disconnected. The style is automatic.
 - **Keyboard:** always player 1, together with the first gamepad, so a program has a controller from the start. Keys are physical (`KeyboardEvent.code`): left stick WASD, right stick TFGH, D-pad arrows, A B X Y on L K I J, L and R on Q and O, ZL and ZR on E and U, Plus on Enter, Minus on Backspace, stick presses on X and M. The shell lists them.
 - **When keys are taken:** only while a program runs, not from a form control, and not together with Ctrl, Alt or Meta. Held keys are let go when the page loses focus or is hidden.
@@ -3167,9 +3167,13 @@ The format of this register is "what could go wrong," not "what will go wrong." 
 
 ---
 
-*Document version: 3.89.0*
+*Document version: 3.90.0*
 *Last updated: January 2027*
 *Maintained by: proxy-alt and Null6598*
+
+### Changelog v3.89 → v3.90 (summary)
+
+- **§18 bug fix:** a Switch Pro Controller in Safari had A and B, and X and Y, the wrong way round. Safari numbers its face buttons by label, where the Standard Gamepad layout goes by position.
 
 ### Changelog v3.88 → v3.89 (summary)
 
