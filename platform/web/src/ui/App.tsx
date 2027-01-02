@@ -2,9 +2,9 @@
  * platform/web/src/ui/App.tsx
  *
  * SolidJS shell mounted once the boot sequence reports all workers ready.
- * Phase 0 scope: a minimal landing surface that proves the reactive runtime
- * is alive and that the log/status streams keep flowing into the UI.
- * Phase 1+ will flesh this out into the game library + settings screens.
+ * A minimal landing surface: it loads a program and shows the log and the
+ * status. It names no development phase, which would go stale; the README
+ * has it. The game library and settings screens come later.
  */
 import { For, Show, createSignal, onSettled } from "solid-js";
 import type { LoadErrorView, LoadResult } from "../load-error";
@@ -55,7 +55,7 @@ function App(props: AppProps) {
       <header class="voland-header">
         <div class="voland-brand">
           <span class="voland-title">Voland</span>
-          <span class="voland-subtitle">Phase 0 · skeleton</span>
+          <span class="voland-subtitle">Early development</span>
         </div>
         <div class="voland-status">{status()}</div>
       </header>
@@ -70,7 +70,7 @@ function App(props: AppProps) {
             <div><dt>Guest RAM</dt><dd>{props.guestRamMiB} MiB</dd></div>
           </dl>
           <label class="voland-load">
-            Select a decrypted NCA
+            Select a decrypted NCA or an NRO
             <input type="file" data-testid="load-input" onChange={(e) => void onFile(e)} />
           </label>
           <details class="voland-controls">
