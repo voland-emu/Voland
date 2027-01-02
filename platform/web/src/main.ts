@@ -103,7 +103,7 @@ interface BootResult {
 }
 
 async function boot(): Promise<BootResult | null> {
-  appendLogLine("info", "Voland web - Phase 0 skeleton booting");
+  appendLogLine("info", "Voland web booting");
 
   if ("serviceWorker" in navigator) {
     // Vite serves sw.ts directly (on-the-fly transform) in dev; the
