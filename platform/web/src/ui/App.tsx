@@ -6,7 +6,7 @@
  * is alive and that the log/status streams keep flowing into the UI.
  * Phase 1+ will flesh this out into the game library + settings screens.
  */
-import { For, Show, createSignal, onCleanup, onMount } from "solid-js";
+import { For, Show, createSignal, onSettled } from "solid-js";
 import type { LoadErrorView, LoadResult } from "../load-error";
 import { RESULT_OK, describeLoadError } from "../load-error";
 import { KEYBOARD_HELP } from "../input";
@@ -38,7 +38,7 @@ function App(props: AppProps) {
     input.value = ""; // allow re-selecting the same file after fixing it
   }
 
-  onMount(() => {
+  onSettled(() => {
     const offLogs = subscribeLogs((entry) => {
       setLogs((prev) => {
         const next = prev.length >= 500 ? prev.slice(1) : prev.slice();
@@ -47,7 +47,7 @@ function App(props: AppProps) {
       });
     });
     const offStatus = subscribeStatus((text) => setStatusSig(text));
-    onCleanup(() => { offLogs(); offStatus(); });
+    return () => { offLogs(); offStatus(); };
   });
 
   return (
